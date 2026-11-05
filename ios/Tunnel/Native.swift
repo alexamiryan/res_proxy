@@ -6,7 +6,9 @@ import ResProxyCore
 
 struct BridgeError: LocalizedError {
     var message: String
-    /// "auth" (proxy rejected the login), "vpn" (WireGuard setup failed), "net", "nxdomain" or "".
+    /// "auth" (proxy rejected the login), "refused" (the proxy answered but couldn't reach the target: SOCKS5 reply 1–8 or
+    /// HTTP 5xx on CONNECT; for the probe that means a dead sticky exit node), "vpn" (WireGuard setup failed), "net",
+    /// "nxdomain" or "".
     var code: String
     var errorDescription: String? { message }
 }

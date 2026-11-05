@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -119,5 +120,75 @@ func TestLanTargets(t *testing.T) {
 		if got := isLanTarget(host); got != want {
 			t.Errorf("isLanTarget(%q) = %v, want %v", host, got, want)
 		}
+	}
+}
+
+// A SOCKS5 proxy that logs us in but can't reach any target (a dead sticky exit node): the probe's error code is
+// "refused", so the tunnel can tell it apart from "auth" / "net" and switch sessions. Relay failure counting still
+// sees a refusedError.
+func TestProbeRefusedCode(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				read := func(n int) []byte {
+					b := make([]byte, n)
+					if _, err := io.ReadFull(r, b); err != nil {
+						panic(err)
+					}
+					return b
+				}
+				defer func() { recover() }()
+				h := read(2)          // VER NMETHODS
+				read(int(h[1]))       // METHODS
+				c.Write([]byte{5, 2}) // username/password
+				a := read(2)          // VER ULEN
+				read(int(a[1]))       // USER
+				pl := read(1)         // PLEN
+				read(int(pl[0]))      // PASS
+				c.Write([]byte{1, 0})
+				q := read(4) // VER CMD RSV ATYP
+				switch q[3] {
+				case 1:
+					read(4 + 2)
+				case 3:
+					l := read(1)
+					read(int(l[0]) + 2)
+				case 4:
+					read(16 + 2)
+				}
+				c.Write([]byte{5, 4, 0, 1, 0, 0, 0, 0, 0, 0}) // host unreachable
+			}(c)
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+	s := newState()
+	defer s.stopAll()
+	if _, err := s.start(endpoint{Host: "127.0.0.1", Port: port, Protocol: "SOCKS5", Username: "user", Password: "pass"}, "", "tok"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.probe()
+	if err == nil {
+		t.Fatal("probe through a dead exit node succeeded")
+	}
+	if c := errorCode(err); c != "refused" {
+		t.Fatalf("code %q (%v), want refused", c, err)
+	}
+	var refused *refusedError
+	if !errors.As(err, &refused) {
+		t.Fatalf("not a refusedError: %v", err)
+	}
+	if c := errorCode(withCode("auth", errors.New("x"))); c != "auth" {
+		t.Fatalf("tagged code %q", c)
 	}
 }

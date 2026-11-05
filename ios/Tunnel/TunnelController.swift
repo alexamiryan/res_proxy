@@ -571,6 +571,7 @@ final class TunnelController {
     /// the VPN is broken, rebuilds the plumbing.
     private func healthLoop() async {
         var fails = 0
+        var deadExitProbes = 0
         var lastProbe = Date()
         var lastPing = Date.distantPast
         var seenOk = 0, seenFail = 0
@@ -641,7 +642,7 @@ final class TunnelController {
             lastProbe = now
             do {
                 let r = try await Bridge.call("probe")
-                fails = 0
+                fails = 0; deadExitProbes = 0
                 if !hev.running, let p = profile { _ = p; await lock.run { _ = await rebuild() } }
                 if status.phase == .PROXY_DOWN {
                     update { $0.phase = .CONNECTED; $0.message = "Proxy reachable again" }
@@ -654,7 +655,19 @@ final class TunnelController {
                 }
             } catch {
                 fails += 1
-                let auth = (error as? BridgeError)?.code == "auth"
+                let code = (error as? BridgeError)?.code
+                // The proxy logged us in but couldn't reach the probe target: the sticky session's exit node is gone.
+                // Repairs and reconnects reuse the same session, so they'd never get past it.
+                deadExitProbes = code == "refused" ? deadExitProbes + 1 : 0
+                if deadExitProbes >= 2, profile?.sticky == true {
+                    log.info("exit node not answering (\(error.localizedDescription)), switching to a new session")
+                    deadExitProbes = 0; fails = 0
+                    await switchSession(Presets.newSessionId())
+                    update { $0.message = "Exit IP stopped working — switched to a new one" }
+                    launchCheck(force: false)
+                    continue
+                }
+                let auth = code == "auth"
                 if fails >= 2 || auth || down || suspect != nil {
                     if !(await onProxyFailure(error)) { return }
                     if !auth && (fails % 3 == 0 || suspect != nil) { await repair(suspect ?? "proxy unreachable", force: fails % 3 == 0) }
