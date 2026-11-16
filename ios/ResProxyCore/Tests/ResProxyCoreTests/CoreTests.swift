@@ -217,6 +217,13 @@ final class VpnTests: XCTestCase {
         XCTAssertEqual(Mullvad.pickRelay("se", relays)?.hostname, "se-got-wg-001")
         XCTAssertNil(Mullvad.pickRelay("de", relays))
         XCTAssertEqual(Mullvad.relayLabel("se-got", relays), "Sweden, Gothenburg")
+        // A slot always picks the same relay of a location (sorted by hostname); a hostname is exact.
+        var three = relays
+        for n in ["003", "002"] { var r = relays[0]; r.hostname = "se-got-wg-" + n; three.append(r) }
+        XCTAssertEqual(Mullvad.candidates("se-got", three).map(\.hostname), ["se-got-wg-001", "se-got-wg-002", "se-got-wg-003"])
+        XCTAssertEqual(Mullvad.pickRelay("se-got", three, slot: 4)?.hostname, "se-got-wg-002")
+        XCTAssertEqual(Mullvad.pickRelay("se-got", three, slot: -1)?.hostname, "se-got-wg-003")
+        XCTAssertEqual(Mullvad.pickRelay("se-got-wg-003", three, slot: 0)?.hostname, "se-got-wg-003")
         var relay = relays[0]
         relay.publicKey = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
         let conf = Mullvad.wgQuick(MullvadDevice(id: "d", name: "n", privateKey: "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=", publicKey: "", ipv4: "10.1.2.3/32", ipv6: ""), relay)

@@ -87,8 +87,10 @@ struct VpnPicker: View {
                         if open.contains(c.code) || q.count >= 3 {
                             ForEach(cities(c.code, q), id: \.loc) { city in
                                 PickRow(title: city.name, subtitle: "\(city.servers) server\(city.servers == 1 ? "" : "s")" + (city.ping.map { " · \($0) ms" } ?? ""),
-                                        indent: 1, selected: isSel(.mullvad(code: city.loc))) { choose(.mullvad(code: city.loc)) }
-                                if q.count >= 3 {
+                                        indent: 1, selected: isSel(.mullvad(code: city.loc)),
+                                        trailing: AnyView(expandButton(city.loc, label: "Servers"))) { choose(.mullvad(code: city.loc)) }
+                                // Each city lists its servers, so phones sharing a Mullvad device can be pinned to different ones.
+                                if open.contains(city.loc) || q.count >= 3 {
                                     ForEach(servers(city.loc, q)) { r in
                                         PickRow(title: r.hostname, subtitle: r.city + (r.owned ? " · Mullvad-owned" : "") + (model.pings[r.ipv4].map { " · \($0) ms" } ?? ""),
                                                 indent: 2, selected: isSel(.mullvad(code: r.hostname))) { choose(.mullvad(code: r.hostname)) }
@@ -108,13 +110,15 @@ struct VpnPicker: View {
             ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
             ToolbarItem(placement: .primaryAction) { NavigationLink("Manage") { VpnSettingsView() } }
         }
+        .onAppear(perform: openOnCurrent)
         .task {
             if model.mullvad != nil && model.relays.isEmpty { await model.refreshRelays() }
+            openOnCurrent()
             await model.measurePings()
         }
     }
 
-    func expandButton(_ code: String) -> some View {
+    func expandButton(_ code: String, label: String = "Cities") -> some View {
         Button {
             withAnimation { if open.contains(code) { open.remove(code) } else { open.insert(code) } }
         } label: {
@@ -122,7 +126,14 @@ struct VpnPicker: View {
                 .foregroundStyle(.secondary).frame(width: 36, height: 36).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Cities")
+        .accessibilityLabel(label)
+    }
+
+    /// Opens the picker on the current choice: its country, and its city when a server is picked.
+    func openOnCurrent() {
+        guard model.settings.chainEnabled, case .mullvad(let code) = VpnExit.parse(model.settings.vpnExit) else { return }
+        if let r = model.relays.first(where: { $0.hostname == code }) { open.formUnion([r.countryCode, r.location]) }
+        else if let r = model.relays.first(where: { $0.location == code }) { open.insert(r.countryCode) }
     }
 
     func isSel(_ e: VpnExit) -> Bool { model.settings.chainEnabled && model.settings.vpnExit == e.stringValue }

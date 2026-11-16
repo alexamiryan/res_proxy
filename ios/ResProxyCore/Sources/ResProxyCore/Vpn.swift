@@ -181,11 +181,22 @@ public enum Mullvad {
     }
 
     /// `code` is a hostname, a `country-city` location or a country code; picks by weight.
-    public static func pickRelay(_ code: String, _ relays: [MullvadRelay], rnd: () -> Double = { Double.random(in: 0..<1) }) -> MullvadRelay? {
-        if let exact = relays.first(where: { $0.hostname == code }) { return exact }
+    /// Relays `code` can mean (a hostname, a `country-city` location, or a country code), in a stable order.
+    public static func candidates(_ code: String, _ relays: [MullvadRelay]) -> [MullvadRelay] {
+        if let exact = relays.first(where: { $0.hostname == code }) { return [exact] }
         var matches = relays.filter { $0.location == code }
         if matches.isEmpty { matches = relays.filter { $0.countryCode == code } }
+        return matches.sorted { $0.hostname < $1.hostname }
+    }
+
+    /// Picks by weight, or with a `slot` always the same relay for the same slot. Installs sharing one Mullvad device
+    /// need different relays: a WireGuard server talks to one endpoint per key, so two tunnels with the same key on one
+    /// server keep taking the session from each other.
+    public static func pickRelay(_ code: String, _ relays: [MullvadRelay], slot: Int? = nil,
+                                 rnd: () -> Double = { Double.random(in: 0..<1) }) -> MullvadRelay? {
+        let matches = candidates(code, relays)
         if matches.isEmpty { return nil }
+        if let slot { return matches[((slot % matches.count) + matches.count) % matches.count] }
         let total = matches.reduce(0) { $0 + max(1, $1.weight) }
         var r = Int(floor(rnd() * Double(total)))
         for m in matches {

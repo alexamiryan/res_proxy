@@ -75,6 +75,9 @@ final class TunnelController {
     private var chainStartedAt = Date()
     private var lastRepairAt: Date = .distantPast
     private var failedRepairs = 0
+    /// Reconnect scheduled after a failure (the tunnel stays on until the user turns it off).
+    private var retryTask: Task<Void, Never>?
+    private var retries = 0
     private var pathMonitor: NWPathMonitor?
     private var reportCache: [String: ReputationReport] = [:]
     private var settingsDebounce: Task<Void, Never>?
@@ -220,8 +223,8 @@ final class TunnelController {
                 try await startUpstream(p)
                 log.info("upstream up")
             } catch let e as UserError {
-                await teardown(keepTun: false)
-                return fail(e.message, nil)
+                log.warning("tunnel start failed: \(e.message)")
+                if !(await onProxyFailure(e)) { return }
             } catch {
                 log.warning("tunnel start failed: \(error.localizedDescription)")
                 if !(await onProxyFailure(error)) { return }
@@ -229,20 +232,32 @@ final class TunnelController {
             update {
                 if $0.phase != .PROXY_DOWN { $0.phase = .CONNECTED; $0.connectedAt = nowMs(); $0.message = nil }
             }
+            if status.phase == .CONNECTED { retries = 0 }
         }
         launchCheck(force: false)
     }
 
     func disconnect() async {
+        retryTask?.cancel(); retryTask = nil; retries = 0
         await lock.run { await teardown(keepTun: false) }
     }
 
-    private func applyNetworkSettings(bypassLan: Bool) async throws {
+    /// `capture: false` keeps the utun but routes nothing into it (no routes, no DNS): traffic goes direct. Only used
+    /// with the kill switch off while the tunnel retries.
+    private func applyNetworkSettings(bypassLan: Bool, capture: Bool = true) async throws {
         let ns = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         ns.mtu = NSNumber(value: Hev.mtu)
         let v4 = NEIPv4Settings(addresses: [Hev.tunV4], subnetMasks: ["255.255.255.255"])
-        v4.includedRoutes = [NEIPv4Route.default()]
         let v6 = NEIPv6Settings(addresses: [Hev.tunV6], networkPrefixLengths: [128])
+        if !capture {
+            v4.includedRoutes = []
+            v6.includedRoutes = []
+            ns.ipv4Settings = v4
+            ns.ipv6Settings = v6
+            try await provider.setTunnelNetworkSettings(ns)
+            return
+        }
+        v4.includedRoutes = [NEIPv4Route.default()]
         v6.includedRoutes = [NEIPv6Route.default()]
         if bypassLan {
             // LAN bypass: private, link-local and multicast ranges stay off the VPN. 100.64.0.0/10 stays routed:
@@ -280,6 +295,11 @@ final class TunnelController {
             chainConfig = cfg
             chainBroken = false
             update { $0.chainName = name; $0.vpnPingMs = nil }
+            let device: String = {
+                if case .mullvad = VpnExit.parse(s.vpnExit), let d = store.mullvad()?.device { return ", device \(d.name)" }
+                return ""
+            }()
+            log.info("VPN: \(name)\(device)")
             return true
         } catch {
             log.warning("VPN chain: \(error.localizedDescription)")
@@ -317,7 +337,8 @@ final class TunnelController {
                 relays = store.cachedRelays()
                 if relays.isEmpty { throw error }
             }
-            guard let relay = Mullvad.pickRelay(code, relays) else { throw UserError("No Mullvad server matches “\(code)”") }
+            // Same server for this install every time; installs sharing the device land on different ones.
+            guard let relay = Mullvad.pickRelay(code, relays, slot: store.vpnSlot()) else { throw UserError("No Mullvad server matches “\(code)”") }
             return ("Mullvad \(relay.city) · \(relay.hostname)", Mullvad.wgQuick(acc!.device!, relay))
         case nil:
             throw UserError("Choose a VPN server on the home screen")
@@ -336,6 +357,22 @@ final class TunnelController {
             store.saveMullvad(a)
         }
     }
+
+    /// Moves this install to another server of the selected Mullvad location; false when there is no other one (a fixed
+    /// server, a one-server location or an imported profile).
+    private func nextVpnServer() -> Bool {
+        let s = store.settings()
+        guard s.chainEnabled, case .mullvad(let code) = VpnExit.parse(s.vpnExit) else { return false }
+        let n = Mullvad.candidates(code, store.cachedRelays()).count
+        guard n >= 2 else { return false }
+        store.shiftVpnSlot(count: n)
+        return true
+    }
+
+    /// This many handshake renewals within the window (normally one per 2 minutes) means the key is shared.
+    private static let keyClashHandshakes = 3
+    private static let keyClashWindow: TimeInterval = 130
+    private static let keyClashReason = "VPN server was shared with another phone"
 
     /// New sticky session while keeping the TUN up.
     private func switchSession(_ sessionId: String) async {
@@ -383,15 +420,19 @@ final class TunnelController {
         }
     }
 
-    /// Kill switch on: stay up with traffic blocked and keep retrying. Off: disconnect. True if the tunnel stays up.
+    /// Kill switch on: stay up with traffic blocked and keep retrying (health loop). Off: stop the plumbing, let
+    /// traffic go direct and reconnect with backoff. Either way the tunnel stays on. True if the plumbing stays up.
     private func onProxyFailure(_ e: Error) async -> Bool {
         let msg = describe(e)
         if killSwitch {
             update { $0.phase = .PROXY_DOWN; $0.checking = false; $0.message = "\(msg) — traffic blocked" }
             return true
         }
-        await teardown(keepTun: false)
-        fail("\(msg) — disconnected (kill switch is off)", nil)
+        await teardown(keepTun: true)
+        do { try await applyNetworkSettings(bypassLan: bypassLan, capture: false) } catch {
+            log.warning("couldn't release traffic: \(error.localizedDescription)")
+        }
+        fail("\(msg) — traffic goes direct (kill switch is off)", nil, blocked: false)
         return false
     }
 
@@ -412,11 +453,35 @@ final class TunnelController {
         if !keepTun { store.saveStatus(status) }
     }
 
-    private func fail(_ message: String, _ started: ((Error?) -> Void)?) {
-        status = TunnelStatus(phase: .ERROR, message: message)
-        store.saveStatus(status)
-        let err = NSError(domain: "dev.resproxy", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
-        if let started { started(err) } else { provider.cancelTunnelWithError(err) }
+    /// Before the tunnel is up (`started` given), the error goes to iOS and the tunnel doesn't start. After that the
+    /// tunnel stays on: PROXY_DOWN "… — retrying" and a reconnect with backoff (5 s … 2 min, forever). Only the user
+    /// (Disconnect, iOS Settings) turns it off.
+    private func fail(_ message: String, _ started: ((Error?) -> Void)?, blocked: Bool = true) {
+        if let started {
+            log.warning("failed: \(message) (stopping)")
+            status = TunnelStatus(phase: .ERROR, message: message)
+            store.saveStatus(status)
+            started(NSError(domain: "dev.resproxy", code: 1, userInfo: [NSLocalizedDescriptionKey: message]))
+            return
+        }
+        let repairs = status.repairs
+        status = TunnelStatus(phase: .PROXY_DOWN, message: "\(message) — retrying")
+        update { $0.trafficBlocked = blocked; $0.repairs = repairs }
+        scheduleRetry()
+    }
+
+    private func scheduleRetry() {
+        retryTask?.cancel()
+        let delay = min(120.0, 5.0 * pow(2.0, Double(min(retries, 5))))
+        retries += 1
+        log.info("reconnecting in \(Int(delay)) s")
+        // Its own task: connect() tears down the workers, so it must never run inside one of them.
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.retryTask = nil
+            await self.connect()
+        }
     }
 
     // MARK: plumbing
@@ -516,8 +581,12 @@ final class TunnelController {
         let retry = reason == "retrying"
         if !retry && failedRepairs >= 3 {
             failedRepairs = 0
-            await connect()
-            update { $0.repairs += 1; $0.message = "Reconnected (\(reason))" }
+            // Not inline: connect()'s teardown cancels the worker (health loop) this repair may be running in.
+            Task { [weak self] in
+                guard let self else { return }
+                await self.connect()
+                self.update { if $0.phase == .CONNECTED { $0.repairs += 1; $0.message = "Reconnected (\(reason))" } }
+            }
             return
         }
         if !retry { failedRepairs += 1 }
@@ -593,6 +662,12 @@ final class TunnelController {
         var engineDeadLogged = false
         var staleSeen = 0
         var staleLoggedAt = Date.distantPast
+        var lastHandshakeAt = 0
+        var hsChainStart = Date.distantPast
+        var recentHandshakes: [Date] = []
+        var keyClashWarned = false
+        var handshakes = 0
+        var summaryAt = Date()
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             if Task.isCancelled { return }
@@ -646,6 +721,28 @@ final class TunnelController {
 
             // 3. VPN: WireGuard re-handshakes every 2 minutes; an old handshake means the VPN path is dead.
             if let chain = chainParsed, upstreamUp {
+                // WireGuard renews its handshake every 2 minutes. Much more often means another tunnel with the same key
+                // (a Mullvad device shared with another phone) is on this server: the server talks to one of them at a
+                // time, so both keep losing their connections.
+                if chainStartedAt != hsChainStart { hsChainStart = chainStartedAt; lastHandshakeAt = 0; recentHandshakes = [] }
+                if let at = st["handshakeAt"] as? Int, at > 0, at != lastHandshakeAt {
+                    if lastHandshakeAt != 0 { handshakes += 1; recentHandshakes.append(now) }
+                    lastHandshakeAt = at
+                }
+                recentHandshakes.removeAll { now.timeIntervalSince($0) > Self.keyClashWindow }
+                if recentHandshakes.count >= Self.keyClashHandshakes {
+                    let secs = Int(now.timeIntervalSince(recentHandshakes[0]))
+                    recentHandshakes = []
+                    if nextVpnServer() {
+                        log.info("VPN: \(Self.keyClashHandshakes) handshakes in \(secs) s, the key is in use on this server by another install: switching server")
+                        await repair(Self.keyClashReason, force: true)
+                        continue
+                    } else if !keyClashWarned {
+                        keyClashWarned = true
+                        log.info("VPN: \(Self.keyClashHandshakes) handshakes in \(secs) s, the key is in use on this server by another install; no other server to switch to")
+                        update { $0.message = "Another phone uses this VPN key on the same server, so connections keep dropping. Pick a different VPN server on one of them." }
+                    }
+                }
                 let age = st["handshakeAgeSec"] as? Int
                 if (age == nil && now.timeIntervalSince(chainStartedAt) > 20) || (age ?? 0) > 200 { suspect = "VPN handshake lost" }
                 if now.timeIntervalSince(lastPing) > 10, let target = chain.pingTarget {
@@ -654,6 +751,11 @@ final class TunnelController {
                 }
             }
             if let rtt = st["rttMs"] as? Double { update { $0.proxyPingMs = Int(rtt) } }
+            if now.timeIntervalSince(summaryAt) > 15 * 60 {
+                summaryAt = now
+                log.info("health: relay ok \(ok) failed \(failed), open \(st["socksOpen"] as? Int ?? 0)" + (chainParsed != nil ? "; VPN handshakes \(handshakes)" : ""))
+                handshakes = 0
+            }
 
             // Blocked and no check running (it failed, or the proxy dropped mid-check): check again.
             if !gateOpen && !waitingForUser && checkTask == nil && upstreamUp && status.phase == .CONNECTED &&

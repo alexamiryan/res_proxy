@@ -120,6 +120,10 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
    open with the kill switch (traffic blocked, not direct). `onRevoke` with the permission still granted reconnects.
    Everything is written to the diagnostics log (`data/DiagLog.kt`, `files/diag.log`, Settings → Diagnostics),
    including why the previous process ended (`ApplicationExitInfo`).
+   iOS: once the tunnel is up, `fail()` no longer stops it: PROXY_DOWN "… — retrying" and `scheduleRetry()` reconnects
+   with backoff (5 s … 2 min) in its own task. With the kill switch off, `onProxyFailure` stops the plumbing and
+   reapplies the network settings without routes or DNS (`capture: false`, traffic direct) until the reconnect.
+   Only a failure before the tunnel is up (no account, interface setup) goes back to iOS as a start error.
 6. **Never fall back to an unchained connection** when the selected VPN can't be set up (`chainBroken`).
    That would show the real IP to the proxy.
 7. Mullvad device keys are **per install** unless the user explicitly shares one: `MullvadAccount.device` goes into a
@@ -298,7 +302,8 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 - **Never call `connect()` from a worker** (health loop, stats loop, check job): its `teardown()` cancels the worker,
   which aborts the connect at its next suspend point and leaves the tunnel DISCONNECTED with nothing to restart it.
   That was the "Disconnected in the morning" bug: after an outage of a few minutes the health loop's third failed
-  repair called `connect()` inline. Use `reconnectAsync()`.
+  repair called `connect()` inline. Use `reconnectAsync()`. iOS: the same rule for `TunnelController` (its repair
+  reconnects in a separate `Task`, retries run in `retryTask`).
 - `LoopbackServer.stop` iterates the concurrent socket set directly: Kotlin `toList()` on it threw
   `NoSuchElementException` when a connection closed mid-copy, which crashed the app during a repair.
 - Users paste whole proxy lines or usernames with targeting params. Presets strip existing params, and the UI
@@ -327,7 +332,10 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
   relay of the location (`nextVpnServer`, repair "VPN server was shared with another profile"). With a fixed
   hostname (the VPN picker lists each city's servers, so installs can be pinned to different ones), a one-relay
   location or an imported profile it can only warn. The `VPN:` log line names relay and device.
-  Chrome and iOS still pick by weight and don't detect this.
+  iOS does the same: `Mullvad.pickRelay(code, relays, slot:)` with `SharedStore.vpnSlot()` (a random seed + shift in
+  the App Group's `vpn_slot.json`), handshake renewals counted from the helper status's `handshakeAt`, and
+  `nextVpnServer()` + repair "VPN server was shared with another phone". Chrome still picks by weight and doesn't
+  detect this.
 - Network changes: `registerDefaultNetworkCallback` didn't fire usefully for the excluded VPN app; use a
   `NOT_VPN` + `INTERNET` `NetworkRequest` and treat "new network after a loss" as a switch.
 - Reputation reports are cached per IP for 1 h, and a sticky session keeps the same IP. When API keys change

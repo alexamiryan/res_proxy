@@ -229,6 +229,7 @@ func (s *state) status() map[string]any {
 	if wg != nil {
 		if hs := wg.handshake(); !hs.IsZero() {
 			out["handshakeAgeSec"] = int(time.Since(hs).Seconds())
+			out["handshakeAt"] = hs.Unix() // changes on every renewal (normally every 2 min)
 		}
 	}
 	return out

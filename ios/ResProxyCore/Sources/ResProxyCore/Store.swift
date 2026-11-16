@@ -159,6 +159,34 @@ public final class SharedStore: @unchecked Sendable {
     public func lastStatus() -> TunnelStatus? { readJSON("status.json", TunnelStatus.self) }
     public func saveStatus(_ s: TunnelStatus) { writeJSON("status.json", s) }
 
+    // MARK: VPN server slot
+
+    private struct VpnSlot: Codable { var seed: Int; var shift: Int }
+
+    private func loadSlot() -> VpnSlot {
+        if let s = readJSON("vpn_slot.json", VpnSlot.self) { return s }
+        let s = VpnSlot(seed: Int.random(in: 0..<(1 << 20)), shift: 0)
+        writeJSON("vpn_slot.json", s)
+        return s
+    }
+
+    /// Which of a location's Mullvad servers this install uses: random per install, moved on by `shiftVpnSlot` when
+    /// another install with the same Mullvad device turns out to be on the same server.
+    public func vpnSlot() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        let s = loadSlot()
+        return s.seed + s.shift
+    }
+
+    /// Moves this install to another of `count` servers (never the same one again right away).
+    public func shiftVpnSlot(count: Int) {
+        guard count >= 2 else { return }
+        lock.lock(); defer { lock.unlock() }
+        var s = loadSlot()
+        s.shift = (s.shift + 1 + Int.random(in: 0..<(count - 1))) % (1 << 20)
+        writeJSON("vpn_slot.json", s)
+    }
+
     // MARK: diagnostics log
 
     /// The tunnel's Diagnostics log (Settings → Diagnostics), like the extension's. Never put secrets in it.
