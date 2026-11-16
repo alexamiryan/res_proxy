@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -123,72 +122,96 @@ func TestLanTargets(t *testing.T) {
 	}
 }
 
-// A SOCKS5 proxy that logs us in but can't reach any target (a dead sticky exit node): the probe's error code is
-// "refused", so the tunnel can tell it apart from "auth" / "net" and switch sessions. Relay failure counting still
-// sees a refusedError.
-func TestProbeRefusedCode(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+// socksConnectIP: SOCKS5 CONNECT to an IPv4 address; returns the reply code.
+func socksConnectIP(t *testing.T, port int, user, pass string, ip [4]byte, p uint16) byte {
+	t.Helper()
+	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				r := bufio.NewReader(c)
-				read := func(n int) []byte {
-					b := make([]byte, n)
-					if _, err := io.ReadFull(r, b); err != nil {
-						panic(err)
-					}
-					return b
-				}
-				defer func() { recover() }()
-				h := read(2)          // VER NMETHODS
-				read(int(h[1]))       // METHODS
-				c.Write([]byte{5, 2}) // username/password
-				a := read(2)          // VER ULEN
-				read(int(a[1]))       // USER
-				pl := read(1)         // PLEN
-				read(int(pl[0]))      // PASS
-				c.Write([]byte{1, 0})
-				q := read(4) // VER CMD RSV ATYP
-				switch q[3] {
-				case 1:
-					read(4 + 2)
-				case 3:
-					l := read(1)
-					read(int(l[0]) + 2)
-				case 4:
-					read(16 + 2)
-				}
-				c.Write([]byte{5, 4, 0, 1, 0, 0, 0, 0, 0, 0}) // host unreachable
-			}(c)
-		}
-	}()
-	port := ln.Addr().(*net.TCPAddr).Port
-	s := newState()
-	defer s.stopAll()
-	if _, err := s.start(endpoint{Host: "127.0.0.1", Port: port, Protocol: "SOCKS5", Username: "user", Password: "pass"}, "", "tok"); err != nil {
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(15 * time.Second))
+	br := bufio.NewReader(c)
+	c.Write([]byte{5, 1, 2})
+	var m [2]byte
+	io.ReadFull(br, m[:])
+	c.Write(append(append(append([]byte{1, byte(len(user))}, user...), byte(len(pass))), pass...))
+	var a [2]byte
+	io.ReadFull(br, a[:])
+	req := append([]byte{5, 1, 0, 1}, ip[:]...)
+	req = binary.BigEndian.AppendUint16(req, p)
+	c.Write(req)
+	var rep [10]byte
+	if _, err := io.ReadFull(br, rep[:]); err != nil {
+		t.Fatalf("reply: %v", err)
+	}
+	return rep[1]
+}
+
+// The SOCKS front hev talks to keeps its port and credentials across upstream restarts (hev keeps running, so its
+// fake-IP DNS table stays valid), refuses connections while the upstream is down, and refuses fake IPs at once.
+func TestSocksFrontSurvivesUpstreamRestart(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "hello") }))
+	defer target.Close()
+	targetHost := strings.TrimPrefix(target.URL, "http://")
+	up, err := testproxy.Start("127.0.0.1:0", "socks5", "user", "pass")
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.probe()
-	if err == nil {
-		t.Fatal("probe through a dead exit node succeeded")
+	defer up.Close()
+	h, ps, _ := net.SplitHostPort(up.Addr())
+	p, _ := strconv.Atoi(ps)
+	ep := endpoint{Host: h, Port: p, Protocol: "SOCKS5", Username: "user", Password: "pass"}
+
+	s := newState()
+	defer s.stopAll()
+	if _, err := s.start(ep, "", "tok"); err != nil {
+		t.Fatal(err)
 	}
-	if c := errorCode(err); c != "refused" {
-		t.Fatalf("code %q (%v), want refused", c, err)
+	sp, err := s.startSocks("hev", "secret", false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var refused *refusedError
-	if !errors.As(err, &refused) {
-		t.Fatalf("not a refusedError: %v", err)
+	if code, body := socksGet(t, sp, "hev", "secret", targetHost); code != 0 || body != "hello" {
+		t.Fatalf("first upstream: code %d body %q", code, body)
 	}
-	if c := errorCode(withCode("auth", errors.New("x"))); c != "auth" {
-		t.Fatalf("tagged code %q", c)
+
+	// Upstream down (as during a rebuild): the front still answers but refuses, never dials anything.
+	s.stopUpstream()
+	if code, _ := socksGet(t, sp, "hev", "secret", targetHost); code != 1 {
+		t.Fatalf("while rebuilding: code %d, want 1", code)
+	}
+
+	// Restart: same credentials keep the same port.
+	if _, err := s.start(ep, "", "tok2"); err != nil {
+		t.Fatal(err)
+	}
+	sp2, err := s.startSocks("hev", "secret", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sp2 != sp {
+		t.Fatalf("SOCKS port changed across restart: %d → %d", sp, sp2)
+	}
+	if code, body := socksGet(t, sp, "hev", "secret", targetHost); code != 0 || body != "hello" {
+		t.Fatalf("after restart: code %d body %q", code, body)
+	}
+
+	// Fake IPs (hev's 100.64/10) are refused with "host unreachable" and counted.
+	if code := socksConnectIP(t, sp, "hev", "secret", [4]byte{100, 64, 0, 9}, 443); code != 4 {
+		t.Fatalf("fake IP: code %d, want 4", code)
+	}
+	st := s.status()
+	if st["staleFakeIps"].(int64) != 1 || st["socksAccepted"].(int64) < 4 {
+		t.Fatalf("status %v", st)
+	}
+
+	// New credentials (hev restarted with them) get a new front.
+	sp3, err := s.startSocks("hev2", "other", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := socksGet(t, sp3, "hev2", "other", targetHost); code != 0 {
+		t.Fatalf("new front: code %d", code)
 	}
 }

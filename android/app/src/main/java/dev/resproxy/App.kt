@@ -1,5 +1,9 @@
 package dev.resproxy
 
+import dev.resproxy.vpn.KeepAliveJob
+import dev.resproxy.data.DiagLog
+import android.os.Build
+import android.app.ActivityManager
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -152,11 +156,33 @@ class AppContainer(context: Context) {
                 }
                 val acc = cur?.takeIf { it.device != null } ?: mullvadLogin()
                 val relays = runCatching { mullvad.refreshRelays() }.getOrElse { err -> mullvad.relays.value.ifEmpty { throw err } }
-                val relay = MullvadClient.pick(e.code, relays) ?: throw IOException("No Mullvad server matches “${e.code}”")
+                val relay = MullvadClient.pick(e.code, relays, vpnSlot()) ?: throw IOException("No Mullvad server matches “${e.code}”")
                 "Mullvad ${relay.city} · ${relay.hostname}" to WireGuardConfig.parse(MullvadClient.wgQuick(acc.device!!, relay))
             }
             null -> throw IOException("Choose a VPN server on the home screen")
         }
+    }
+
+    // Which of a location's Mullvad servers this install uses: different per phone and per Android user (ANDROID_ID),
+    // moved on when another install with the same Mullvad device turns out to be on the same server.
+    private val vpnSlotFile = File(context.filesDir, "vpn_slot")
+    private val vpnSeed = runCatching {
+        android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.ANDROID_ID)
+    }.getOrNull().orEmpty().hashCode()
+    @Volatile private var vpnShift = runCatching { vpnSlotFile.readText().trim().toInt() }.getOrDefault(0)
+
+    fun vpnSlot(): Int = Math.floorMod(vpnSeed, 1 shl 20) + vpnShift
+
+    /** Moves this install to another server of the selected Mullvad location; false when there is no other one. */
+    suspend fun nextVpnServer(): Boolean {
+        val s = settings.current()
+        val e = VpnExit.parse(s.vpnExit) as? VpnExit.Mullvad ?: return false
+        if (!s.chainEnabled) return false
+        val n = MullvadClient.candidates(e.code, mullvad.relays.value).size
+        if (n < 2) return false
+        vpnShift = Math.floorMod(vpnShift + 1 + (Math.random() * (n - 1)).toInt(), 1 shl 20)
+        runCatching { vpnSlotFile.writeText(vpnShift.toString()) }
+        return true
     }
 
     /** Connection spec for the selected provider, or null when no account is set up. */
@@ -173,6 +199,8 @@ class App : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        DiagLog.init(filesDir)
+        logProcessStart()
         container = AppContainer(this)
         container.appScope.launch {
             try {
@@ -189,6 +217,30 @@ class App : Application() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL_VPN, "VPN status", NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel(CHANNEL_ALERTS, "IP reputation alerts", NotificationManager.IMPORTANCE_DEFAULT))
+        KeepAliveJob.schedule(this)
+    }
+
+    private fun exitReason(r: Int) = when (r) {
+        1 -> "exited by itself"; 2 -> "killed (signal)"; 3 -> "killed for low memory"; 4 -> "crashed"; 5 -> "native crash"
+        6 -> "not responding (ANR)"; 7 -> "failed to start"; 8 -> "permission change"; 9 -> "excessive resource use"
+        10 -> "user request"; 11 -> "user (profile) stopped"; 12 -> "dependency died"; 13 -> "other"; 14 -> "frozen"
+        15 -> "package state change"; 16 -> "app updated"
+        else -> "reason $r"
+    }
+
+    /** Why the previous process ended (killed for memory, crashed, user stopped, updated…): the first question after a drop. */
+    private fun logProcessStart() {
+        val last = if (Build.VERSION.SDK_INT >= 30) {
+            runCatching {
+                getSystemService(ActivityManager::class.java).getHistoricalProcessExitReasons(packageName, 0, 1).firstOrNull()
+            }.getOrNull()
+        } else null
+        DiagLog.log(
+            "process started" + (last?.let {
+                " — previous one ended ${java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date(it.timestamp))}: " +
+                    exitReason(it.reason) + (it.description?.takeIf { d -> d.isNotBlank() }?.let { d -> " ($d)" } ?: "")
+            } ?: ""),
+        )
     }
 
     companion object {

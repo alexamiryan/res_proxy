@@ -34,6 +34,9 @@ apps → TUN (VpnService) → hev-socks5-tunnel (native, JNI) → LocalSocksServ
   of that, upstream hostnames are resolved for each connection (with DoH fallback), and `RelayHealth` sees
   whether apps' connections actually get answers. UDP ASSOCIATE is passed through only for a SOCKS5 upstream
   reached directly, without a chain.
+- hev keeps running across repairs, network switches, rotations and upstream settings changes: the relay
+  (`LocalSocksServer`) keeps its port and only its `upstream` is swapped (null = refuse while rebuilding). Only
+  `tunnel engine …` repairs and full reconnects restart hev. See the fake-IP gotcha below.
 - The app excludes itself from the VPN (`addDisallowedApplication(packageName)`), so relay, WireGuard,
   reputation and Mullvad API sockets go direct. With `ONLY_SELECTED` split mode the app simply isn't in the
   allowed list.
@@ -80,6 +83,11 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
   reconnects/repairs don't leak. Kill switch on also sets `includeAllNetworks` on the VPN configuration; LAN bypass
   sets `excludeLocalNetworks` plus excluded routes, and the relay connects private IPs / local names directly.
 - No UDP: the relay refuses UDP ASSOCIATE (apps fall back to TCP); DNS is hev's fake-IP (100.64/10) mapdns.
+- hev keeps running across repairs, network switches, rotations and upstream settings changes, as on Android: the
+  bridge's `start` replaces only the upstream (and WireGuard); the SOCKS front keeps its port, and `socks` with the
+  same user/pass returns it (`startUpstream` reuses them while hev runs). While the upstream is down the front refuses
+  connections (`route()` in `proxy.go`, never an old or unchained upstream) and refuses fake IPs with reply 4. Only
+  `tunnel engine …` repairs, hev's thread ending by itself (`Hev.died`) and full reconnects restart hev.
 - App ↔ tunnel: settings JSON in the App Group (`group.dev.resproxy`), secrets in the Keychain (access group
   `$(AppIdentifierPrefix)dev.resproxy.shared`), commands and status via `sendProviderMessage` (`TunnelMessage`),
   last status / usage as files in the App Group.
@@ -101,10 +109,20 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
    off leaves traffic blocked until "New IP". Failed or UNKNOWN checks are retried by the health loop. Turning
    checks off opens the gate.
 4. **Kill switch** on (default): failures put the tunnel into `PROXY_DOWN` with traffic blocked, and it keeps
-   retrying. Off: failures disconnect.
-5. **Never fall back to an unchained connection** when the selected VPN can't be set up (`chainBroken`).
+   retrying. Off: traffic goes direct while it keeps retrying.
+5. **On stays on.** Once the user turns the tunnel on (`wasConnected`), only Disconnect (app, notification, tile) or
+   losing the VPN permission (another VPN app, system settings) turns it off. Every other failure retries forever:
+   `fail()` keeps the service in the foreground (`PROXY_DOWN` "… — retrying") instead of stopping it, the service's
+   `supervise()` loop reconnects with backoff (`KeepAlive.backoffMs`: 5 s … 2 min) whenever nothing is running, and
+   `DeadManAlarm` (an exact alarm the service keeps re-arming 60 s ahead; `KeepAliveReceiver` restarts the tunnel when
+   it fires, i.e. when the process died), `KeepAliveJob` (JobScheduler, every 15 min, persisted, plus a one-shot after
+   `onDestroy`), boot / update, opening the app and unlocking the phone (`USER_PRESENT` → `kick`) restart or hurry it. A failed reconnect keeps the old TUN
+   open with the kill switch (traffic blocked, not direct). `onRevoke` with the permission still granted reconnects.
+   Everything is written to the diagnostics log (`data/DiagLog.kt`, `files/diag.log`, Settings → Diagnostics),
+   including why the previous process ended (`ApplicationExitInfo`).
+6. **Never fall back to an unchained connection** when the selected VPN can't be set up (`chainBroken`).
    That would show the real IP to the proxy.
-6. Mullvad device keys are **per install** unless the user explicitly shares one: `MullvadAccount.device` goes into a
+7. Mullvad device keys are **per install** unless the user explicitly shares one: `MullvadAccount.device` goes into a
    backup only when "Share Mullvad device" is ticked at export (`BackupPayload.mullvadDevice`); importing it removes
    the importer's own different device from the account. Otherwise only the account number travels. Never share it
    implicitly. Both apps list the account's devices (Settings → VPN) and can remove stale ones.
@@ -112,11 +130,11 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
    on mullvad.net / by another install is detected when Settings → VPN opens and on VPN-handshake repairs; the install
    is then `signedOut` and never re-registers by itself (that would silently take a slot): connect fails with "Signed
    out of Mullvad" until the user taps Log in.
-7. Secrets (accounts, VPN profiles, Mullvad, API keys) are stored encrypted with Keystore AES-GCM
+8. Secrets (accounts, VPN profiles, Mullvad, API keys) are stored encrypted with Keystore AES-GCM
    (`data/SecretStore.kt`). Backups are PBKDF2 + AES-GCM (`data/Backup.kt`, prefix `resproxy-backup-v1:`).
-8. Never show the proxy password, the API keys or the backup passphrase in UI or logs (including the extension's
+9. Never show the proxy password, the API keys or the backup passphrase in UI or logs (including the extension's
    Diagnostics log in `chrome.storage.session`).
-9. Chrome: secrets are AES-GCM encrypted with a non-extractable key in IndexedDB (`background/store.ts`); only the
+10. Chrome: secrets are AES-GCM encrypted with a non-extractable key in IndexedDB (`background/store.ts`); only the
    service worker writes storage (pages go through the message API in `shared/protocol.ts`).
 
 ## Layout (Android, under `android/`)
@@ -126,7 +144,7 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 | `app/src/main/java/dev/resproxy/App.kt` | `AppContainer` (manual DI): repos, `resolveVpn`, Mullvad login, backup export/import, migrations |
 | `data/` | `Models.kt` (Account, AppSettings, ConnectionSettings, VpnProfile, MullvadAccount, `VpnExit`), `Repositories.kt` (DataStore repos incl. `VpnRepository`), `SecretStore.kt`, `Backup.kt` |
 | `vpn/ProxyVpnService.kt` | TUN lifecycle, `watchSettings` (live apply), `healthLoop` (stall/handshake/engine detection), `repair`, network-change callback, reputation check + auto-rotate |
-| `vpn/` other | `HevConfig` (YAML), `Routes` (LAN-bypass route complement), `TunnelState` (status + controller), `SystemHooks` (boot receiver, QS tile), `TunnelNative` (JNI) |
+| `vpn/` other | `HevConfig` (YAML), `Routes` (LAN-bypass route complement), `TunnelState` (status + controller), `SystemHooks` (boot receiver, QS tile), `KeepAlive` (reconnect policy, `KeepAliveJob` watchdog), `TunnelNative` (JNI) |
 | `net/` | `Upstream` (SOCKS5/HTTP clients, RTT samples), `LoopbackServers` (relay, HTTP proxy, `RelayHealth`), `Resolver` (system DNS + DoH), `WireGuard` (config parser + JNI), `Mullvad` (API, relay list, wg-quick builder), `X25519`, `ProxyProbe`, `LatencyProbe` (parallel ICMP ping to every Mullvad relay / profile endpoint; results sort the Settings → VPN list and the home VPN picker) |
 | `provider/` | Credential presets per provider (`Presets.kt`), location catalogs (`ProviderLocations.kt`) |
 | `reputation/` | Sources, parsers, `ReputationAggregator` verdict rules |
@@ -236,7 +254,8 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
   - `dumpsys connectivity` for TUN routes.
   - The browser to `https://ipinfo.io/ip` for real traffic through the tunnel.
   - `svc wifi disable/enable` for network-change repair.
-- `run-as dev.resproxy [--user N]` works on debug builds.
+- `run-as dev.resproxy [--user N]` works on debug builds. `cat files/diag.log` is the tunnel's event log;
+  `dumpsys activity exit-info dev.resproxy` says why each user's process ended.
 
 ## Gotchas learned the hard way
 
@@ -248,9 +267,11 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 - **Sticky exit nodes die.** The proxy still logs us in but answers every CONNECT with SOCKS "host unreachable"
   (or HTTP 502/503/504). Repairs and reconnects reuse the remembered session, so the tunnel sat in `PROXY_DOWN`
   forever (seen with Geonode on one Android user while others were fine). Android: two such health probes in a
-  row (`exitNodeDead` in `net/Upstream.kt`) switch to a new session. iOS does the same in `healthLoop`
-  (`deadExitProbes`), keyed on the helper's error code `"refused"` (any `refusedError`: SOCKS5 reply 1–8, HTTP 5xx on
-  CONNECT). Chrome doesn't do this yet (it gets the same code from the helper but ignores it).
+  row (`exitNodeDead` in `net/Upstream.kt`) switch to a new session. Chrome does the same (`deadExitProbes` in
+  `background/tunnel.ts`): direct mode sees the gateway's 502–504 on the probe, helper mode a reply with code
+  `refused` (the helper tags its `refusedError` that way, `errorCode` in `main.go`). iOS does the same in
+  `healthLoop` (`deadExitProbes`, code `refused`).
+  `cmd/testproxy` simulates it: a stdin line `kill <text>` kills sessions whose password contains it (used by e2e).
 - IPRoyal SOCKS5 has no UDP, so apps fall back to TCP. The default session lifetime is the maximum
   (`MAX_LIFETIME_MINUTES`, 7 days, IPRoyal's limit). The Geonode preset caps it at 1440 min. Schema 3
   migrated the old 1440 default to 7 days.
@@ -269,12 +290,44 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
   those with the network's DNS and goes direct if they're private. Public names are never resolved locally.
 - A city can be targeted without a state (both providers); with "Any state" the picker lists every city in
   the country.
+- **Android doesn't restart a killed VPN service.** After `kill -9` (what a low-memory kill looks like) neither
+  `START_STICKY` nor Always-on brought it back within 6 minutes, and the 15-min job is too slow, so with lockdown the
+  profile was offline (without lockdown, unprotected). The dead man's alarm restarts it within ~60 s. Exact alarms
+  (`USE_EXACT_ALARM`, granted at install for a sideloaded app) are allowed to start a foreground service from the
+  background; plain jobs may not be unless the app ignores battery optimizations (Protection → Run in the background).
+- **Never call `connect()` from a worker** (health loop, stats loop, check job): its `teardown()` cancels the worker,
+  which aborts the connect at its next suspend point and leaves the tunnel DISCONNECTED with nothing to restart it.
+  That was the "Disconnected in the morning" bug: after an outage of a few minutes the health loop's third failed
+  repair called `connect()` inline. Use `reconnectAsync()`.
 - `LoopbackServer.stop` iterates the concurrent socket set directly: Kotlin `toList()` on it threw
   `NoSuchElementException` when a connection closed mid-copy, which crashed the app during a repair.
 - Users paste whole proxy lines or usernames with targeting params. Presets strip existing params, and the UI
   shows the base username.
 - SOCKS reply codes 1–8 (`SocksRefusedException`) mean the target failed, not the proxy; they don't count as
-  relay failures. Auto-repair needs failures across ≥2 distinct hosts with no successes for 20 s.
+  relay failures. Auto-repair needs failures across ≥2 distinct hosts with no successes for 20 s. A relay connection
+  where the app sent data and got nothing back counts as failed after 20 s (`NO_RESPONSE_MS`), not only when the app
+  finally closes it (apps keep dead connections open for minutes).
+- **Restarting hev breaks apps while showing all green.** hev's fake-IP DNS table (100.64/10, TTL 1 s) lives inside
+  hev and starts over on every restart, handing out the same addresses again in a new order. Browsers cache answers
+  for about a minute, so after a restart their cached addresses point nowhere or at a different site, while our probe
+  and IP check (which don't use the TUN) pass. Repairs used to restart hev every time (network switches, VPN handshake,
+  a false "engine stalled"), which looked like "connected, clean IP, 0 B/s, nothing loads" until a manual reconnect.
+  Don't restart hev unless hev itself is broken. The relay refuses fake IPs it is still handed (reply 4) and logs them.
+- hev's stats are from its own side: tx = read from the TUN (apps' upload), rx = written to it (download). The Android
+  meter had them swapped, which also made the old "engine stalled" check watch downloads and fire during streaming.
+  The check now needs: no relay connection open or opened for 30 s while apps sent > 8 KB, or hev's thread gone
+  (`TProxyIsRunning`). The diagnostics log gets a `health:` relay summary every 15 min.
+- **One WireGuard key on one server works for one tunnel only.** Two installs sharing a Mullvad device (several
+  Android users on one phone, each with its own tunnel, all running at once) that land on the same relay keep taking
+  the session from each other: the server answers one endpoint per key. It looks like "connected, clean IP, hangs
+  every minute, Connection reset", worse right after switching Android user (both sides busy). The tell is the
+  handshake count in the `health:` log line: one per 2 minutes is normal, 3–4 is a clash. Android: the relay for a
+  location is chosen by a per-install slot (`AppContainer.vpnSlot`: ANDROID_ID hash + a shift kept in
+  `files/vpn_slot`, `MullvadClient.pick(code, relays, slot)`), and 3 renewals within 130 s move the install to another
+  relay of the location (`nextVpnServer`, repair "VPN server was shared with another profile"). With a fixed
+  hostname (the VPN picker lists each city's servers, so installs can be pinned to different ones), a one-relay
+  location or an imported profile it can only warn. The `VPN:` log line names relay and device.
+  Chrome and iOS still pick by weight and don't detect this.
 - Network changes: `registerDefaultNetworkCallback` didn't fire usefully for the excluded VPN app; use a
   `NOT_VPN` + `INTERNET` `NetworkRequest` and treat "new network after a loss" as a switch.
 - Reputation reports are cached per IP for 1 h, and a sticky session keeps the same IP. When API keys change

@@ -118,15 +118,15 @@ func (e *codedError) Unwrap() error { return e.err }
 
 func withCode(code string, err error) error { return &codedError{code, err} }
 
-// errorCode is the reply's "code": the tagged code, else "refused" when the proxy answered but couldn't reach the
-// target (for the probe target: the sticky session's exit node is gone), else "".
+// errorCode is the reply's "code": an explicit withCode, or "refused" when the proxy answered but couldn't reach the
+// target. For the probe that means a sticky session's exit node went offline; the extension / iOS then start a new one.
 func errorCode(err error) string {
 	var ce *codedError
 	if errors.As(err, &ce) {
 		return ce.code
 	}
-	var refused *refusedError
-	if errors.As(err, &refused) {
+	var re *refusedError
+	if errors.As(err, &re) {
 		return "refused"
 	}
 	return ""
