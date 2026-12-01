@@ -170,3 +170,12 @@ func Java_dev_resproxy_net_Tailnet_nativeNetworkChanged(env *C.JNIEnv, cls C.jcl
 		n.NetworkChanged()
 	}
 }
+
+//export Java_dev_resproxy_net_Tailnet_nativeControlExchange
+func Java_dev_resproxy_net_Tailnet_nativeControlExchange(env *C.JNIEnv, cls C.jclass, snapshot, id, result C.jstring) C.jstring {
+	n := node()
+	if n == nil {
+		return jStr(env, "")
+	}
+	return jStr(env, n.ControlExchange(goStr(env, snapshot), goStr(env, id), goStr(env, result)))
+}
