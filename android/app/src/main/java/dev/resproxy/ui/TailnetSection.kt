@@ -1,11 +1,13 @@
 package dev.resproxy.ui
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,8 +16,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -26,11 +30,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import dev.resproxy.AppContainer
 import dev.resproxy.container
 import dev.resproxy.data.AppSettings
 import dev.resproxy.data.SplitMode
@@ -55,6 +61,59 @@ fun tailnetSummary(s: TailnetSettings, st: TailnetStatus?): String = when {
     else -> "Connecting…"
 }
 
+/** Home screen card: the tailnet's state, an on/off switch and, when needed, Log in. Tapping it opens Settings → Tailnet. */
+@Composable
+fun TailnetCard(s: TailnetSettings, onOpen: () -> Unit) {
+    val ctx = LocalContext.current
+    val c = ctx.container
+    val scope = rememberCoroutineScope()
+    val ui by c.tailnet.ui.collectAsState()
+    val start = rememberTailnetStart()
+    val st = ui.status
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).clickable(onClick = onOpen).padding(vertical = 10.dp)) {
+                    Text("Tailnet", style = MaterialTheme.typography.labelMedium)
+                    val running = s.enabled && st != null && st.running
+                    val title = when {
+                        ui.error != null && s.enabled -> "Couldn't start"
+                        running -> st!!.dnsName.substringBefore('.').ifEmpty { "Connected" }
+                        else -> tailnetSummary(s, st)
+                    }
+                    Text(title, style = MaterialTheme.typography.titleMedium)
+                    if (running && st!!.ips.isNotEmpty()) {
+                        Text(st.ips.first(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Switch(s.enabled, { v -> scope.launch { setTailnetEnabled(c, v, start) } })
+            }
+            if (s.enabled && st != null && st.needsLogin && st.authUrl.isNotEmpty()) {
+                Button(onClick = { openLogin(ctx, st.authUrl) }, modifier = Modifier.padding(bottom = 8.dp)) { Text("Log in") }
+            }
+        }
+    }
+}
+
+/** Starts the service for the tailnet, asking for the VPN permission first if needed (with the proxy off the tailnet is its own VPN). */
+@Composable
+private fun rememberTailnetStart(): () -> Unit {
+    val ctx = LocalContext.current
+    val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (it.resultCode == Activity.RESULT_OK) TunnelController.resume(ctx)
+    }
+    return { VpnService.prepare(ctx)?.let { consent.launch(it) } ?: TunnelController.resume(ctx) }
+}
+
+private suspend fun setTailnetEnabled(c: AppContainer, on: Boolean, start: () -> Unit) {
+    c.settings.update { it.copy(tailnet = it.tailnet.copy(enabled = on)) }
+    if (on) start()
+}
+
+private fun openLogin(ctx: Context, url: String) {
+    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+}
+
 /** Settings → Tailnet: this phone as a device in the user's tailnet, without the Tailscale app. */
 @Composable
 fun TailnetSettingsPage(s: AppSettings, update: ((AppSettings) -> AppSettings) -> Unit) {
@@ -67,18 +126,11 @@ fun TailnetSettingsPage(s: AppSettings, update: ((AppSettings) -> AppSettings) -
     fun edit(f: (TailnetSettings) -> TailnetSettings) = update { it.copy(tailnet = f(it.tailnet)) }
     var confirmLogout by remember { mutableStateOf(false) }
     var logoutError by remember { mutableStateOf<String?>(null) }
-    // With the proxy off the tailnet runs as its own VPN, which needs Android's VPN permission like the proxy does.
-    val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == Activity.RESULT_OK) TunnelController.resume(ctx)
-    }
-    fun start() = VpnService.prepare(ctx)?.let { consent.launch(it) } ?: TunnelController.resume(ctx)
+    val start = rememberTailnetStart()
 
     SettingsGroup {
         SwitchRow("Join my tailnet", "This phone becomes a device in your Tailscale network, with the proxy on or off. No Tailscale app needed", t.enabled) { v ->
-            scope.launch {
-                c.settings.update { it.copy(tailnet = it.tailnet.copy(enabled = v)) }
-                if (v) start()
-            }
+            scope.launch { setTailnetEnabled(c, v, start) }
         }
     }
     Hint(
@@ -94,16 +146,14 @@ fun TailnetSettingsPage(s: AppSettings, update: ((AppSettings) -> AppSettings) -
                 ui.error != null -> SettingRow("Couldn't start", ui.error)
                 (tunnel.phase == Phase.DISCONNECTED || tunnel.phase == Phase.ERROR) && st == null -> {
                     SettingRow("Not running", "Start it to connect this phone to the tailnet")
-                    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { Button(onClick = ::start) { Text("Start") } }
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { Button(onClick = start) { Text("Start") } }
                 }
                 st == null -> SettingRow("Starting…")
                 st.needsLogin -> {
                     SettingRow("Log in to add this phone", "Approve it in your browser, or paste an auth key below")
                     if (st.authUrl.isNotEmpty()) {
                         Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                            Button(onClick = { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(st.authUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } }) {
-                                Text("Log in")
-                            }
+                            Button(onClick = { openLogin(ctx, st.authUrl) }) { Text("Log in") }
                         }
                     }
                 }

@@ -52,6 +52,7 @@ class MainActivity : ComponentActivity() {
                             onSettings = { nav.navigate("settings") },
                             onAccount = { p -> nav.navigate("account/${p.name}") },
                             onVpnSettings = { nav.navigate("settings/${SettingsPage.VPN.name}") },
+                            onTailnetSettings = { nav.navigate("settings/${SettingsPage.TAILNET.name}") },
                         )
                     }
                     composable("account/{provider}") { entry ->
