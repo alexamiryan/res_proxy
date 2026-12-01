@@ -38,11 +38,23 @@ const dedupeKey = (p: StaticProxy) => [p.host.toLowerCase(), p.httpPort, p.socks
  * (IPRoyal ISP: 12323 HTTP ↔ 12324 SOCKS5, the other port filled in). Blank lines, `#` comments and lines that
  * aren't a proxy are skipped; duplicates (same host, ports and username) are merged.
  */
+/**
+ * A CSV row from a dashboard export (`host,port,user,pass[,link]`, `,` `;` or tab, quotes stripped) as a
+ * `host:port:user:pass [link]` line; any other line is returned as it is (a header row then isn't a proxy).
+ */
+export function csvToLine(line: string): string {
+  if (!/[,;\t]/.test(line)) return line
+  const f = line.split(/[,;\t]/).map((x) => x.trim().replace(/^"(.*)"$/, '$1').trim())
+  if (f.length < 4 || !/^\d+$/.test(f[1])) return line
+  const link = f.slice(4).find((x) => /^https?:\/\//i.test(x))
+  return `${f[0]}:${f[1]}:${f[2]}:${f[3]}` + (link ? ` ${link}` : '')
+}
+
 export function parseProxyList(text: string, provider: Provider, type: ProxyType): StaticProxy[] {
   const out: StaticProxy[] = []
   const seen = new Map<string, StaticProxy>()
   for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim()
+    const line = csvToLine(raw.trim())
     if (!line || line.startsWith('#')) continue
     const [main, ...rest] = line.split(/\s+/)
     const l = parseLine(main)

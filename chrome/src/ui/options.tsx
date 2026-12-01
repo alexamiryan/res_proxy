@@ -285,6 +285,24 @@ function ProxyList({ state, provider, type, adopt }: { state: UiState; provider:
         </Hint>
         <div class="actions">
           <button class="btn" onClick={() => setEdit(emptyStaticProxy(type))}>Add one by hand</button>
+          {/* A text or CSV file with one proxy per line (an order exported from the dashboard). */}
+          <label class={`btn${busy ? ' disabled' : ''}`}>
+            Load from file
+            <input type="file" accept=".txt,.csv,.tsv,text/plain,text/csv" style="display:none" disabled={busy}
+              onChange={(e) => {
+                const input = e.currentTarget
+                const file = input.files?.[0]
+                input.value = ''
+                if (!file) return
+                void run(async () => {
+                  if (file.size > 1 << 20) throw new Error('The file is larger than 1 MB.')
+                  const n = await send<number>({ type: 'addProxies', provider, proxyType: type, text: await file.text() })
+                  if (!n) throw new Error(`No proxies found in ${file.name} (one per line: host:port:username:password, or CSV).`)
+                  await adopt(type)
+                  return `Loaded ${n} ${n === 1 ? 'proxy' : 'proxies'} from ${file.name}.`
+                })
+              }} />
+          </label>
           <button class="btn primary" disabled={busy || !text.trim()} onClick={() => void run(async () => {
             const n = await send<number>({ type: 'addProxies', provider, proxyType: type, text })
             setText('')

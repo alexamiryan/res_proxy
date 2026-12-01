@@ -30,7 +30,8 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   IPRoyal residential / ISP / mobile, Geonode residential / ISP, mobileproxy.space mobile. UIs list `Provider.shown`
   instead of hard-coding providers. Adding a provider = a table entry, an `Account` intro / API fields, balance parsing.
 - One `Account` per provider: residential login + `proxies` (ISP / mobile `StaticProxy` entries, encrypted with the
-  account) + API tokens. Settings only hold the selection (`provider`, `proxyType`, `proxyId`).
+  account; added by paste, "Load from file" (text or CSV export, same parser) or the provider's API) + API tokens.
+  All of it travels in backups; each device keeps its own `proxyId` on import. Settings only hold the selection (`provider`, `proxyType`, `proxyId`).
 - Static proxies are used verbatim (no targeting, no sessions). New IP: ISP → next proxy of the account; mobile → GET its
   `rotateUrl` and re-check after ~15 s. `keepIp` (default ISP) disables every automatic change (auto-rotate, the dead
   exit-node switch); every UI asks twice before New IP and picking another IP, Android also before switching product or

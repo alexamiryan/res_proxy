@@ -192,10 +192,25 @@ public enum Providers {
     /// an `http(s)://` URL after whitespace is the change-IP link. A plain port is HTTP unless the scheme says SOCKS5;
     /// IPRoyal ISP fills in the other port (HTTP 12323 ↔ SOCKS5 12324). Blank lines, `#` comments and lines that aren't
     /// proxies are skipped; duplicates (same host, ports and username) are merged.
+    /// A CSV row from a dashboard export (`host,port,user,pass[,link]`, `,` `;` or tab, quotes stripped) as a
+    /// `host:port:user:pass [link]` line; any other line is returned as it is (a header row then isn't a proxy).
+    public static func csvToLine(_ line: String) -> String {
+        let seps: Set<Character> = [",", ";", "\t"]
+        guard line.contains(where: { ch in seps.contains(ch) }) else { return line }
+        let f: [String] = line.split(omittingEmptySubsequences: false, whereSeparator: { ch in seps.contains(ch) }).map { part in
+            var x = String(part).trimmingCharacters(in: .whitespaces)
+            if x.count >= 2, x.hasPrefix("\""), x.hasSuffix("\"") { x = String(x.dropFirst().dropLast()) }
+            return x.trimmingCharacters(in: .whitespaces)
+        }
+        guard f.count >= 4, !f[1].isEmpty, f[1].allSatisfy({ ch in ch.isASCII && ch.isNumber }) else { return line }
+        let link = f.dropFirst(4).first { x in x.lowercased().hasPrefix("http://") || x.lowercased().hasPrefix("https://") }
+        return "\(f[0]):\(f[1]):\(f[2]):\(f[3])" + (link.map { l in " " + l } ?? "")
+    }
+
     public static func parseProxyList(_ text: String, provider: Provider, type: ProxyType) -> [StaticProxy] {
         var out: [StaticProxy] = []
         for raw in text.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
+            let line = csvToLine(raw.trimmingCharacters(in: .whitespaces))
             if line.isEmpty || line.hasPrefix("#") { continue }
             let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
             guard let first = tokens.first, let pl = Presets.parseProxyLine(first), let host = pl.host, !host.isEmpty,

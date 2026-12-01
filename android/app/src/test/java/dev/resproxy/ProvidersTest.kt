@@ -146,6 +146,24 @@ class ProvidersTest {
         assertEquals(listOf("IPROYAL:exp:soon"), Providers.dueAlerts(s, listOf(a), mapOf(Provider.IPROYAL to plenty), now).map { it.key })
     }
 
+    /** ISP / mobile lists, tokens and the new settings survive a backup (Android → Android). */
+    @Test fun backupKeepsProxiesAndNewSettings() {
+        val acc = Account(
+            Provider.IPROYAL, "u", "p", apiToken = "t1", apiToken2 = "t2",
+            proxies = listOf(
+                StaticProxy(id = "i1", name = "Pixel 8", host = "1.2.3.4", httpPort = 12323, socksPort = 12324, username = "a", password = "b", expiresAt = 5),
+                StaticProxy(id = "m1", type = ProxyType.MOBILE, host = "m.example", httpPort = 7001, rotateUrl = "https://x/rot", remoteId = "9"),
+            ),
+        )
+        val s = AppSettings(
+            proxyType = ProxyType.ISP, proxyId = "i1", keepIp = setOf(ProxyType.ISP, ProxyType.MOBILE),
+            balanceAlerts = false, lowTrafficMb = 300, lowDays = 7,
+        )
+        val payload = dev.resproxy.data.BackupPayload(createdAt = 1, settings = s, accounts = listOf(acc, Account(Provider.MOBILEPROXY, apiToken = "mps")))
+        val back = dev.resproxy.data.BackupCrypto.open(dev.resproxy.data.BackupCrypto.seal(payload, "pw".toCharArray()), "pw".toCharArray())
+        assertEquals(payload, back)
+    }
+
     @Test fun failedFetchKeepsLastFigures() {
         val prev = Balance(Provider.IPROYAL, trafficLeftBytes = 500, ispExpiry = 9, fetchedAt = 1)
         val failed = Balance(Provider.IPROYAL, fetchedAt = 2, error = "IPRoyal API error 502")

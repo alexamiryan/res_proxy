@@ -85,7 +85,7 @@ object Providers {
     fun parseProxyList(text: String, provider: Provider, type: ProxyType): List<StaticProxy> {
         val out = LinkedHashMap<String, StaticProxy>()
         for (raw in text.lines()) {
-            val line = raw.trim()
+            val line = csvToLine(raw.trim())
             if (line.isEmpty() || line.startsWith("#")) continue
             val parts = line.split(Regex("\\s+"))
             val rotate = parts.drop(1).firstOrNull { it.startsWith("http://", true) || it.startsWith("https://", true) }.orEmpty()
@@ -94,6 +94,17 @@ object Providers {
             if (key !in out) out[key] = p
         }
         return out.values.toList()
+    }
+
+    /**
+     * A CSV row from a dashboard export (`host,port,user,pass[,link]`, `,` `;` or tab, quotes stripped) as a
+     * `host:port:user:pass [link]` line; any other line is returned as it is (a header row then isn't a proxy).
+     */
+    internal fun csvToLine(line: String): String {
+        if (line.none { it == ',' || it == ';' || it == '\t' }) return line
+        val f = line.split(',', ';', '\t').map { it.trim().removeSurrounding("\"").trim() }
+        if (f.size < 4 || f[1].isEmpty() || !f[1].all(Char::isDigit)) return line
+        return "${f[0]}:${f[1]}:${f[2]}:${f[3]}" + f.drop(4).firstOrNull { it.startsWith("http", true) }?.let { " $it" }.orEmpty()
     }
 
     private fun parseLine(t: String, provider: Provider, type: ProxyType): StaticProxy? {

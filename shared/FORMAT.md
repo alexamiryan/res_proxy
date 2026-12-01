@@ -134,7 +134,10 @@ normalized to lowercase `[a-z0-9]` ("New York" → `newyork`); empty means "any"
   password verbatim (trimmed), no targeting or session; gateway overrides don't apply. Protocol: the chosen one if the
   proxy has a port for it, otherwise the one it has (SOCKS5 first).
 - Pasted proxy lists, one per line: `host:port:user:pass`, `user:pass@host:port`, or `socks5://` / `http://user:pass@host:port`;
-  an `http(s)://…` URL after whitespace on the same line is the change-IP link. A plain port is HTTP unless the scheme
+  an `http(s)://…` URL after whitespace on the same line is the change-IP link. CSV lines (files exported from a
+  dashboard): fields split on `,` `;` or tab, surrounding quotes stripped; with at least 4 fields and a numeric second one
+  they are `host, port, username, password[, change-IP link]`, otherwise the line is read as above (a header row is
+  skipped as not a proxy). The same rules apply to a loaded text / CSV file. A plain port is HTTP unless the scheme
   says SOCKS5. IPRoyal ISP: HTTP 12323 ↔ SOCKS5 12324 (the other port is filled in). Duplicates (same host, ports and
   username) are merged.
 

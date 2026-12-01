@@ -4,6 +4,7 @@
 
 import ResProxyCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ProvidersView: View {
     @EnvironmentObject var model: AppModel
@@ -48,6 +49,10 @@ struct AccountView: View {
     @State private var loaded = false
     @State private var editing: StaticProxy?
     @State private var pasteType: ProxyType?
+    /// "Load from file": which list the picked text / CSV file goes into, and the result shown afterwards.
+    @State private var fileType: ProxyType?
+    @State private var importingFile = false
+    @State private var fileMsg: String?
     @State private var refreshing = false
     @State private var refreshMsg: String?
     @State private var balanceBusy = false
@@ -99,6 +104,14 @@ struct AccountView: View {
                 }
             }
         }
+        .fileImporter(isPresented: $importingFile, allowedContentTypes: [.plainText, .commaSeparatedText, .tabSeparatedText, .text]) { result in
+            guard let t = fileType else { return }
+            fileType = nil
+            fileMsg = loadFile(result, type: t)
+        }
+        .alert(fileMsg ?? "", isPresented: Binding(get: { fileMsg != nil }, set: { shown in if !shown { fileMsg = nil } })) {
+            Button("OK", role: .cancel) {}
+        }
         .sheet(item: $pasteType) { t in
             NavigationStack {
                 PasteProxiesView(provider: provider, type: t) { list in
@@ -109,6 +122,24 @@ struct AccountView: View {
     }
 
     // MARK: proxy lists
+
+    /// Reads a text / CSV file with one proxy per line into the [type] list; returns the message to show.
+    private func loadFile(_ result: Result<URL, Error>, type: ProxyType) -> String {
+        switch result {
+        case .failure(let e):
+            return "Couldn't open the file: \(e.localizedDescription)"
+        case .success(let url):
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url) else { return "Couldn't read \(url.lastPathComponent)." }
+            if data.count > 1 << 20 { return "The file is larger than 1 MB." }
+            let text = String(decoding: data, as: UTF8.self)
+            let list = Providers.parseProxyList(text, provider: provider, type: type)
+            if list.isEmpty { return "No proxies found in \(url.lastPathComponent) (one per line: host:port:username:password, or CSV)." }
+            model.updateAccount(provider) { acc in acc.proxies = Providers.addProxies(acc.proxies, list) }
+            return "Loaded \(list.count) \(type.label) prox\(list.count == 1 ? "y" : "ies")."
+        }
+    }
 
     @ViewBuilder private func proxySection(_ t: ProxyType) -> some View {
         let list = stored.proxies(t)
@@ -133,6 +164,7 @@ struct AccountView: View {
                 model.updateAccount(provider) { acc in acc.proxies.removeAll { x in ids.contains(x.id) } }
             }
             Button { pasteType = t } label: { Label("Add proxies…", systemImage: "plus") }
+            Button { fileType = t; importingFile = true } label: { Label("Load from file…", systemImage: "doc") }
             if provider.canImportProxies && t == .MOBILE {
                 Button { refresh() } label: {
                     HStack {

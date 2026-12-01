@@ -132,3 +132,23 @@ describe('proxy types', () => {
     expect(buildEndpoint(p)).toEqual({ host: 'h2', port: 1, protocol: 'HTTP', username: 'u', password: '' })
   })
 })
+
+describe('backups keep ISP / mobile lists and the new settings', () => {
+  it('round-trips through seal / open', async () => {
+    const { seal, open, normPayload } = await import('../src/core/backup')
+    const acc = {
+      ...emptyAccount('IPROYAL'), username: 'u', password: 'p', apiToken: 't1', apiToken2: 't2',
+      proxies: [
+        { ...emptyStaticProxy('ISP'), id: 'i1', name: 'Pixel 8', host: '1.2.3.4', httpPort: 12323, socksPort: 12324, username: 'a', password: 'b', expiresAt: 5 },
+        { ...emptyStaticProxy('MOBILE'), id: 'm1', host: 'm.example', httpPort: 7001, rotateUrl: 'https://x/rot', remoteId: '9' },
+      ],
+    }
+    const settings = { ...defaultSettings(), proxyType: 'ISP' as const, proxyId: 'i1', keepIp: ['ISP', 'MOBILE'] as ProxyType[], balanceAlerts: false, lowTrafficMb: 300, lowDays: 7 }
+    const payload = normPayload({ version: 1, createdAt: 1, settings, accounts: [acc, { ...emptyAccount('MOBILEPROXY'), apiToken: 'mps' }] })
+    const back = await open(await seal(payload, 'pw'), 'pw')
+    expect(back).toEqual(payload)
+    expect(back.accounts[0].proxies.map((p) => p.name)).toEqual(['Pixel 8', ''])
+    expect(back.settings.keepIp).toEqual(['ISP', 'MOBILE'])
+    expect(back.settings.lowDays).toBe(7)
+  })
+})

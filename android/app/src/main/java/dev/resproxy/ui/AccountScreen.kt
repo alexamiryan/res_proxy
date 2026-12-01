@@ -1,5 +1,10 @@
 package dev.resproxy.ui
 
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -244,6 +249,8 @@ fun AccountScreen(provider: Provider, canGoBack: Boolean, onDone: () -> Unit) {
     )
 }
 
+private const val MAX_FILE_BYTES = 1 shl 20
+
 private fun providerIntro(p: Provider) = when (p) {
     Provider.IPROYAL -> "IPRoyal sells rotating residential traffic, static ISP IPs and dedicated mobile proxies. Set up the ones you bought."
     Provider.GEONODE -> "Geonode: rotating residential traffic and static ISP IPs."
@@ -270,8 +277,46 @@ private fun StaticProxiesGroup(
     save: suspend ((List<StaticProxy>) -> List<StaticProxy>) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val ctx = LocalContext.current
     var pasting by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<StaticProxy?>(null) }
+
+    /** Adds [added], skipping ones already in the list (same host, ports and username). */
+    fun addAll(added: List<StaticProxy>) {
+        scope.launch {
+            save { all ->
+                val key = { p: StaticProxy -> listOf(p.host, p.httpPort, p.socksPort, p.username) }
+                val have = all.map(key).toSet()
+                all + added.filter { key(it) !in have }
+            }
+        }
+    }
+
+    // A text or CSV file with one proxy per line (an order exported from the dashboard).
+    val openFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val text = runCatching {
+                withContext(Dispatchers.IO) {
+                    ctx.contentResolver.openInputStream(uri)?.use { input ->
+                        val bytes = input.readBytes()
+                        if (bytes.size > MAX_FILE_BYTES) throw java.io.IOException("the file is larger than 1 MB")
+                        bytes.decodeToString()
+                    }.orEmpty()
+                }
+            }.getOrElse { e ->
+                Toast.makeText(ctx, "Couldn't read the file: ${e.message}", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val found = Providers.parseProxyList(text, provider, type)
+            if (found.isEmpty()) {
+                Toast.makeText(ctx, "No proxies found in the file (one per line: host:port:username:password, or CSV)", Toast.LENGTH_LONG).show()
+            } else {
+                addAll(found)
+                Toast.makeText(ctx, "Loaded ${found.size} ${type.label} prox${if (found.size == 1) "y" else "ies"}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     SettingsGroup("${type.label} proxies") {
         if (list.isEmpty()) Hint(
             if (type == ProxyType.ISP) "Static IPs: each line from your order is one proxy (host:port:username:password)."
@@ -292,19 +337,16 @@ private fun StaticProxiesGroup(
         }
         GroupDivider()
         Row(Modifier.padding(horizontal = 8.dp)) {
-            TextButton(onClick = { pasting = true }) { Text("Paste proxies") }
+            TextButton(onClick = { pasting = true }) { Text("Paste") }
+            TextButton(onClick = { openFile.launch(arrayOf("text/*", "application/csv", "application/vnd.ms-excel", "application/octet-stream")) }) {
+                Text("Load from file")
+            }
             TextButton(onClick = { editing = StaticProxy(type = type) }) { Text("Add one") }
         }
     }
     if (pasting) PasteDialog(provider, type, onDismiss = { pasting = false }) { added ->
         pasting = false
-        scope.launch {
-            save { all ->
-                val key = { p: StaticProxy -> listOf(p.host, p.httpPort, p.socksPort, p.username) }
-                val have = all.map(key).toSet()
-                all + added.filter { key(it) !in have }
-            }
-        }
+        addAll(added)
     }
     editing?.let { e ->
         ProxyEditor(e, onDismiss = { editing = null }) { done ->

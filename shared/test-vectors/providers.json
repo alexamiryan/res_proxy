@@ -78,6 +78,58 @@
           "rotateUrl": ""
         }
       ]
+    },
+    {
+      "name": "csv export: header skipped, quotes stripped, comma / semicolon / tab, link column",
+      "provider": "IPROYAL",
+      "type": "ISP",
+      "text": "IP,Port,Username,Password\r\n\"198.51.100.7\",12323,\"u7\",\"p7\"\r\n198.51.100.8;12324;u8;p8\r\n198.51.100.9\t8080\tu9\tp9\r\n",
+      "proxies": [
+        {
+          "type": "ISP",
+          "host": "198.51.100.7",
+          "httpPort": 12323,
+          "socksPort": 12324,
+          "username": "u7",
+          "password": "p7",
+          "rotateUrl": ""
+        },
+        {
+          "type": "ISP",
+          "host": "198.51.100.8",
+          "httpPort": 12323,
+          "socksPort": 12324,
+          "username": "u8",
+          "password": "p8",
+          "rotateUrl": ""
+        },
+        {
+          "type": "ISP",
+          "host": "198.51.100.9",
+          "httpPort": 8080,
+          "socksPort": 0,
+          "username": "u9",
+          "password": "p9",
+          "rotateUrl": ""
+        }
+      ]
+    },
+    {
+      "name": "csv mobile with change-IP link column",
+      "provider": "MOBILEPROXY",
+      "type": "MOBILE",
+      "text": "s2.example.com,5000,ml,mp,https://changeip.mobileproxy.space/?proxy_key=k2\n",
+      "proxies": [
+        {
+          "type": "MOBILE",
+          "host": "s2.example.com",
+          "httpPort": 5000,
+          "socksPort": 0,
+          "username": "ml",
+          "password": "mp",
+          "rotateUrl": "https://changeip.mobileproxy.space/?proxy_key=k2"
+        }
+      ]
     }
   ],
   "iproyalMe": {

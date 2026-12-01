@@ -141,4 +141,25 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(Providers.parseDate("2025-12-31 23:59:59", utcOffsetSeconds: 3 * 3600), 1767214799000)
         XCTAssertEqual(Providers.parseDate("", utcOffsetSeconds: 0), 0)
     }
+
+    /// ISP / mobile lists, API tokens and the new settings survive a backup.
+    func testBackupKeepsProxiesAndNewSettings() throws {
+        var acc = Account(provider: .IPROYAL, username: "u", password: "p", apiToken: "t1", apiToken2: "t2")
+        acc.proxies = [
+            StaticProxy(id: "i1", type: .ISP, name: "Pixel 8", host: "1.2.3.4", httpPort: 12323, socksPort: 12324, username: "a", password: "b", expiresAt: 5),
+            StaticProxy(id: "m1", type: .MOBILE, host: "m.example", httpPort: 7001, rotateUrl: "https://x/rot", remoteId: "9"),
+        ]
+        var p = BackupPayload()
+        p.createdAt = 1
+        p.settings.proxyType = .ISP
+        p.settings.proxyId = "i1"
+        p.settings.keepIp = [.ISP, .MOBILE]
+        p.settings.balanceAlerts = false
+        p.settings.lowTrafficMb = 300
+        p.settings.lowDays = 7
+        p.accounts = [acc, Account(provider: .MOBILEPROXY, apiToken: "mps")]
+        let back = try Backup.open(try Backup.seal(p, passphrase: "pw"), passphrase: "pw")
+        XCTAssertEqual(back, p)
+        XCTAssertEqual(back.accounts.first?.proxies.map { x in x.name }, ["Pixel 8", ""])
+    }
 }
