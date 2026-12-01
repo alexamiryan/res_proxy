@@ -221,3 +221,141 @@ struct PickRow: View {
         }
     }
 }
+
+/// Provider and proxy type (residential / ISP / mobile) for the home screen, from the provider capability table.
+/// A type that isn't set up yet opens the provider's page instead.
+struct ProxyPicker: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let setUp: (Provider) -> Void
+
+    var body: some View {
+        let s = model.settings
+        List {
+            ForEach(Provider.shown) { p in
+                let a = model.account(p)
+                Section {
+                    ForEach(p.types) { t in
+                        PickRow(title: t.label, subtitle: subtitle(a, t), selected: s.provider == p && s.proxyType == t) {
+                            if a.ready(t) {
+                                model.setProxy(p, t)
+                                dismiss()
+                            } else {
+                                setUp(p)
+                            }
+                        }
+                    }
+                } header: {
+                    Text(p.label)
+                } footer: {
+                    if let b = model.balances[p.rawValue], !b.summary().isEmpty { Text(b.summary()) }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Proxy")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+            ToolbarItem(placement: .primaryAction) { NavigationLink("Manage") { ProvidersView() } }
+        }
+    }
+
+    func subtitle(_ a: Account, _ t: ProxyType) -> String {
+        if t == .RESIDENTIAL {
+            return a.ready(t) ? Presets.baseUsername(a.provider, a.username) : "Not set up — tap to add your login"
+        }
+        let n = a.proxies(t).count
+        return n == 0 ? "No proxies yet — tap to add them" : "\(n) prox\(n == 1 ? "y" : "ies")"
+    }
+}
+
+/// The ISP / mobile proxy (IP) to use: label, address, country, expiry. A kept IP (Settings → Protection) is only
+/// switched after two confirmations.
+struct IpPicker: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var pending: String?
+    @State private var confirm = false
+
+    var body: some View {
+        let s = model.settings
+        let a = model.account(s.provider)
+        let sel = s.selectedProxy(a)?.id
+        List {
+            Section {
+                ForEach(a.proxies(s.proxyType)) { p in
+                    PickRow(title: p.label, subtitle: StaticProxyInfo.details(p), selected: p.id == sel) {
+                        if p.id == sel {
+                            dismiss()
+                        } else if s.ipLocked {
+                            pending = p.id
+                            confirm = true
+                        } else {
+                            model.selectProxy(p.id)
+                            dismiss()
+                        }
+                    }
+                }
+            } footer: {
+                if s.ipLocked { Text("This IP is kept (Settings → Protection → Keep IP): switching asks twice.") }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .modifier(ConfirmTwice(isPresented: $confirm, title: "Switch to another IP?",
+                               message: "You chose to keep this \(s.proxyType.shortLabel) IP. Apps and sites that know it may treat the new one as a different device.") {
+            if let id = pending { model.selectProxy(id) }
+            pending = nil
+            dismiss()
+        })
+        .navigationTitle(s.proxyType == .ISP ? "ISP proxy" : "Mobile proxy")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+            ToolbarItem(placement: .primaryAction) { NavigationLink("Manage") { AccountView(provider: s.provider) } }
+        }
+    }
+}
+
+enum StaticProxyInfo {
+    /// "1.2.3.4:12324 · 🇺🇸  United States · expires in 2 days".
+    static func details(_ p: StaticProxy, now: Int64 = nowMs()) -> String {
+        var parts: [String] = []
+        if p.label != p.host || p.name.isEmpty { parts.append(p.address) }
+        let c = p.country.trimmingCharacters(in: .whitespaces)
+        if !c.isEmpty { parts.append(c.count == 2 ? flagName(c, Locations.countryName(c)) : c) }
+        if p.expiresAt > 0 { parts.append(Providers.describeExpiry(p.expiresAt, now: now)) }
+        if p.type == .MOBILE && !p.rotateUrl.trimmingCharacters(in: .whitespaces).isEmpty { parts.append("change-IP link") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Two confirmations in a row before an action (changing a kept IP): a dialog, then an alert. The alert hangs on a
+/// background view and is presented after the dialog has gone.
+struct ConfirmTwice: ViewModifier {
+    @Binding var isPresented: Bool
+    let title: String
+    let message: String
+    let action: () -> Void
+    @State private var second = false
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog(title, isPresented: $isPresented, titleVisibility: .visible) {
+                Button("Continue", role: .destructive) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { second = true }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(message)
+            }
+            .background(
+                Color.clear.alert("Change the IP for sure?", isPresented: $second) {
+                    Button("Change IP", role: .destructive) { action() }
+                    Button("Keep this IP", role: .cancel) {}
+                } message: {
+                    Text("The current IP may not come back once it's changed.")
+                }
+            )
+    }
+}

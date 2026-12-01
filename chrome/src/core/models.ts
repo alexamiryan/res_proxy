@@ -2,9 +2,51 @@
 // android/app/src/main/java/dev/resproxy/data/Models.kt so backups move between platforms unchanged.
 // See shared/FORMAT.md before changing anything here.
 
-export type Provider = 'IPROYAL' | 'GEONODE' | 'GENERIC'
-export const PROVIDERS: Provider[] = ['IPROYAL', 'GEONODE', 'GENERIC']
-export const PROVIDER_LABEL: Record<Provider, string> = { IPROYAL: 'IPRoyal', GEONODE: 'Geonode', GENERIC: 'Custom' }
+/** What a provider sells: rotating residential pools, static ISP IPs, dedicated mobile modems. */
+export type ProxyType = 'RESIDENTIAL' | 'ISP' | 'MOBILE'
+export const PROXY_TYPES: ProxyType[] = ['RESIDENTIAL', 'ISP', 'MOBILE']
+export const PROXY_TYPE_LABEL: Record<ProxyType, string> = { RESIDENTIAL: 'Residential', ISP: 'ISP (static)', MOBILE: 'Mobile' }
+
+export type Provider = 'IPROYAL' | 'GEONODE' | 'MOBILEPROXY' | 'GENERIC'
+
+/** What each provider supports. One table, so the UI and the tunnel never hard-code provider lists. */
+export interface ProviderInfo {
+  label: string
+  /** Proxy types the app supports for this provider (first = default). */
+  types: ProxyType[]
+  /** Residential targeting by country / state / city. */
+  locations: boolean
+  /** Which API credentials the provider takes (labels for its settings page). */
+  api: { apiToken?: string; apiToken2?: string; dashboardLogin?: boolean }
+  /** The provider's API lists the account's ISP / mobile proxies ("Refresh from provider"). */
+  importsProxies: boolean
+  /** Where the user finds the API credentials and what they're used for. */
+  hint: string
+}
+
+export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
+  IPROYAL: {
+    label: 'IPRoyal', types: ['RESIDENTIAL', 'ISP', 'MOBILE'], locations: true,
+    api: { apiToken: 'Residential API token', apiToken2: 'Main API token (ISP / mobile orders)' }, importsProxies: false,
+    hint: 'Both optional. Residential API token (dashboard → Residential → API): city list and traffic left. Main API token (dashboard → Settings → API): ISP / mobile expiry dates.',
+  },
+  GEONODE: {
+    label: 'Geonode', types: ['RESIDENTIAL', 'ISP'], locations: true,
+    api: { dashboardLogin: true }, importsProxies: false,
+    hint: 'Optional: location list and traffic used. Without it the proxy login is tried.',
+  },
+  MOBILEPROXY: {
+    label: 'mobileproxy.space', types: ['MOBILE'], locations: false,
+    api: { apiToken: 'API token' }, importsProxies: true,
+    hint: 'mobileproxy.space → API. With the token the app imports your proxies and shows their expiry and your balance.',
+  },
+  GENERIC: {
+    label: 'Custom', types: ['RESIDENTIAL'], locations: false, api: {}, importsProxies: false,
+    hint: 'Any SOCKS5 / HTTP proxy; credentials are sent exactly as entered.',
+  },
+}
+export const PROVIDERS = Object.keys(PROVIDER_INFO) as Provider[]
+export const PROVIDER_LABEL = Object.fromEntries(PROVIDERS.map((p) => [p, PROVIDER_INFO[p].label])) as Record<Provider, string>
 
 export type Protocol = 'SOCKS5' | 'HTTP'
 export type TunnelMode = 'FULL' | 'PROXY_ONLY'
@@ -12,6 +54,31 @@ export type SplitMode = 'ALL' | 'ONLY_SELECTED' | 'EXCEPT_SELECTED'
 export type Verdict = 'UNKNOWN' | 'CLEAN' | 'SUSPICIOUS' | 'BAD'
 export const SEVERITY: Record<Verdict, number> = { UNKNOWN: -1, CLEAN: 0, SUSPICIOUS: 1, BAD: 2 }
 
+/**
+ * One fixed proxy endpoint: a static ISP IP or a dedicated mobile modem. Credentials are used verbatim.
+ * Ports 0 = that protocol isn't offered. rotateUrl: a mobile proxy's change-IP link. expiresAt: epoch ms (0 = unknown).
+ * remoteId: the provider's id when it came from its API (a refresh updates these and keeps hand-added ones).
+ */
+export interface StaticProxy {
+  id: string
+  type: ProxyType
+  name: string
+  host: string
+  httpPort: number
+  socksPort: number
+  username: string
+  password: string
+  country: string
+  rotateUrl: string
+  expiresAt: number
+  remoteId: string
+}
+
+/**
+ * Provider login. username / password: the residential proxy login. apiToken: IPRoyal residential API or the
+ * mobileproxy.space API; apiToken2: IPRoyal main API (ISP / mobile orders); apiLogin / apiPassword: Geonode
+ * dashboard. proxies: ISP and mobile proxies.
+ */
 export interface Account {
   provider: Provider
   username: string
@@ -19,6 +86,8 @@ export interface Account {
   apiToken: string
   apiLogin: string
   apiPassword: string
+  apiToken2: string
+  proxies: StaticProxy[]
 }
 
 export interface Location {
@@ -69,6 +138,15 @@ export interface AppSettings {
   vpnExit: string
   bypassLan: boolean
   sessions: Record<string, SavedSession>
+  /** Which of the provider's products is used; ISP / mobile pick one of the account's proxies (proxyId). */
+  proxyType: ProxyType
+  proxyId: string
+  /** Types whose IP the app never changes on its own; New IP / picking another IP asks twice. */
+  keepIp: ProxyType[]
+  /** Notify when traffic left drops below lowTrafficMb (MiB) or a proxy / plan expires within lowDays. */
+  balanceAlerts: boolean
+  lowTrafficMb: number
+  lowDays: number
   /** Unknown fields from newer app versions are kept so they survive an import/export round trip. */
   [extra: string]: unknown
 }
@@ -104,7 +182,24 @@ export const SCHEMA = 3
 export const emptyLocation = (): Location => ({ country: '', countryName: '', state: '', stateName: '', city: '', cityName: '' })
 
 export const emptyAccount = (provider: Provider): Account =>
-  ({ provider, username: '', password: '', apiToken: '', apiLogin: '', apiPassword: '' })
+  ({ provider, username: '', password: '', apiToken: '', apiLogin: '', apiPassword: '', apiToken2: '', proxies: [] })
+
+export const emptyStaticProxy = (type: ProxyType = 'ISP'): StaticProxy => ({
+  id: randomId(8), type, name: '', host: '', httpPort: 0, socksPort: 0, username: '', password: '', country: '', rotateUrl: '', expiresAt: 0, remoteId: '',
+})
+
+export const staticLabel = (p: StaticProxy) => p.name.trim() || p.host
+
+export const accountProxies = (a: Account | undefined, type: ProxyType): StaticProxy[] => (a?.proxies ?? []).filter((p) => p.type === type)
+
+/** Whether [a] can connect with [type]. */
+export function accountReady(a: Account | undefined, type: ProxyType): boolean {
+  if (!a) return false
+  return type === 'RESIDENTIAL' ? !!a.username.trim() : accountProxies(a, type).length > 0
+}
+
+/** The proxy types of [a] that can connect, in the provider's order. */
+export const readyTypes = (a: Account | undefined): ProxyType[] => (a ? PROVIDER_INFO[a.provider].types.filter((t) => accountReady(a, t)) : [])
 
 export const emptyApiKeys = (): ApiKeys =>
   ({ abuseIpDb: '', ipqs: '', proxycheck: '', ipapiIs: '', scamalyticsUser: '', scamalyticsKey: '' })
@@ -140,7 +235,30 @@ export const defaultSettings = (): AppSettings => ({
   vpnExit: '',
   bypassLan: true,
   sessions: {},
+  proxyType: 'RESIDENTIAL',
+  proxyId: '',
+  keepIp: ['ISP'],
+  balanceAlerts: true,
+  lowTrafficMb: 1024,
+  lowDays: 3,
 })
+
+/** The proxy type in use: settings.proxyType when the provider offers it, else the provider's default. */
+export function proxyTypeOf(s: AppSettings): ProxyType {
+  const types = PROVIDER_INFO[s.provider].types
+  return types.includes(s.proxyType) ? s.proxyType : types[0]
+}
+
+/** The selected ISP / mobile proxy of [account] (the first of the type when proxyId is gone), or null. */
+export function selectedProxy(s: AppSettings, account: Account | undefined): StaticProxy | null {
+  const type = proxyTypeOf(s)
+  if (type === 'RESIDENTIAL') return null
+  const list = accountProxies(account, type)
+  return list.find((p) => p.id === s.proxyId) ?? list[0] ?? null
+}
+
+/** The current IP must not be changed by the app on its own (no auto-rotate, no dead-exit switch). */
+export const ipLocked = (s: AppSettings) => s.keepIp.includes(proxyTypeOf(s))
 
 export function locationLabel(l: Location): string {
   return [l.cityName, l.stateName, l.countryName].filter((s) => s.trim()).join(', ') || 'Any location'
@@ -159,6 +277,21 @@ const strList = (v: unknown): string[] => (Array.isArray(v) ? [...new Set(v.filt
 const PROTOCOLS = ['SOCKS5', 'HTTP'] as const
 const SPLITS = ['ALL', 'ONLY_SELECTED', 'EXCEPT_SELECTED'] as const
 const VERDICTS = ['UNKNOWN', 'CLEAN', 'SUSPICIOUS', 'BAD'] as const
+const STATIC_TYPES = ['ISP', 'MOBILE'] as const
+
+export function normStaticProxy(v: unknown): StaticProxy | null {
+  if (!isObj(v)) return null
+  return {
+    ...v,
+    id: str(v.id) || randomId(8),
+    type: oneOf(v.type, STATIC_TYPES, 'ISP'),
+    name: str(v.name), host: str(v.host),
+    httpPort: num(v.httpPort, 0), socksPort: num(v.socksPort, 0),
+    username: str(v.username), password: str(v.password),
+    country: str(v.country), rotateUrl: str(v.rotateUrl),
+    expiresAt: num(v.expiresAt, 0), remoteId: str(v.remoteId),
+  }
+}
 
 export function normLocation(v: unknown): Location {
   const o = isObj(v) ? v : {}
@@ -175,6 +308,8 @@ export function normAccount(v: unknown): Account | null {
     provider: oneOf(v.provider, PROVIDERS, 'IPROYAL'),
     username: str(v.username), password: str(v.password),
     apiToken: str(v.apiToken), apiLogin: str(v.apiLogin), apiPassword: str(v.apiPassword),
+    apiToken2: str(v.apiToken2),
+    proxies: Array.isArray(v.proxies) ? v.proxies.map(normStaticProxy).filter((p): p is StaticProxy => p !== null) : [],
   }
 }
 
@@ -249,6 +384,13 @@ export function normSettings(v: unknown): AppSettings {
     vpnExit: str(o.vpnExit),
     bypassLan: bool(o.bypassLan, d.bypassLan),
     sessions,
+    proxyType: oneOf(o.proxyType, PROXY_TYPES, d.proxyType),
+    proxyId: str(o.proxyId),
+    // Missing = default; an explicit empty list stays empty.
+    keepIp: Array.isArray(o.keepIp) ? PROXY_TYPES.filter((t) => (o.keepIp as unknown[]).includes(t)) : d.keepIp,
+    balanceAlerts: bool(o.balanceAlerts, d.balanceAlerts),
+    lowTrafficMb: num(o.lowTrafficMb, d.lowTrafficMb),
+    lowDays: num(o.lowDays, d.lowDays),
   }
   // A missing object (fresh install) is already current; only stored/imported data is upgraded.
   if (!isObj(v)) return d

@@ -1,0 +1,240 @@
+{
+  "_comment": "Provider parsing every platform must match. Proxy comparisons ignore id/name/country/expiresAt/remoteId unless listed.",
+  "paste": [
+    {
+      "name": "iproyal isp lines, http port fills socks, dedupe, blank lines and comments",
+      "provider": "IPROYAL",
+      "type": "ISP",
+      "text": "191.116.125.248:12323:aea1bcf5cb3:e8c6a622fe\n\n  191.116.125.249:12324:aea1bcf5cb3:e8c6a622fe  \n# note\n191.116.125.248:12323:aea1bcf5cb3:e8c6a622fe\n",
+      "proxies": [
+        {
+          "type": "ISP",
+          "host": "191.116.125.248",
+          "httpPort": 12323,
+          "socksPort": 12324,
+          "username": "aea1bcf5cb3",
+          "password": "e8c6a622fe",
+          "rotateUrl": ""
+        },
+        {
+          "type": "ISP",
+          "host": "191.116.125.249",
+          "httpPort": 12323,
+          "socksPort": 12324,
+          "username": "aea1bcf5cb3",
+          "password": "e8c6a622fe",
+          "rotateUrl": ""
+        }
+      ]
+    },
+    {
+      "name": "mobile with rotation link, user:pass@host:port and socks5 url",
+      "provider": "IPROYAL",
+      "type": "MOBILE",
+      "text": "gb.4g.iproyal.com:7001:IqcDPwX:Cz6hB219pDaCgEG https://apid.iproyal.com/v1/reseller/orders/4g/rotate-ip/abc\nu1:p:1@10.0.0.1:8080\nsocks5://u2:p2@10.0.0.2:1080",
+      "proxies": [
+        {
+          "type": "MOBILE",
+          "host": "gb.4g.iproyal.com",
+          "httpPort": 7001,
+          "socksPort": 0,
+          "username": "IqcDPwX",
+          "password": "Cz6hB219pDaCgEG",
+          "rotateUrl": "https://apid.iproyal.com/v1/reseller/orders/4g/rotate-ip/abc"
+        },
+        {
+          "type": "MOBILE",
+          "host": "10.0.0.1",
+          "httpPort": 8080,
+          "socksPort": 0,
+          "username": "u1",
+          "password": "p:1",
+          "rotateUrl": ""
+        },
+        {
+          "type": "MOBILE",
+          "host": "10.0.0.2",
+          "httpPort": 0,
+          "socksPort": 1080,
+          "username": "u2",
+          "password": "p2",
+          "rotateUrl": ""
+        }
+      ]
+    },
+    {
+      "name": "geonode isp keeps the port as http, garbage skipped",
+      "provider": "GEONODE",
+      "type": "ISP",
+      "text": "not a proxy\n92.0.0.1:9000:geonode_x:pw",
+      "proxies": [
+        {
+          "type": "ISP",
+          "host": "92.0.0.1",
+          "httpPort": 9000,
+          "socksPort": 0,
+          "username": "geonode_x",
+          "password": "pw",
+          "rotateUrl": ""
+        }
+      ]
+    }
+  ],
+  "iproyalMe": {
+    "body": {
+      "available_traffic": 32.6,
+      "subusers_count": 13,
+      "residential_user_hash": "01H7"
+    },
+    "trafficLeftBytes": 32600000000
+  },
+  "iproyalOrders": {
+    "body": {
+      "data": [
+        {
+          "id": 420,
+          "product_name": "Static Residential",
+          "expire_date": "2026-04-20 10:25:12",
+          "status": "confirmed",
+          "location": "United States",
+          "quantity": 2,
+          "proxy_data": {
+            "ports": {
+              "socks5": 12324,
+              "http|https": 12323
+            },
+            "proxies": [
+              "191.116.125.248:12323:aea1bcf5cb3:e8c6a622fe",
+              {
+                "ip": "191.116.125.249",
+                "username": "aea1bcf5cb3",
+                "password": "e8c6a622fe"
+              }
+            ]
+          }
+        },
+        {
+          "id": 421,
+          "product_name": "Mobile Proxies",
+          "expire_date": "2026-03-01 00:00:00",
+          "status": "confirmed",
+          "location": "United Kingdom",
+          "quantity": 1,
+          "proxy_data": {
+            "ports": {},
+            "proxies": []
+          }
+        }
+      ],
+      "meta": {
+        "current_page": 1,
+        "last_page": 1,
+        "total": 2
+      }
+    },
+    "orders": [
+      {
+        "id": "420",
+        "type": "ISP",
+        "expiresAt": 1776680712000,
+        "hosts": [
+          "191.116.125.248",
+          "191.116.125.249"
+        ],
+        "location": "United States"
+      },
+      {
+        "id": "421",
+        "type": "MOBILE",
+        "expiresAt": 1772323200000,
+        "hosts": [],
+        "location": "United Kingdom"
+      }
+    ]
+  },
+  "mobileproxyList": {
+    "body": [
+      {
+        "proxy_id": 123,
+        "proxy_exp": "2025-12-31 23:59:59",
+        "proxy_login": "abc123",
+        "proxy_pass": "xyz789",
+        "proxy_hostname": "s1.example.com",
+        "proxy_host_ip": "1.2.3.4",
+        "proxy_http_port": "5000",
+        "proxy_socks5_port": 5001,
+        "proxy_operator": "MTS",
+        "proxy_geo": "Moscow, Russia",
+        "proxy_change_ip_url": "https://changeip.mobileproxy.space/?proxy_key=k123",
+        "proxy_comment": ""
+      },
+      {
+        "proxy_id": "124",
+        "proxy_exp": "",
+        "proxy_login": "l2",
+        "proxy_pass": "p2",
+        "proxy_hostname": "",
+        "proxy_host_ip": "5.6.7.8",
+        "proxy_http_port": 6000,
+        "proxy_socks5_port": "0",
+        "proxy_operator": "",
+        "proxy_geo": "",
+        "proxy_change_ip_url": "",
+        "proxy_comment": "Mine"
+      }
+    ],
+    "proxies": [
+      {
+        "type": "MOBILE",
+        "host": "s1.example.com",
+        "httpPort": 5000,
+        "socksPort": 5001,
+        "username": "abc123",
+        "password": "xyz789",
+        "rotateUrl": "https://changeip.mobileproxy.space/?proxy_key=k123",
+        "remoteId": "123",
+        "name": "Moscow, Russia \u00b7 MTS",
+        "expiresAt": 1767214799000
+      },
+      {
+        "type": "MOBILE",
+        "host": "5.6.7.8",
+        "httpPort": 6000,
+        "socksPort": 0,
+        "username": "l2",
+        "password": "p2",
+        "rotateUrl": "",
+        "remoteId": "124",
+        "name": "Mine",
+        "expiresAt": 0
+      }
+    ]
+  },
+  "mobileproxyBalance": {
+    "body": {
+      "status": "ok",
+      "balance": 1500.0
+    },
+    "balance": 1500.0
+  },
+  "mobileproxyError": {
+    "body": {
+      "status": "err",
+      "message": "Wrong token"
+    },
+    "error": "Wrong token"
+  },
+  "geonodeUsage": {
+    "body": {
+      "data": {
+        "bandwidth": {
+          "data": {
+            "default": 1234567890,
+            "totalBandwidthInGB": 100
+          }
+        }
+      }
+    },
+    "usedBytes": 1234567890
+  }
+}

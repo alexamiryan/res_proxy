@@ -1,19 +1,36 @@
 import { render } from 'preact'
 import { useState } from 'preact/hooks'
-import { PROVIDERS, PROVIDER_LABEL } from '../core/models'
+import { PROVIDERS, PROVIDER_LABEL, PROXY_TYPE_LABEL, accountProxies, ipLocked, proxyTypeOf, selectedProxy, staticLabel } from '../core/models'
 import { SOURCE_LABEL, type ReputationReport } from '../core/reputation'
 import { flagEmoji } from '../core/locations'
-import { isActive, type TunnelStatus } from '../shared/protocol'
+import { isActive, type TunnelStatus, type UiState } from '../shared/protocol'
 import { formatBytes, openOptions, send, useStatus, useUiState } from './api'
-import { VerdictChip } from './components'
-import { LocationPicker, VpnPicker } from './pickers'
+import { ConfirmTwice, VerdictChip } from './components'
+import { BalanceLine, IpPicker, LocationPicker, ProxyPicker, VpnPicker, proxyChoices } from './pickers'
+
+/** Whether New IP can do anything for the current selection, and the button's tooltip. */
+function newIpState(state: UiState): { ok: boolean; title: string } {
+  const s = state.settings
+  const type = proxyTypeOf(s)
+  const account = state.accounts[s.provider]
+  const n = accountProxies(account, type).length
+  if (type === 'RESIDENTIAL') return s.connection.sticky ? { ok: true, title: 'Get a new sticky session' } : { ok: false, title: 'Turn on Sticky IP to rotate' }
+  if (type === 'MOBILE' && selectedProxy(s, account)?.rotateUrl.trim()) return { ok: true, title: "Change the modem's IP with its change-IP link" }
+  return n > 1 ? { ok: true, title: `Switch to your next ${PROXY_TYPE_LABEL[type]} proxy` }
+    : { ok: false, title: `Only one ${PROXY_TYPE_LABEL[type]} proxy${type === 'MOBILE' ? ' and no change-IP link' : ''}` }
+}
 
 function Popup() {
   const [state] = useUiState()
   const st = useStatus()
   const [err, setErr] = useState('')
+  const [confirmRotate, setConfirmRotate] = useState(false)
   if (!state) return <div class="popup loading">Loading…</div>
-  const hasAccount = PROVIDERS.some((p) => state.accounts[p]?.username.trim())
+  const hasAccount = proxyChoices(state).length > 0
+  const s = state.settings
+  const type = proxyTypeOf(s)
+  const newIp = newIpState(state)
+  const cur = selectedProxy(s, state.accounts[s.provider])
 
   const act = (type: 'connect' | 'disconnect' | 'rotate' | 'recheck') => {
     setErr('')
@@ -31,9 +48,9 @@ function Popup() {
       {!hasAccount ? (
         <section class="card">
           <h2>Get started</h2>
-          <p>Add your residential proxy account:</p>
+          <p>Add your proxy provider:</p>
           <div class="stack">
-            {PROVIDERS.map((p) => <button class="btn" onClick={() => openOptions(`account/${p}`)}>Set up {PROVIDER_LABEL[p]}</button>)}
+            {PROVIDERS.map((p) => <button class="btn" onClick={() => openOptions(`provider/${p}`)}>Set up {PROVIDER_LABEL[p]}</button>)}
           </div>
           <p>Or import a backup from the Android app or another browser:</p>
           <button class="btn primary" onClick={() => openOptions('backup')}>Import backup</button>
@@ -44,8 +61,10 @@ function Popup() {
           {(st.message || err) && <p class={`status-msg${st.phase === 'ERROR' || err || st.phase === 'PROXY_DOWN' ? ' bad' : ''}`}>{err || st.message}</p>}
 
           <section class="card">
-            <h2>Location</h2>
-            <LocationPicker state={state} compact />
+            <h2>{type === 'RESIDENTIAL' ? 'Proxy and location' : 'Proxy'}</h2>
+            <ProxyPicker state={state} />
+            {type === 'RESIDENTIAL' ? <LocationPicker state={state} compact /> : <IpPicker state={state} />}
+            <BalanceLine state={state} provider={s.provider} />
           </section>
 
           <section class="card">
@@ -56,10 +75,16 @@ function Popup() {
           {isActive(st.phase) && st.report && <ReputationCard report={st.report} attempt={st.rotationAttempt} checking={st.checking} />}
           {isActive(st.phase) && (
             <div class="actions">
-              <button class="btn" disabled={st.phase === 'ROTATING' || !state.settings.connection.sticky} title={state.settings.connection.sticky ? 'Get a new sticky session' : 'Turn on Sticky IP to rotate'}
-                onClick={() => act('rotate')}>New IP</button>
+              <button class="btn" disabled={st.phase === 'ROTATING' || !newIp.ok} title={newIp.title}
+                onClick={() => (ipLocked(s) ? setConfirmRotate(true) : act('rotate'))}>New IP</button>
               <button class="btn" disabled={st.checking} onClick={() => act('recheck')}>Re-check</button>
             </div>
+          )}
+          {confirmRotate && (
+            <ConfirmTwice title="Change the IP?" confirm="Change IP"
+              text={<p>Keep IP is on for {PROXY_TYPE_LABEL[type]} proxies{cur ? ` (now ${staticLabel(cur)})` : ''}. Sites you're logged in to will see a different IP.</p>}
+              again={<p>{type === 'MOBILE' && cur?.rotateUrl.trim() ? "The modem gets a new IP; the current one can't be brought back." : `Switches to your next ${PROXY_TYPE_LABEL[type]} proxy.`}</p>}
+              onCancel={() => setConfirmRotate(false)} onConfirm={() => { setConfirmRotate(false); act('rotate') }} />
           )}
         </>
       )}

@@ -11,10 +11,11 @@
 // - Background failures never leave things half-done: errors are caught, logged and turn into PROXY_DOWN / retry.
 
 import {
-  type AppSettings, type Provider, type Verdict, PROVIDER_LABEL, SEVERITY, clamp, locationLabel, parseVpnExit,
-  withSession, randomId,
+  type Account, type AppSettings, type Provider, type StaticProxy, type Verdict, PROVIDER_LABEL, PROXY_TYPE_LABEL, SEVERITY, accountProxies,
+  accountReady, clamp, ipLocked, locationLabel, parseVpnExit, proxyTypeOf, selectedProxy, staticLabel, withSession, randomId,
 } from '../core/models'
 import { type Endpoint, buildEndpoint, newSessionId, profileFrom } from '../core/presets'
+import { rotateRequestUrl } from '../core/providers'
 import { buildPac } from '../core/pac'
 import {
   type ReputationReport, type SourceResult, DNSBL_ZONES, IP_ECHO, PROBE_URL, isDeadExitStatus, REPORT_CACHE_MS, aggregate, dnsblName,
@@ -33,6 +34,8 @@ const QUICK_ROTATIONS = 10
 const ROTATION_PAUSE_MS = 20_000
 /** Probes in a row where the proxy answered but couldn't reach the target: the sticky exit node is gone. */
 const DEAD_EXIT_PROBES = 2
+/** A mobile proxy's modem takes a while to reconnect after its change-IP link was called. */
+const MOBILE_ROTATE_WAIT_MS = 15_000
 /** PAC target while nothing is listening yet: every proxied request fails, nothing goes direct. */
 const BLACKHOLE = 'PROXY 127.0.0.1:9'
 
@@ -180,18 +183,22 @@ export class Tunnel {
       await this.stopUpstream()
       this.resetHealth()
 
-      if (s.connection.sticky) s = await updateSettings((x) => withSession(x, x.sessionId || newSessionId()))
       const secrets = await loadSecrets()
       const account = secrets.accounts[s.provider]
-      if (!account?.username.trim()) return this.fail(`Add your ${PROVIDER_LABEL[s.provider]} account first`)
+      const type = proxyTypeOf(s)
+      if (!accountReady(account, type)) {
+        return this.fail(type === 'RESIDENTIAL' ? `Add your ${PROVIDER_LABEL[s.provider]} account first`
+          : `Add a ${PROXY_TYPE_LABEL[type]} proxy for ${PROVIDER_LABEL[s.provider]} first (Settings → Providers)`)
+      }
+      if (type === 'RESIDENTIAL' && s.connection.sticky) s = await updateSettings((x) => withSession(x, x.sessionId || newSessionId()))
       s = await updateSettings((x) => ({ ...x, wasConnected: true }))
       this.rt = {
         ...emptyRuntime(),
         provider: s.provider,
         builtWith: keys(s, secrets),
         status: {
-          ...idleStatus(), phase: 'CONNECTING', trafficBlocked: true, sessionId: s.sessionId,
-          profileName: `${PROVIDER_LABEL[s.provider]} · ${locationLabel(s.location)}`,
+          ...idleStatus(), phase: 'CONNECTING', trafficBlocked: true, sessionId: type === 'RESIDENTIAL' ? s.sessionId : undefined,
+          profileName: profileName(s, account),
         },
       }
       this.update((x) => x)
@@ -245,23 +252,32 @@ export class Tunnel {
     const account = secrets.accounts[s.provider]!
     const prefs = await loadPrefs()
     let profile = profileFrom(account, s)
-    if (!profile.host.trim() && s.provider === 'GENERIC') throw new ConfigError('Proxy host is empty (Settings → Accounts → Custom)')
+    const st = profile.static
+    const type = proxyTypeOf(s)
+    if (type !== 'RESIDENTIAL' && !st) throw new ConfigError(`No ${PROXY_TYPE_LABEL[type]} proxy for ${PROVIDER_LABEL[s.provider]} (Settings → Providers)`)
+    if (!st && !profile.host.trim() && s.provider === 'GENERIC') throw new ConfigError('Proxy host is empty (Settings → Providers → Custom)')
     const vpn = s.chainEnabled ? await this.resolveVpn(s, secrets) : null
-    const needsHelper = !!vpn || (profile.protocol === 'SOCKS5' && !!profile.username.trim() && s.provider === 'GENERIC')
+    const socksLogin = st ? !st.httpPort && st.socksPort > 0 && !!st.username.trim()
+      : profile.protocol === 'SOCKS5' && !!profile.username.trim() && s.provider === 'GENERIC'
+    const needsHelper = !!vpn || socksLogin
     const helperOk = prefs.useHelper && (await this.ensureHelper())
     if (needsHelper && !helperOk) {
-      const why = vpn ? 'VPN chaining' : 'SOCKS5 with a password'
+      const why = vpn ? 'VPN chaining' : st ? 'This proxy only offers SOCKS5 with a password, which' : 'SOCKS5 with a password'
       // Never fall back to an unchained connection: that would show the real IP to the proxy.
       if (vpn) this.chainBroken = true
       throw new ConfigError(`${why} needs the ResProxy helper app. Install it from Settings → Helper, then connect again.`)
     }
-    if (!helperOk && profile.protocol === 'SOCKS5' && s.provider !== 'GENERIC') {
+    if (!helperOk && st) {
+      // Chrome can't send a password to a SOCKS5 proxy: use the proxy's HTTP port when it has one.
+      if (st.httpPort > 0) profile = { ...profile, protocol: 'HTTP' }
+    } else if (!helperOk && profile.protocol === 'SOCKS5' && s.provider !== 'GENERIC') {
       // Chrome can't send a password to a SOCKS5 proxy; the providers' HTTP gateways take the same credentials.
       profile = { ...profile, protocol: 'HTTP', port: 0 }
     }
     const ep = buildEndpoint(profile)
     if (!ep.host.trim()) throw new ConfigError('Proxy host is empty')
-    if (!ep.username.trim() && s.provider !== 'GENERIC') throw new ConfigError('Username is empty')
+    if (!ep.port) throw new ConfigError('The proxy has no port (Settings → Providers)')
+    if (!ep.username.trim() && s.provider !== 'GENERIC' && !st) throw new ConfigError('Username is empty')
     this.rt.endpoint = ep
     this.authRejected = false
     this.authTries.clear()
@@ -511,16 +527,39 @@ export class Tunnel {
 
   // ---------- user actions ----------
 
-  rotate(): Promise<void> {
-    if (!isActive(this.rt.status.phase)) return Promise.resolve()
-    return this.switchSession(newSessionId()).then(() => this.launchCheck(true))
+  /**
+   * New IP. Residential: a new sticky session. ISP: the account's next ISP proxy (wraps). Mobile: the proxy's
+   * change-IP link, then a fresh check; without a link, like ISP. Asking twice for locked types is the UI's job.
+   */
+  async rotate(): Promise<void> {
+    if (!isActive(this.rt.status.phase)) return
+    const s = await loadSettings()
+    const type = proxyTypeOf(s)
+    if (type === 'RESIDENTIAL') {
+      await this.switchSession((x) => withSession(x, newSessionId()))
+      this.launchCheck(true)
+      return
+    }
+    const account = (await loadSecrets()).accounts[s.provider]
+    const cur = selectedProxy(s, account)
+    if (type === 'MOBILE' && cur?.rotateUrl.trim()) {
+      this.checkToken++ // a running check would see the old IP
+      await this.changeMobileIp(cur)
+      this.launchCheck(true)
+      return
+    }
+    const list = accountProxies(account, type)
+    if (list.length < 2) throw new Error(`There is only one ${PROXY_TYPE_LABEL[type]} proxy${type === 'MOBILE' ? ' and it has no change-IP link' : ''}. Add more in Settings → Providers.`)
+    const next = list[(list.findIndex((p) => p.id === cur?.id) + 1) % list.length]
+    await this.switchSession((x) => ({ ...x, proxyId: next.id }))
+    this.launchCheck(true)
   }
 
-  /** Provider / location changed: reuse that place's remembered session (same IP) if it's still alive. */
+  /** Provider / location / selected proxy changed: reuse that place's remembered session (same IP) if it's still alive. */
   async applyLocation() {
     if (!isActive(this.rt.status.phase)) return
     const s = await loadSettings()
-    await this.switchSession(s.sessionId || newSessionId())
+    await this.switchSession(proxyTypeOf(s) === 'RESIDENTIAL' ? (x) => withSession(x, x.sessionId || newSessionId()) : (x) => x)
     this.launchCheck(false)
   }
 
@@ -528,17 +567,46 @@ export class Tunnel {
     if (isActive(this.rt.status.phase)) this.launchCheck(true)
   }
 
-  private switchSession(sessionId: string): Promise<void> {
+  /**
+   * Mobile proxy: calls its change-IP link (mobileproxy.space with format=json) and waits for the modem. Without the
+   * helper the request goes through the very proxy being reset, so a failed request isn't final: the check decides.
+   * The link carries the proxy's key: never logged.
+   */
+  private async changeMobileIp(st: StaticProxy) {
+    await this.blockTraffic()
+    this.update((x) => ({ ...x, phase: 'ROTATING', exitIp: undefined, report: undefined, message: 'Changing the mobile IP…' }))
+    // No probes while the modem reconnects.
+    this.lastProbe = Date.now() + MOBILE_ROTATE_WAIT_MS
+    try {
+      const r = await withTimeout(this.apiFetch(rotateRequestUrl(st.rotateUrl), { headers: { Accept: 'application/json' } }), 30_000)
+      const body = await r.text()
+      let err = r.ok ? '' : `HTTP ${r.status}`
+      try {
+        const j = JSON.parse(body) as { status?: string; message?: string }
+        if (j?.status === 'err') err = j.message || 'error'
+      } catch { /* not JSON */ }
+      if (err) log.warn(`change-IP link of ${staticLabel(st)} answered: ${err}`)
+      else log.info(`changed the IP of ${staticLabel(st)}`)
+    } catch (e) {
+      log.warn(`change-IP request for ${staticLabel(st)} failed (${(e as Error).message}); checking anyway`)
+    }
+    await new Promise((r) => setTimeout(r, MOBILE_ROTATE_WAIT_MS))
+    this.lastProbe = Date.now()
+    if (isActive(this.rt.status.phase)) this.update((x) => (x.phase === 'ROTATING' ? { ...x, phase: 'CONNECTED', message: undefined } : x))
+  }
+
+  /** Applies [change] to the settings and switches the running upstream to the result without opening a gap. */
+  private switchSession(change: (s: AppSettings) => AppSettings): Promise<void> {
     return this.locked(async () => {
       if (!this.rt.endpoint && this.rt.status.phase !== 'PROXY_DOWN') return
       await this.blockTraffic()
-      const s = await updateSettings((x) => withSession(x, sessionId))
+      const s = await updateSettings(change)
       const secrets = await loadSecrets()
       this.rt.provider = s.provider
       this.rt.builtWith = keys(s, secrets)
       this.update((x) => ({
-        ...x, phase: 'ROTATING', sessionId, exitIp: undefined, report: undefined,
-        profileName: `${PROVIDER_LABEL[s.provider]} · ${locationLabel(s.location)}`,
+        ...x, phase: 'ROTATING', sessionId: proxyTypeOf(s) === 'RESIDENTIAL' ? s.sessionId : undefined, exitIp: undefined, report: undefined,
+        profileName: profileName(s, secrets.accounts[s.provider]),
       }))
       try {
         if (this.chainBroken || !this.rt.via) await this.startUpstream(s, secrets)
@@ -569,7 +637,8 @@ export class Tunnel {
           const prev = this.rt.proxyHost
           await this.stopUpstream()
           let cur = s
-          if (cur.connection.sticky && !cur.sessionId) cur = await updateSettings((x) => withSession(x, newSessionId()))
+          if (proxyTypeOf(cur) === 'RESIDENTIAL' && cur.connection.sticky && !cur.sessionId) cur = await updateSettings((x) => withSession(x, newSessionId()))
+          this.update((x) => ({ ...x, profileName: profileName(cur, secrets.accounts[cur.provider]) }))
           this.rt.provider = cur.provider
           await this.startUpstream(cur, secrets, prev)
           this.update((x) => ({ ...x, phase: 'CONNECTED', message: undefined }))
@@ -631,7 +700,7 @@ export class Tunnel {
 
   private describe(e: unknown): string {
     if (e instanceof ProxyAuthError || (e instanceof HelperError && e.code === 'auth')) {
-      return `${this.rt.provider ? PROVIDER_LABEL[this.rt.provider] : 'Proxy'} rejected the proxy username/password (Settings → Accounts)`
+      return `${this.rt.provider ? PROVIDER_LABEL[this.rt.provider] : 'Proxy'} rejected the proxy username/password (Settings → Providers)`
     }
     return (e as Error)?.message || String(e)
   }
@@ -747,6 +816,8 @@ export class Tunnel {
   private async runCheck(token: number, force: boolean) {
     const alive = () => token === this.checkToken && isActive(this.rt.status.phase)
     this.checkRunning = true
+    /** ISP proxies already checked by this run's auto-rotate. */
+    const tried = new Set<string>()
     try {
       for (let attempt = 0; alive(); attempt++) {
         if (!this.rt.endpoint && this.rt.via !== 'helper') return
@@ -794,19 +865,41 @@ export class Tunnel {
           return
         }
         await this.blockTraffic()
-        if (!s.autoRotate || !s.connection.sticky) {
+        const type = proxyTypeOf(s)
+        const locked = ipLocked(s)
+        if (locked || !s.autoRotate || (type === 'RESIDENTIAL' && !s.connection.sticky)) {
+          // Keep IP: nothing changes on its own; a bad verdict waits for the user (as auto-rotate off does).
           this.rt.waitingForUser = true
-          this.update((x) => ({ ...x, message: `IP is ${word(report.verdict)} — traffic blocked. Click New IP.` }))
+          this.update((x) => ({ ...x, message: blockedMessage(report.verdict, s, locked) }))
           return
         }
-        // No limit: keep rotating until an IP passes. After the first quick tries, pace them.
-        if (attempt >= QUICK_ROTATIONS) {
-          if (attempt === QUICK_ROTATIONS) notify('IP reputation', `No clean IP after ${attempt} tries — traffic blocked, still trying`)
-          this.update((x) => ({ ...x, message: `No clean IP after ${attempt} tries — traffic blocked, trying again shortly` }))
-          await new Promise((r) => setTimeout(r, ROTATION_PAUSE_MS))
-          if (!alive()) return
+        const account = (await loadSecrets()).accounts[s.provider]
+        const cur = selectedProxy(s, account)
+        if (type === 'RESIDENTIAL' || (type === 'MOBILE' && cur?.rotateUrl.trim())) {
+          // No limit: keep rotating until an IP passes. After the first quick tries, pace them.
+          if (attempt >= QUICK_ROTATIONS) {
+            if (attempt === QUICK_ROTATIONS) notify('IP reputation', `No clean IP after ${attempt} tries — traffic blocked, still trying`)
+            this.update((x) => ({ ...x, message: `No clean IP after ${attempt} tries — traffic blocked, trying again shortly` }))
+            await new Promise((r) => setTimeout(r, ROTATION_PAUSE_MS))
+            if (!alive()) return
+          }
+          if (type === 'RESIDENTIAL') await this.switchSession((x) => withSession(x, newSessionId()))
+          else await this.changeMobileIp(cur!)
+          continue
         }
-        await this.switchSession(newSessionId())
+        // ISP (or mobile without a change-IP link): each of the other proxies once, then wait for the user.
+        if (cur) tried.add(cur.id)
+        const next = accountProxies(account, type).find((p) => !tried.has(p.id))
+        if (!next) {
+          this.rt.waitingForUser = true
+          const n = tried.size
+          this.update((x) => ({
+            ...x,
+            message: `${n > 1 ? `None of your ${n} ${PROXY_TYPE_LABEL[type]} proxies passed` : `IP is ${word(report.verdict)}`} — traffic blocked. Pick another IP.${type === 'ISP' && report.verdict === 'SUSPICIOUS' ? ISP_HINT : ''}`,
+          }))
+          return
+        }
+        await this.switchSession((x) => ({ ...x, proxyId: next.id }))
       }
     } finally {
       if (token === this.checkToken) {
@@ -921,11 +1014,12 @@ export class Tunnel {
         this.fails++
         const dead = e instanceof ExitNodeError || (e instanceof HelperError && e.code === 'refused')
         this.deadExitProbes = dead ? this.deadExitProbes + 1 : 0
-        if (this.deadExitProbes >= DEAD_EXIT_PROBES && s.connection.sticky) {
+        // Only rotating residential sessions: never a static ISP / mobile proxy, never with Keep IP.
+        if (this.deadExitProbes >= DEAD_EXIT_PROBES && s.connection.sticky && proxyTypeOf(s) === 'RESIDENTIAL' && !ipLocked(s)) {
           // Repairs and reconnects reuse the same session, so they'd never get past a dead exit node.
           log.info(`exit node not answering (${(e as Error).message}), switching to a new session`)
           this.deadExitProbes = 0; this.fails = 0
-          await this.switchSession(newSessionId())
+          await this.switchSession((x) => withSession(x, newSessionId()))
           this.update((x) => ({ ...x, message: 'Exit IP stopped working — switched to a new one' }))
           this.launchCheck(false)
           return
@@ -1009,6 +1103,27 @@ class ConfigError extends Error {}
 
 function word(v: Verdict) { return v.toLowerCase() }
 
+const ISP_HINT = ' ISP IPs are often listed as hosting / datacenter; to accept them, set Protection → Accept an IP only if it is → Not bad.'
+
+function blockedMessage(v: Verdict, s: AppSettings, locked: boolean): string {
+  const type = proxyTypeOf(s)
+  const next = locked ? ` Keep IP is on for ${PROXY_TYPE_LABEL[type]}: change it yourself with New IP.` : ' Click New IP.'
+  return `IP is ${word(v)} — traffic blocked.${next}${type === 'ISP' && v === 'SUSPICIOUS' ? ISP_HINT : ''}`
+}
+
+/** Status line: provider and location, or provider and the selected ISP / mobile proxy. */
+function profileName(s: AppSettings, account: Account | undefined): string {
+  const st = selectedProxy(s, account)
+  return `${PROVIDER_LABEL[s.provider]} · ${st ? staticLabel(st) : locationLabel(s.location)}`
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('timed out')), ms)
+    p.then((v) => { clearTimeout(t); resolve(v) }, (e) => { clearTimeout(t); reject(e) })
+  })
+}
+
 function isIp(host: string) { return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':') }
 
 function gateScope(s: AppSettings) {
@@ -1028,12 +1143,15 @@ function pacDirective(ep: Endpoint, host: string) {
 function keys(s: AppSettings, secrets: Secrets): Keys {
   const c = s.connection
   const acc = secrets.accounts[s.provider]
+  // The selected ISP / mobile proxy's connection fields only: an expiry or name update doesn't rebuild.
+  const st = selectedProxy(s, acc)
+  const fixed = st ? [st.id, st.host, st.httpPort, st.socksPort, st.username, st.password] : null
   const e = s.chainEnabled ? parseVpnExit(s.vpnExit) : null
   const vpn = !e ? '' : e.kind === 'wg' ? String(hash(secrets.vpnProfiles.find((p) => p.id === e.id)?.config ?? ''))
     : `${e.code}/${secrets.mullvad?.number ?? ''}`
   return {
     routing: JSON.stringify([s.bypassLan, c.siteSplitMode, [...c.sites].sort()]),
-    upstream: JSON.stringify([s.provider, c.protocol, c.sticky, c.lifetimeMinutes, c.gateways, acc?.username, acc?.password, s.chainEnabled, s.vpnExit, vpn]),
+    upstream: JSON.stringify([s.provider, c.protocol, c.sticky, c.lifetimeMinutes, c.gateways, acc?.username, acc?.password, s.chainEnabled, s.vpnExit, vpn, proxyTypeOf(s), fixed]),
   }
 }
 

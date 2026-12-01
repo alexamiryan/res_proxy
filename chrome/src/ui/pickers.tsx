@@ -1,22 +1,101 @@
 import { useEffect, useMemo, useState } from 'preact/hooks'
-import { type AppSettings, type Location, type Provider, PROVIDERS, PROVIDER_LABEL, emptyLocation, vpnExitImported, vpnExitMullvad } from '../core/models'
+import {
+  type AppSettings, type Location, type Provider, type ProxyType, type StaticProxy, PROVIDERS, PROVIDER_INFO, PROVIDER_LABEL, PROXY_TYPE_LABEL,
+  accountProxies, emptyLocation, ipLocked, proxyTypeOf, readyTypes, selectedProxy, staticLabel, vpnExitImported, vpnExitMullvad,
+} from '../core/models'
 import { type LocationCatalog, type Place, flagEmoji } from '../core/locations'
+import { balanceSummary, fmtDate } from '../core/providers'
 import { type MullvadRelay, relayCountry } from '../core/vpn'
 import type { UiState } from '../shared/protocol'
-import { Picker, type PickItem, Segmented, Switch, Hint } from './components'
+import { ConfirmTwice, Picker, type PickItem, Switch, Hint } from './components'
 import { send } from './api'
 
-/** Provider + country / state / city. Changes apply to a running connection right away. */
+/** Providers × proxy types the user can connect with (account set up for that type). */
+export function proxyChoices(state: UiState): { provider: Provider; type: ProxyType }[] {
+  return PROVIDERS.flatMap((provider) => readyTypes(state.accounts[provider]).map((type) => ({ provider, type })))
+}
+
+const choiceLabel = (provider: Provider, type: ProxyType) =>
+  PROVIDER_INFO[provider].types.length > 1 ? `${PROVIDER_LABEL[provider]} · ${PROXY_TYPE_LABEL[type]}` : PROVIDER_LABEL[provider]
+
+/** "until 20 Apr 2026" / "expired 1 Mar 2026"; empty when unknown. */
+export function expiryText(at: number, now = Date.now()): string {
+  if (!at) return ''
+  return `${at <= now ? 'expired' : 'until'} ${fmtDate(at)}`
+}
+
+/** Which provider and product (residential / ISP / mobile) to use. Like the VPN picker: one list, grouped by provider. */
+export function ProxyPicker({ state }: { state: UiState }) {
+  const s = state.settings
+  const choices = proxyChoices(state)
+  const type = proxyTypeOf(s)
+  if (choices.length <= 1) return null
+  return (
+    <Picker label="Proxy" value={`${s.provider}:${type}`} valueLabel={choiceLabel(s.provider, type)}
+      items={choices.map((c) => ({ value: `${c.provider}:${c.type}`, label: choiceLabel(c.provider, c.type), group: PROVIDER_LABEL[c.provider] }))}
+      onPick={(i) => {
+        const [provider, t] = i.value.split(':') as [Provider, ProxyType]
+        void send({ type: 'selectProxy', provider, proxyType: t })
+      }} />
+  )
+}
+
+/** The provider's balance in one line ("32.6 GB left · ISP until …"), if its API answered. */
+export function BalanceLine({ state, provider }: { state: UiState; provider: Provider }) {
+  const b = state.balances[provider]
+  const text = balanceSummary(b)
+  if (!text && !b?.error) return null
+  return <p class={`hint${b?.error && !text ? ' warn' : ''}`}>{text || `Balance: ${b!.error}`}</p>
+}
+
+/**
+ * The ISP / mobile proxy in use (label, country, expiry). With Keep IP on for the type, picking another one asks twice.
+ */
+export function IpPicker({ state }: { state: UiState }) {
+  const s = state.settings
+  const type = proxyTypeOf(s)
+  const account = state.accounts[s.provider]
+  const list = accountProxies(account, type)
+  const cur = selectedProxy(s, account)
+  const [pending, setPending] = useState<StaticProxy | null>(null)
+  if (type === 'RESIDENTIAL') return null
+  const b = state.balances[s.provider]
+  const plan = type === 'ISP' ? b?.ispExpiry : b?.mobileExpiry
+  const detail = (p: StaticProxy) => [p.name.trim() ? p.host : '', p.country.toUpperCase(), expiryText(p.expiresAt || plan || 0)].filter(Boolean).join(' · ')
+  const pick = (p: StaticProxy) => void send({ type: 'selectProxy', provider: s.provider, proxyType: type, proxyId: p.id })
+  return (
+    <>
+      <Picker label={`${PROXY_TYPE_LABEL[type]} IP`} value={cur?.id ?? ''} placeholder="Add proxies in Settings → Providers" emptyText="No proxies"
+        items={list.map((p) => ({ value: p.id, label: `${p.country ? `${flagEmoji(p.country)} ` : ''}${staticLabel(p)}`, detail: detail(p) || undefined }))}
+        onPick={(i) => {
+          const p = list.find((x) => x.id === i.value)
+          if (!p || p.id === cur?.id) return
+          if (ipLocked(s)) setPending(p)
+          else pick(p)
+        }} />
+      {cur && detail(cur) && <p class="hint">{detail(cur)}</p>}
+      {pending && (
+        <ConfirmTwice title={`Switch to ${staticLabel(pending)}?`} confirm="Switch IP"
+          text={<p>Keep IP is on for {PROXY_TYPE_LABEL[type]} proxies. Sites you're logged in to will see a different IP.</p>}
+          again={<p>The current IP {cur ? staticLabel(cur) : ''} stops being used right away.</p>}
+          onCancel={() => setPending(null)} onConfirm={() => { pick(pending); setPending(null) }} />
+      )}
+    </>
+  )
+}
+
+/** Country / state / city for residential proxies. Changes apply to a running connection right away. */
 export function LocationPicker({ state, compact }: { state: UiState; compact?: boolean }) {
   const s = state.settings
-  const providers = PROVIDERS.filter((p) => state.accounts[p]?.username.trim())
   const [catalog, setCatalog] = useState<LocationCatalog | null>(null)
   const [busy, setBusy] = useState(false)
+  const targeting = PROVIDER_INFO[s.provider].locations && proxyTypeOf(s) === 'RESIDENTIAL'
   useEffect(() => {
     setCatalog(null)
-    if (s.provider === 'GENERIC') return
+    if (!targeting) return
     void send<LocationCatalog>({ type: 'catalog', provider: s.provider }).then(setCatalog).catch(() => undefined)
-  }, [s.provider, state.accounts[s.provider]?.apiToken, state.accounts[s.provider]?.apiLogin])
+  }, [s.provider, targeting, state.accounts[s.provider]?.apiToken, state.accounts[s.provider]?.apiLogin])
+  if (proxyTypeOf(s) !== 'RESIDENTIAL') return null
 
   const apply = async (loc: Location) => {
     setBusy(true)
@@ -32,11 +111,7 @@ export function LocationPicker({ state, compact }: { state: UiState; compact?: b
 
   return (
     <div class={`location${compact ? ' compact' : ''}`}>
-      {providers.length > 1 && (
-        <Segmented label="Provider" value={s.provider} options={providers.map((p) => ({ value: p, label: PROVIDER_LABEL[p] }))}
-          onChange={(p: Provider) => void send({ type: 'selectProvider', provider: p })} />
-      )}
-      {s.provider === 'GENERIC' ? (
+      {!targeting ? (
         <Hint>Custom proxies are used as configured; location targeting is up to the proxy.</Hint>
       ) : (
         <>
@@ -56,7 +131,7 @@ export function LocationPicker({ state, compact }: { state: UiState; compact?: b
           {catalog?.source === 'BUILT_IN' && !compact && (
             <Hint>
               {s.provider === 'IPROYAL'
-                ? 'Add your IPRoyal API token (Settings → Accounts) to pick from the cities IPRoyal offers.'
+                ? 'Add your IPRoyal residential API token (Settings → Providers) to pick from the cities IPRoyal offers.'
                 : 'Showing a built-in country list; cities are free text.'}
             </Hint>
           )}

@@ -3,8 +3,11 @@
 
 import { Tunnel } from './tunnel'
 import {
-  type AppSettings, type Provider, emptyLocation, restoreSession, vpnExitImported,
+  type Account, type AppSettings, type Provider, type ProxyType, PROVIDER_INFO, PROVIDER_LABEL, PROXY_TYPE_LABEL, emptyAccount, emptyLocation,
+  normStaticProxy, restoreSession, vpnExitImported,
 } from '../core/models'
+import { mergePasted, parseProxyList } from '../core/providers'
+import { BALANCE_ALARM, checkAlerts, importProxies, loadBalances, refreshBalances } from './balances'
 import { normalizeMullvad as normMv } from '../core/vpn'
 import { open as openBackup, seal } from '../core/backup'
 import { type LocationCatalog, CATALOG_MAX_AGE_MS, authError, builtInCatalog, canFetch, catalogRequest, parseCatalog } from '../core/locations'
@@ -31,11 +34,16 @@ void refreshHelper()
 chrome.runtime.onStartup.addListener(() => { void tunnel.resume(true) })
 chrome.runtime.onInstalled.addListener((d) => {
   void chrome.alarms.create('health', { periodInMinutes: 0.5 })
+  void chrome.alarms.create(BALANCE_ALARM, { periodInMinutes: 60, delayInMinutes: 1 })
   if (d.reason === 'install') void chrome.runtime.openOptionsPage()
   // After an update the worker restarts: a running connection carries on (or reconnects through the helper).
   void tunnel.resume(false)
 })
-chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'health') { void tunnel.alarm(); void reloadIfRebuilt() } })
+chrome.alarms.onAlarm.addListener((a) => {
+  if (a.name === 'health') { void tunnel.alarm(); void reloadIfRebuilt() }
+  if (a.name === BALANCE_ALARM) void refreshBalances(tunnel.apiFetch, false).catch((e) => log.warn('balances', e))
+})
+void chrome.alarms.get(BALANCE_ALARM).then((a) => { if (!a) void chrome.alarms.create(BALANCE_ALARM, { periodInMinutes: 60, delayInMinutes: 1 }) })
 
 // Unpacked installs never update on their own: when a new build is copied over this folder, reload ourselves.
 // A running connection resumes after the reload (helper mode reconnects).
@@ -90,7 +98,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.settings || changes.secretsRev) {
     // Debounced, so typing in a field rebuilds once.
     if (settingsTimer) clearTimeout(settingsTimer)
-    settingsTimer = setTimeout(() => { void tunnel.settingsChanged().catch((e) => log.error('apply settings', e)) }, 1500)
+    settingsTimer = setTimeout(() => {
+      void tunnel.settingsChanged().catch((e) => log.error('apply settings', e))
+      // Thresholds or proxies changed: re-evaluate the balance alerts with the figures already fetched.
+      void checkAlerts().catch((e) => log.warn('balance alerts', e))
+    }, 1500)
   }
   if (changes.secretsRev) {
     if (keysTimer) clearTimeout(keysTimer)
@@ -114,7 +126,7 @@ async function catalog(provider: Provider, force: boolean): Promise<LocationCata
     const { url, headers } = catalogRequest(provider, account!)
     const r = await tunnel.apiFetch(url, { headers })
     if (r.status === 401 || r.status === 403) throw new Error(authError(provider, account!))
-    if (!r.ok) throw new Error(`${provider === 'IPROYAL' ? 'IPRoyal' : 'Geonode'} API error ${r.status}`)
+    if (!r.ok) throw new Error(`${PROVIDER_LABEL[provider]} API error ${r.status}`)
     const countries = parseCatalog(provider, await r.text())
     if (countries.length === 0) throw new Error('The provider returned no locations')
     const c: LocationCatalog = { countries, source: 'LIVE', fetchedAt: Date.now() }
@@ -170,9 +182,13 @@ async function importBackup(text: string, passphrase: string) {
   await updateSettings((cur) => {
     const exit = legacy && !b.settings.vpnExit ? vpnExitImported(legacy.id) : b.settings.vpnExit
     // Keep whether this browser is connected right now.
-    return { ...b.settings, wasConnected: cur.wasConnected, sessionId: '', vpnExit: exit }
+    // Each device picks its own ISP / mobile IP: keep this one's choice while it names an imported proxy of that product.
+    const acc = b.accounts.filter((a) => a.provider === b.settings.provider).pop()
+    const keepId = !!cur.proxyId && !!acc?.proxies.some((p) => p.type === b.settings.proxyType && p.id === cur.proxyId)
+    return { ...b.settings, wasConnected: cur.wasConnected, sessionId: '', vpnExit: exit, proxyId: keepId ? cur.proxyId : b.settings.proxyId }
   })
-  for (const a of b.accounts) if (a.provider !== 'GENERIC') void catalog(a.provider, true)
+  for (const a of b.accounts) if (PROVIDER_INFO[a.provider].locations) void catalog(a.provider, true)
+  void refreshBalances(tunnel.apiFetch, true).catch((e) => log.warn('balances', e))
 }
 
 // ---------- state for the UI ----------
@@ -180,7 +196,9 @@ async function importBackup(text: string, passphrase: string) {
 async function uiState(): Promise<UiState> {
   // A failed check isn't final (installed later, or the first start was slow): re-check when the UI opens.
   if (!helperInfo.installed && tunnel.status.via !== 'helper' && Date.now() - helperCheckedAt > 10_000) await refreshHelper()
-  const [settings, secrets, prefs, { usage }] = await Promise.all([loadSettings(), loadSecrets(), loadPrefs(), chrome.storage.local.get('usage')])
+  const [settings, secrets, prefs, { usage }, balances] = await Promise.all([
+    loadSettings(), loadSecrets(), loadPrefs(), chrome.storage.local.get('usage'), loadBalances(),
+  ])
   const m = secrets.mullvad
   return {
     settings, prefs,
@@ -189,6 +207,7 @@ async function uiState(): Promise<UiState> {
     vpnProfiles: secrets.vpnProfiles,
     mullvad: m ? { number: m.number, expiry: m.expiry, deviceName: m.device?.name ?? '', deviceId: m.device?.id ?? '', signedOut: !!m.signedOut } : null,
     usage: (usage ?? {}) as UiState['usage'],
+    balances,
     helper: tunnel.status.via === 'helper' ? { ...helperInfo, installed: true } : helperInfo,
     extensionId: chrome.runtime.id,
   }
@@ -201,6 +220,32 @@ async function selectProvider(provider: Provider) {
     return restoreSession({ ...s, provider, savedLocations: saved, location: saved[provider] ?? emptyLocation() })
   })
   await tunnel.applyLocation()
+}
+
+/** Provider + proxy type (+ ISP / mobile proxy); a running connection switches to it. */
+async function selectProxy(provider: Provider, proxyType: ProxyType, proxyId?: string) {
+  if (!PROVIDER_INFO[provider].types.includes(proxyType)) throw new Error(`${PROVIDER_LABEL[provider]} has no ${PROXY_TYPE_LABEL[proxyType]} proxies`)
+  await updateSettings((s): AppSettings => {
+    let x = s
+    if (s.provider !== provider) {
+      const saved = { ...s.savedLocations, [s.provider]: s.location }
+      x = restoreSession({ ...s, provider, savedLocations: saved, location: saved[provider] ?? emptyLocation() })
+    }
+    return { ...x, proxyType, proxyId: proxyId ?? (s.provider === provider && s.proxyType === proxyType ? s.proxyId : '') }
+  })
+  await tunnel.applyLocation()
+}
+
+async function updateAccount(provider: Provider, fn: (a: Account) => Account) {
+  await updateSecrets((x) => ({ ...x, accounts: { ...x.accounts, [provider]: fn(x.accounts[provider] ?? emptyAccount(provider)) } }))
+}
+
+async function addProxies(provider: Provider, type: ProxyType, text: string): Promise<number> {
+  if (type === 'RESIDENTIAL' || !PROVIDER_INFO[provider].types.includes(type)) throw new Error(`${PROVIDER_LABEL[provider]} has no ${PROXY_TYPE_LABEL[type]} proxies`)
+  const list = parseProxyList(text, provider, type)
+  if (!list.length) throw new Error('No proxy found. Use one per line: host:port:user:pass, user:pass@host:port or socks5://user:pass@host:port')
+  await updateAccount(provider, (a) => ({ ...a, proxies: mergePasted(a.proxies, list) }))
+  return list.length
 }
 
 // ---------- message API ----------
@@ -219,6 +264,30 @@ async function handle(req: Request): Promise<unknown> {
     case 'updateSettings': await updateSettings((s) => ({ ...s, ...req.patch })); return null
     case 'selectProvider': await selectProvider(req.provider); return null
     case 'saveAccount': await updateSecrets((x) => ({ ...x, accounts: { ...x.accounts, [req.account.provider]: req.account } })); return null
+    case 'patchAccount': {
+      const { proxies: _p, provider: _v, ...fields } = req.patch as Partial<Account>
+      await updateAccount(req.provider, (a) => ({ ...a, ...fields }))
+      return null
+    }
+    case 'selectProxy': await selectProxy(req.provider, req.proxyType, req.proxyId); return null
+    case 'addProxies': return addProxies(req.provider, req.proxyType, req.text)
+    case 'saveProxy': {
+      const p = normStaticProxy(req.proxy)
+      if (!p || !p.host.trim()) throw new Error('Enter the proxy host')
+      if (!p.httpPort && !p.socksPort) throw new Error('Enter an HTTP or SOCKS5 port')
+      await updateAccount(req.provider, (a) => {
+        const i = a.proxies.findIndex((x) => x.id === p.id)
+        return { ...a, proxies: i < 0 ? [...a.proxies, p] : a.proxies.map((x, j) => (j === i ? p : x)) }
+      })
+      return null
+    }
+    case 'deleteProxy': await updateAccount(req.provider, (a) => ({ ...a, proxies: a.proxies.filter((x) => x.id !== req.id) })); return null
+    case 'importProxies': {
+      const n = await importProxies(tunnel.apiFetch, req.provider)
+      void refreshBalances(tunnel.apiFetch, true).catch(() => undefined)
+      return n
+    }
+    case 'refreshBalances': return refreshBalances(tunnel.apiFetch, req.force !== false)
     case 'deleteAccount':
       await updateSecrets((x) => { const a = { ...x.accounts }; delete a[req.provider]; return { ...x, accounts: a } })
       return null

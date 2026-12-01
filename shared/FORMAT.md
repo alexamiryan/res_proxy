@@ -10,7 +10,8 @@ Everything the platforms exchange or must compute identically. The Android app (
 | `test-vectors/backup-android.txt` | made by Android (`WRITE_VECTORS=1 ./gradlew testDebugUnitTest --tests '*writeAndroidVector'`); Chrome and iOS open it |
 | `test-vectors/backup-chrome.txt` | made by Chrome (`WRITE_VECTORS=1 npm test`); Android and iOS open it |
 | `test-vectors/backup-ios.txt` | made by iOS (`cd ios/ResProxyCore && WRITE_VECTORS=1 swift test`); Android and Chrome open it |
-| `test-vectors/presets.json` | provider credential building (input profile → expected endpoint) |
+| `test-vectors/presets.json` | provider credential building (input profile → expected endpoint), residential and ISP / mobile |
+| `test-vectors/providers.json` | pasted proxy lists and provider API answers (IPRoyal `/me` and orders, mobileproxy.space, Geonode usage) → parsed values |
 
 Passphrase of both backup vectors: `correct horse battery staple`.
 
@@ -36,7 +37,7 @@ long lines).
   "version": 1,
   "createdAt": 1762300000000,
   "settings": { …AppSettings… },
-  "accounts": [ { "provider": "IPROYAL", "username": "", "password": "", "apiToken": "", "apiLogin": "", "apiPassword": "" } ],
+  "accounts": [ { "provider": "IPROYAL", "username": "", "password": "", "apiToken": "", "apiLogin": "", "apiPassword": "", "apiToken2": "", "proxies": [] } ],
   "chain": null,
   "apiKeys": { "abuseIpDb": "", "ipqs": "", "proxycheck": "", "ipapiIs": "", "scamalyticsUser": "", "scamalyticsKey": "" },
   "vpnProfiles": [ { "id": "a1b2c3d4", "name": "Proton NL", "config": "<wg-quick .conf text>" } ],
@@ -60,14 +61,36 @@ Rules every implementation follows:
   export ("Share Mullvad device"). The importing install then uses that device; if it had a different one of its own
   on the same account, it removes that one from the account (frees a slot). Installs sharing a device must never be
   connected at the same time.
-- Import replaces accounts, settings, API keys and VPN profiles.
+- Import replaces accounts, settings, API keys and VPN profiles. Exception: each device picks its own ISP / mobile IP, so
+  the importer keeps its `proxyId` while it names a proxy of the imported `provider` + `proxyType`.
+
+### Account
+
+One per provider (`accounts` is keyed by `provider`; a later entry with the same provider wins).
+
+| Field | Notes |
+|---|---|
+| `provider` | `IPROYAL` \| `GEONODE` \| `MOBILEPROXY` (mobileproxy.space) \| `GENERIC` |
+| `username`, `password` | residential proxy login |
+| `apiToken` | IPRoyal: residential API token (`resi-api.iproyal.com`, locations + traffic left). mobileproxy.space: API token |
+| `apiToken2` | IPRoyal: main API token (`apid.iproyal.com`, `X-Access-Token`): ISP / mobile orders and their expiry |
+| `apiLogin`, `apiPassword` | Geonode dashboard login (locations, usage) |
+| `proxies` | ISP and mobile proxies: `[StaticProxy]`, default `[]` |
+
+`StaticProxy`: `{id, type, name, host, httpPort, socksPort, username, password, country, rotateUrl, expiresAt, remoteId}`.
+`type` is `ISP` \| `MOBILE`; ports `0` = protocol not offered; `rotateUrl` = change-IP link (mobile); `expiresAt` epoch
+ms (0 = unknown); `remoteId` = the provider's id when the entry came from its API (refreshes update those entries and
+keep the ones added by hand). All strings default `""`, numbers `0`, `id` random 8 chars.
+
+Proxy types per provider (first = default): IPRoyal `RESIDENTIAL, ISP, MOBILE`; Geonode `RESIDENTIAL, ISP`;
+mobileproxy.space `MOBILE`; Custom `RESIDENTIAL`.
 
 ### AppSettings (schema 3)
 
 | Field | Type / default | Notes |
 |---|---|---|
 | `schema` | int, 3 | below 2: kill switch, auto-connect, auto-rotate on, threshold SUSPICIOUS, 10 rotations. Below 3: lifetime 1440 → 10080 |
-| `provider` | `IPROYAL` \| `GEONODE` \| `GENERIC` | `GENERIC` is "Custom" in the UI |
+| `provider` | `IPROYAL` \| `GEONODE` \| `MOBILEPROXY` \| `GENERIC` | `GENERIC` is "Custom" in the UI |
 | `location` | `{country, countryName, state, stateName, city, cityName}` | codes are provider targeting tokens, names for display |
 | `sessionId` | string | current sticky session |
 | `connection.protocol` | `SOCKS5` \| `HTTP` | Chrome without the helper uses the provider's HTTP gateway for IPRoyal/Geonode |
@@ -89,6 +112,12 @@ Rules every implementation follows:
 | `vpnExit` | string | `wg:<profile id>` or `mullvad:<country \| country-city \| relay hostname>` |
 | `bypassLan` | bool, true | |
 | `sessions` | `{"PROVIDER\|country\|state\|city": {id, createdAt, lifetimeMinutes}}` | sticky session per place; expired one minute early |
+| `proxyType` | `RESIDENTIAL` \| `ISP` \| `MOBILE`, `RESIDENTIAL` | which product of `provider` is used |
+| `proxyId` | string | selected `StaticProxy.id` for ISP / mobile; gone or empty = first proxy of that type |
+| `keepIp` | `[ProxyType]`, `["ISP"]` | never change the IP on its own (no auto-rotate, no dead-exit switch); New IP / picking another IP asks twice |
+| `balanceAlerts` | bool, true | notify when traffic or time runs low |
+| `lowTrafficMb` | int, 1024 | traffic left below this (MiB) |
+| `lowDays` | int, 3 | a proxy / plan expiring within this many days |
 
 ## Provider presets
 
@@ -101,6 +130,45 @@ normalized to lowercase `[a-z0-9]` ("New York" → `newyork`); empty means "any"
 - **Geonode** (`proxy.geonode.io`; HTTP 9000 rotating / 10000 sticky, SOCKS5 11000 / 12000): parameters go on the
   username: `user-type-residential-country-fr-city-paris-session-<id>-lifetime-<min>`; lifetime capped at 1440.
 - **Custom**: credentials verbatim (password not trimmed); SOCKS5 1080 / HTTP 8080 defaults.
+- **ISP / mobile** (`proxyType` not `RESIDENTIAL`, profile carries the selected `static` proxy): host, username and
+  password verbatim (trimmed), no targeting or session; gateway overrides don't apply. Protocol: the chosen one if the
+  proxy has a port for it, otherwise the one it has (SOCKS5 first).
+- Pasted proxy lists, one per line: `host:port:user:pass`, `user:pass@host:port`, or `socks5://` / `http://user:pass@host:port`;
+  an `http(s)://…` URL after whitespace on the same line is the change-IP link. A plain port is HTTP unless the scheme
+  says SOCKS5. IPRoyal ISP: HTTP 12323 ↔ SOCKS5 12324 (the other port is filled in). Duplicates (same host, ports and
+  username) are merged.
+
+## Rotation
+
+- Residential: New IP = new sticky session.
+- ISP: New IP = the next ISP proxy of the account (wraps around). Auto-rotate (when the type isn't in `keepIp`) tries
+  each other proxy once, then waits for the user.
+- Mobile: New IP = GET the proxy's `rotateUrl` (mobileproxy.space: with `format=json`), wait ~15 s, check again; without
+  a link, like ISP. Auto-rotate as residential (paced, no limit).
+- An ISP IP often comes back as hosting (SUSPICIOUS): the blocked message says so and points at the threshold setting.
+- With the type in `keepIp`: nothing rotates automatically; a bad verdict blocks traffic (as with auto-rotate off) until
+  the user acts. Manual changes ask twice.
+
+## Balances (not in backups)
+
+Fetched about hourly while an account has API access; shown per provider; alerts once per crossing (re-armed when the
+value recovers).
+
+- IPRoyal residential: `GET https://resi-api.iproyal.com/v1/me`, `Authorization: Bearer <apiToken>` → `available_traffic`
+  (GB, float) = traffic left.
+- IPRoyal ISP / mobile: `GET https://apid.iproyal.com/v1/reseller/orders?per_page=100&status=confirmed`,
+  `X-Access-Token: <apiToken2>` → `data[].expire_date` (`YYYY-MM-DD HH:MM:SS`, taken as UTC), `product_name`,
+  `proxy_data.ports` (`"http|https"`, `socks5`), `proxy_data.proxies` (strings `ip:port:user:pass` or `ip`, or objects with
+  `ip`/`host`, `username`, `password`). A proxy whose host appears in an order gets that order's expiry; otherwise the
+  soonest expiry of the matching product type (`product_name` containing "mobile"/"4g" = mobile, else ISP) is shown.
+- Geonode: `GET https://monitor.geonode.com/monitor-light/proxies`, Basic auth (dashboard login, else proxy login) →
+  `data.bandwidth.data.default` = bytes used (no documented remaining figure: shown, no alert).
+- mobileproxy.space: `GET https://mpsapi.com/api.html?command=get_my_proxy`, `Authorization: Bearer <apiToken>` → JSON
+  array (numbers may be strings): `proxy_id`, `proxy_exp` (`YYYY-MM-DD HH:MM:SS`, taken as UTC+3), `proxy_hostname`,
+  `proxy_host_ip`, `proxy_http_port`, `proxy_socks5_port`, `proxy_login`, `proxy_pass`, `proxy_geo`, `proxy_operator`,
+  `proxy_change_ip_url`. Each becomes a `MOBILE` proxy with `remoteId` = `proxy_id`. `command=get_balance` →
+  `{"status":"ok","balance":1500.00}` (RUB). Errors are HTTP 200 with `{"status":"err","message":…}`; identical
+  requests at most every 5 s.
 - Session IDs: 8 chars `[a-z0-9]`. Session parameters only with sticky on and a session ID set.
 
 ## Reputation verdict

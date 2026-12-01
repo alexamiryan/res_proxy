@@ -25,6 +25,9 @@ import dev.resproxy.MainActivity
 import dev.resproxy.R
 import dev.resproxy.data.DiagLog
 import dev.resproxy.data.Profile
+import dev.resproxy.data.ProxyType
+import dev.resproxy.data.StaticProxy
+import dev.resproxy.provider.Providers
 import dev.resproxy.data.SplitMode
 import dev.resproxy.data.TunnelMode
 import dev.resproxy.data.Verdict
@@ -50,6 +53,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -114,6 +118,8 @@ class ProxyVpnService : VpnService() {
     private var unlockReceiver: BroadcastReceiver? = null
     private var lastStartAt = 0L
     @Volatile private var bypassLan = true
+    /** The selected proxy type is in keepIp (read by the notification). */
+    @Volatile private var ipLocked = false
     /** Open only while the current exit IP passed the reputation check: apps never use an unchecked or bad IP. */
     private val gate = TrafficGate()
     /** Exit IP that passed the check and that the gate was opened for. */
@@ -140,7 +146,7 @@ class ProxyVpnService : VpnService() {
         alive = true
         log("service created")
         scope.launch {
-            container.settings.settings.collect { killSwitch = it.killSwitch; bypassLan = it.bypassLan; wantConnected = it.wasConnected }
+            container.settings.settings.collect { killSwitch = it.killSwitch; bypassLan = it.bypassLan; ipLocked = it.ipLocked; wantConnected = it.wasConnected }
         }
         scope.launch { watchSettings() }
         scope.launch { watchApiKeys() }
@@ -177,9 +183,9 @@ class ProxyVpnService : VpnService() {
                 lock.withLock { teardown() }
                 stopService()
             }
+            // The UI asks twice before sending this when the IP is kept (keepIp); the notification then opens the app.
             ACTION_ROTATE -> if (!active) idle() else scope.launch {
-                switchSession(Presets.newSessionId())
-                launchCheck(force = true)
+                if (newIp()) launchCheck(force = true)
             }
             // Provider / location change: reuse that place's remembered session (same IP) if it's still alive.
             ACTION_APPLY_LOCATION -> if (!active) idle() else scope.launch {
@@ -284,7 +290,7 @@ class ProxyVpnService : VpnService() {
             tun = listOf(cs.tunnelMode, cs.splitMode, cs.apps.sorted(), s.bypassLan, lockdown()).toString(),
             upstream = listOf(
                 s.provider, cs.protocol, cs.sticky, cs.lifetimeMinutes, cs.gateways, acc?.username, acc?.password,
-                s.chainEnabled, s.vpnExit, vpn,
+                s.chainEnabled, s.vpnExit, vpn, s.proxyType, s.selectedProxy(acc),
             ).toString(),
         )
     }
@@ -375,7 +381,7 @@ class ProxyVpnService : VpnService() {
         run {
             teardown()
             var s = container.settings.current()
-            if (s.connection.sticky) {
+            if (s.connection.sticky && s.proxyType == ProxyType.RESIDENTIAL) {
                 // Remember the session for this provider + location (new one if none), so switching back reuses it.
                 container.settings.update { it.withSession(it.sessionId.ifEmpty { Presets.newSessionId() }) }
                 s = container.settings.current()
@@ -459,12 +465,60 @@ class ProxyVpnService : VpnService() {
     /** The VPN couldn't be set up; the upstream must not start without it. */
     private var chainBroken = false
 
-    /** New sticky session (and/or new location from settings) while keeping the TUN up. */
+    /**
+     * "New IP" by the user: residential gets a new sticky session, ISP the account's next ISP proxy, mobile a new IP
+     * from its change-IP link (or the next proxy without one). False when there's nothing to change to (message shown).
+     */
+    private suspend fun newIp(): Boolean {
+        val p = profile ?: return false
+        waitingForUser = false
+        val st = p.static ?: run { switchSession(Presets.newSessionId()); return true }
+        if (st.type == ProxyType.MOBILE && st.rotateUrl.isNotBlank()) return rotateMobile(st)
+        if (nextStatic(st, emptySet())) return true
+        TunnelState.update {
+            it.copy(message = if (st.type == ProxyType.MOBILE) "This mobile proxy has no change-IP link (Settings → Providers)"
+            else "This is your only ${st.type.label} proxy — add more in Settings → Providers")
+        }
+        return false
+    }
+
+    /** Switches to the next proxy of the same type not in [skip]; false when there is none. */
+    private suspend fun nextStatic(cur: StaticProxy, skip: Set<String>): Boolean {
+        val s = container.settings.current()
+        val list = container.accounts.get(s.provider)?.proxies(cur.type).orEmpty()
+        val i = list.indexOfFirst { it.id == cur.id }
+        val next = (1 until list.size).map { list[(i + it).mod(list.size)] }
+            .firstOrNull { it.id != cur.id && it.id !in skip } ?: return false
+        log("switching to ${cur.type} proxy ${next.label}")
+        container.settings.update { it.copy(proxyId = next.id) }
+        switchSession("")
+        return true
+    }
+
+    /** Asks the modem for a new IP through the proxy's change-IP link; traffic stays blocked until it's checked. */
+    private suspend fun rotateMobile(st: StaticProxy): Boolean {
+        blockTraffic()
+        TunnelState.update { it.copy(phase = Phase.ROTATING, exitIp = null, report = null, message = "Asking the modem for a new IP…") }
+        val result = runCatching { withContext(Dispatchers.IO) { Providers.rotate(st.rotateUrl) } }
+        result.onSuccess { log("mobile IP change requested: ${it.ifEmpty { "ok" }}") }
+        result.onFailure { log("mobile IP change failed: ${it.message}") }
+        // The modem reconnects to the carrier: give it time before checking the new IP.
+        delay(MOBILE_ROTATE_WAIT_MS)
+        TunnelState.update {
+            it.copy(
+                phase = if (it.phase == Phase.ROTATING) Phase.CONNECTED else it.phase,
+                message = result.exceptionOrNull()?.let { e -> "Couldn't change the mobile IP: ${e.message}" },
+            )
+        }
+        return true
+    }
+
+    /** New sticky session (and/or new location / selected proxy from settings) while keeping the TUN up. */
     private suspend fun switchSession(sessionId: String) {
         lock.withLock {
             if (profile == null) return
             blockTraffic()
-            container.settings.update { it.withSession(sessionId) }
+            container.settings.update { if (it.proxyType == ProxyType.RESIDENTIAL) it.withSession(sessionId) else it }
             val p = container.connectionProfile(sessionId) ?: return
             profile = p
             val label = container.settings.current().location.label
@@ -997,7 +1051,9 @@ class ProxyVpnService : VpnService() {
                 fails++
                 val e = result.exceptionOrNull()!!
                 deadExitProbes = if (exitNodeDead(e)) deadExitProbes + 1 else 0
-                if (deadExitProbes >= DEAD_EXIT_PROBES && profile?.sticky == true) {
+                // Never for a kept IP (keepIp) or a static proxy (no session to switch).
+                if (deadExitProbes >= DEAD_EXIT_PROBES && profile?.sticky == true && profile?.isStatic == false &&
+                    !container.settings.current().ipLocked) {
                     // Repairs and reconnects reuse the same session, so they'd never get past a dead exit node.
                     log("exit node not answering (${e.message}), switching to a new session")
                     deadExitProbes = 0; fails = 0
@@ -1023,6 +1079,8 @@ class ProxyVpnService : VpnService() {
         lastCheckKick = System.currentTimeMillis()
         checkJob = scope.launch {
             var attempt = 0
+            // ISP proxies auto-rotate already tried in this check: each is tried once.
+            val tried = mutableSetOf<String>()
             while (isActive) {
                 val up = upstream ?: return@launch
                 val port = httpProxy?.port ?: return@launch
@@ -1072,10 +1130,34 @@ class ProxyVpnService : VpnService() {
                     break
                 }
                 blockTraffic()
-                if (!s.autoRotate || !p.sticky) {
+                val st = p.static
+                st?.let { tried += it.id }
+                // ISP proxies are often listed as hosting, which counts as suspicious.
+                val hostingHint = if (st?.type == ProxyType.ISP && report.verdict == Verdict.SUSPICIOUS)
+                    " ISP IPs are often listed as hosting: to use it anyway, set the rotate threshold to Bad in Settings → Protection." else ""
+                if (s.ipLocked) {
                     waitingForUser = true
-                    log("exit IP ${report.ip} is ${verdictWord(report.verdict)}, auto-rotate off: blocked until New IP")
-                    TunnelState.update { it.copy(message = "IP is ${verdictWord(report.verdict)} — traffic blocked. Tap New IP.") }
+                    log("exit IP ${report.ip} is ${verdictWord(report.verdict)}, IP is kept: blocked until the user acts")
+                    TunnelState.update {
+                        it.copy(message = "IP is ${verdictWord(report.verdict)} — traffic blocked. This IP is kept (no automatic change); tap New IP to change it.$hostingHint")
+                    }
+                    break
+                }
+                val canRotate = when {
+                    st == null -> p.sticky
+                    st.type == ProxyType.MOBILE && st.rotateUrl.isNotBlank() -> true
+                    else -> container.accounts.get(s.provider)?.proxies(st.type).orEmpty().any { it.id !in tried }
+                }
+                if (!s.autoRotate || !canRotate) {
+                    waitingForUser = true
+                    val why = if (st != null && s.autoRotate) "no other ${st.type.label} proxy left to try" else "auto-rotate off"
+                    log("exit IP ${report.ip} is ${verdictWord(report.verdict)}, $why: blocked until New IP")
+                    TunnelState.update {
+                        it.copy(
+                            message = if (st != null && s.autoRotate && attempt > 0) "None of your ${st.type.label} proxies passed — traffic blocked.$hostingHint"
+                            else "IP is ${verdictWord(report.verdict)} — traffic blocked. Tap New IP.$hostingHint",
+                        )
+                    }
                     break
                 }
                 // No limit: keep rotating until an IP passes. After the first quick tries, pace them.
@@ -1085,7 +1167,11 @@ class ProxyVpnService : VpnService() {
                     delay(ROTATION_PAUSE_MS)
                 }
                 attempt++
-                switchSession(Presets.newSessionId())
+                when {
+                    st == null -> switchSession(Presets.newSessionId())
+                    st.type == ProxyType.MOBILE && st.rotateUrl.isNotBlank() -> rotateMobile(st)
+                    else -> if (!nextStatic(st, tried)) break
+                }
             }
         }
     }
@@ -1124,7 +1210,15 @@ class ProxyVpnService : VpnService() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
-            .addAction(0, "New IP", servicePending(ACTION_ROTATE, 1))
+            .apply {
+                // A kept IP is only changed after the app's two confirmations: open the app instead.
+                if (ipLocked) {
+                    addAction(0, "New IP…", PendingIntent.getActivity(this@ProxyVpnService, 3,
+                        Intent(this@ProxyVpnService, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
+                } else {
+                    addAction(0, "New IP", servicePending(ACTION_ROTATE, 1))
+                }
+            }
             .addAction(0, "Disconnect", servicePending(ACTION_DISCONNECT, 2))
             .build()
     }
@@ -1162,6 +1256,8 @@ class ProxyVpnService : VpnService() {
         /** Rotations in a row without a pause; after that one every [ROTATION_PAUSE_MS]. */
         private const val QUICK_ROTATIONS = 10
         private const val ROTATION_PAUSE_MS = 20_000L
+        /** After a mobile proxy's change-IP link: the modem needs a moment to get a new IP from the carrier. */
+        private const val MOBILE_ROTATE_WAIT_MS = 15_000L
         /** Probes in a row where the proxy answered but couldn't reach the target: the sticky exit node is gone. */
         private const val DEAD_EXIT_PROBES = 2
         /** Repair reasons starting with this restart hev itself; all other repairs leave it (and its DNS table) alone. */

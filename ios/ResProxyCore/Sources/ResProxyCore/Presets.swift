@@ -17,6 +17,9 @@ public struct Profile: Codable, Equatable, Sendable {
     public var sticky: Bool
     public var lifetimeMinutes: Int
     public var sessionId: String
+    public var proxyType: ProxyType = .RESIDENTIAL
+    /// Set for ISP / mobile: the endpoint is used verbatim, no targeting or sessions.
+    public var staticProxy: StaticProxy?
 
     public init(account: Account, settings s: AppSettings, sessionId: String? = nil) {
         let gw = s.connection.gateway(account.provider)
@@ -32,6 +35,21 @@ public struct Profile: Codable, Equatable, Sendable {
         sticky = s.connection.sticky
         lifetimeMinutes = s.connection.lifetimeMinutes
         self.sessionId = sessionId ?? s.sessionId
+        if let st = s.selectedProxy(account) {
+            host = st.host; port = 0; username = st.username; password = st.password
+            country = ""; state = ""; city = ""; sticky = false; self.sessionId = ""
+            proxyType = s.proxyType
+            staticProxy = st
+        }
+    }
+
+    /// A static IP or a modem: no sticky sessions to switch.
+    public var isStatic: Bool { staticProxy != nil }
+
+    /// "IPRoyal · ISP · My proxy" for static proxies; the provider label for residential.
+    public var name: String {
+        guard let st = staticProxy else { return provider.label }
+        return "\(provider.label) · \(proxyType.shortLabel) · \(st.label)"
     }
 }
 
@@ -52,7 +70,7 @@ public enum Presets {
         switch p {
         case .IPROYAL: return "geo.iproyal.com"
         case .GEONODE: return "proxy.geonode.io"
-        case .GENERIC: return ""
+        case .MOBILEPROXY, .GENERIC: return ""
         }
     }
 
@@ -60,7 +78,7 @@ public enum Presets {
         switch p {
         case .IPROYAL: return proto == .SOCKS5 ? 32325 : 12321
         case .GEONODE: return proto == .HTTP ? (sticky ? 10000 : 9000) : (sticky ? 12000 : 11000)
-        case .GENERIC: return proto == .SOCKS5 ? 1080 : 8080
+        case .MOBILEPROXY, .GENERIC: return proto == .SOCKS5 ? 1080 : 8080
         }
     }
 
@@ -68,8 +86,21 @@ public enum Presets {
         switch p {
         case .IPROYAL: return "password_country-xx_state-…_city-…_session-<id>_lifetime-30m"
         case .GEONODE: return "username-type-residential-country-xx-state-…-city-…-session-<id>-lifetime-<min>"
-        case .GENERIC: return "Credentials are sent exactly as entered"
+        case .MOBILEPROXY, .GENERIC: return "Credentials are sent exactly as entered"
         }
+    }
+
+    /// ISP and mobile proxies: host, username and password verbatim (trimmed). The chosen protocol when the proxy has
+    /// a port for it, otherwise the one it has (SOCKS5 first).
+    public static func buildStatic(_ st: StaticProxy, _ proto: ProxyProtocol) -> Endpoint {
+        let pick: (ProxyProtocol, Int)
+        if proto == .SOCKS5 && st.socksPort > 0 { pick = (.SOCKS5, st.socksPort) }
+        else if proto == .HTTP && st.httpPort > 0 { pick = (.HTTP, st.httpPort) }
+        else if st.socksPort > 0 { pick = (.SOCKS5, st.socksPort) }
+        else { pick = (.HTTP, st.httpPort) }
+        let ws = CharacterSet.whitespacesAndNewlines
+        return Endpoint(host: st.host.trimmingCharacters(in: ws), port: pick.1, protocol: pick.0,
+                        username: st.username.trimmingCharacters(in: ws), password: st.password.trimmingCharacters(in: ws))
     }
 
     /// Normalizes a targeting value ("New York" → "newyork"); nil when unset.
@@ -95,6 +126,7 @@ public enum Presets {
     }
 
     public static func build(_ p: Profile) -> Endpoint {
+        if let st = p.staticProxy { return buildStatic(st, p.protocol) }
         let host = p.host.trimmingCharacters(in: .whitespaces).isEmpty ? defaultHost(p.provider) : p.host.trimmingCharacters(in: .whitespaces)
         let port = p.port > 0 ? p.port : defaultPort(p.provider, p.protocol, sticky: p.sticky)
         let c = token(p.country), st = token(p.state), ci = token(p.city)
@@ -115,7 +147,7 @@ public enum Presets {
             if let ci { user += "-city-\(ci)" }
             if p.sticky && !p.sessionId.isEmpty { user += "-session-\(p.sessionId)-lifetime-\(clamp(p.lifetimeMinutes, 1, 1440))" }
             return Endpoint(host: host, port: port, protocol: p.protocol, username: user, password: p.password.trimmingCharacters(in: .whitespacesAndNewlines))
-        case .GENERIC:
+        case .MOBILEPROXY, .GENERIC:
             return Endpoint(host: host, port: port, protocol: p.protocol, username: p.username.trimmingCharacters(in: .whitespacesAndNewlines), password: p.password)
         }
     }

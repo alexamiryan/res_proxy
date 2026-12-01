@@ -1,0 +1,320 @@
+package dev.resproxy.provider
+
+import dev.resproxy.data.Account
+import dev.resproxy.data.AppSettings
+import dev.resproxy.data.Provider
+import dev.resproxy.data.ProxyType
+import dev.resproxy.data.StaticProxy
+import dev.resproxy.net.Resolver
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import okhttp3.Credentials
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.IOException
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToLong
+
+/**
+ * What a provider says is left. Null fields = not known (no API access, or the provider doesn't report it).
+ * [ispExpiry] / [mobileExpiry]: soonest expiry of the provider's ISP / mobile orders, for proxies the order list
+ * doesn't name. [money]: account balance in [currency].
+ */
+@Serializable
+data class Balance(
+    val provider: Provider,
+    val trafficLeftBytes: Long? = null,
+    val trafficUsedBytes: Long? = null,
+    val money: Double? = null,
+    val currency: String = "",
+    val ispExpiry: Long? = null,
+    val mobileExpiry: Long? = null,
+    val fetchedAt: Long = 0,
+    val error: String? = null,
+)
+
+/** An IPRoyal ISP / mobile order: when it ends and which proxy hosts it covers. */
+data class ProviderOrder(val id: String, val type: ProxyType, val expiresAt: Long, val hosts: List<String>, val location: String)
+
+data class Alert(val key: String, val title: String, val text: String)
+
+/** Pasting proxy lists, parsing provider API answers, balances and low-balance alerts. See shared/FORMAT.md. */
+object Providers {
+    const val GB = 1_000_000_000L
+    private const val DAY_MS = 24 * 60 * 60 * 1000L
+
+    /** Whether [a] has what's needed to ask the provider for a balance. */
+    fun canFetchBalance(a: Account?): Boolean = when (a?.provider) {
+        null -> false
+        Provider.IPROYAL -> a.apiToken.isNotBlank() || a.apiToken2.isNotBlank()
+        Provider.GEONODE -> ProviderLocations.geonodeAuth(a) != null
+        Provider.MOBILEPROXY -> a.apiToken.isNotBlank()
+        Provider.GENERIC -> false
+    }
+
+    // region pasted lists
+
+    private val urlLine = Regex("""^(socks5h?|socks|https?)://([^:@\s]*):([^@\s]*)@([^:\s/@]+):(\d+)/?$""", RegexOption.IGNORE_CASE)
+    private val atLine = Regex("""^([^:@\s]+):(\S+)@([^:\s@]+):(\d+)$""")
+    private val colonLine = Regex("""^([^\s:@/]+):(\d+):([^\s:]+):(\S+)$""")
+
+    /** One proxy per line (see FORMAT.md); lines that aren't proxies are skipped, duplicates merged. */
+    fun parseProxyList(text: String, provider: Provider, type: ProxyType): List<StaticProxy> {
+        val out = LinkedHashMap<String, StaticProxy>()
+        for (raw in text.lines()) {
+            val line = raw.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val parts = line.split(Regex("\\s+"))
+            val rotate = parts.drop(1).firstOrNull { it.startsWith("http://", true) || it.startsWith("https://", true) }.orEmpty()
+            val p = parseLine(parts[0], provider, type)?.copy(rotateUrl = rotate) ?: continue
+            val key = listOf(p.host, p.httpPort, p.socksPort, p.username).joinToString("|")
+            if (key !in out) out[key] = p
+        }
+        return out.values.toList()
+    }
+
+    private fun parseLine(t: String, provider: Provider, type: ProxyType): StaticProxy? {
+        var socks = false
+        val (host, port, user, pass) = urlLine.find(t)?.groupValues?.let { g ->
+            socks = g[1].lowercase().startsWith("socks")
+            listOf(g[4], g[5], decode(g[2]), decode(g[3]))
+        } ?: atLine.find(t)?.groupValues?.let { g -> listOf(g[3], g[4], g[1], g[2]) }
+            ?: colonLine.find(t)?.groupValues?.let { g -> listOf(g[1], g[2], g[3], g[4]) }
+            ?: return null
+        val n = port.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        var http = if (socks) 0 else n
+        var socksPort = if (socks) n else 0
+        // IPRoyal ISP: HTTP 12323 and SOCKS5 12324 on every IP.
+        if (provider == Provider.IPROYAL && type == ProxyType.ISP) {
+            if (n == 12323 || n == 12324) { http = 12323; socksPort = 12324 }
+        }
+        return StaticProxy(type = type, host = host, httpPort = http, socksPort = socksPort, username = user, password = pass)
+    }
+
+    private fun decode(s: String) = runCatching { java.net.URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+
+    /** Replaces the [type] proxies that came from the provider's API with [fresh]; hand-added ones are kept. */
+    fun mergeRemote(current: List<StaticProxy>, type: ProxyType, fresh: List<StaticProxy>): List<StaticProxy> {
+        val byRemote = current.filter { it.type == type && it.remoteId.isNotEmpty() }.associateBy { it.remoteId }
+        val kept = current.filter { it.type != type || it.remoteId.isEmpty() }
+        // Keep the local id so the selection survives a refresh.
+        return kept + fresh.map { f -> byRemote[f.remoteId]?.let { f.copy(id = it.id) } ?: f }
+    }
+
+    // endregion
+
+    // region API answers
+
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    private fun JsonElement?.str(): String = (this as? JsonPrimitive)?.takeIf { it !is JsonNull }?.contentOrNull.orEmpty()
+    private fun JsonElement?.num(): Double? = str().trim().toDoubleOrNull()
+    private fun JsonElement?.int(): Int = num()?.toInt() ?: 0
+    private fun JsonElement?.obj(): JsonObject? = this as? JsonObject
+    private operator fun JsonElement?.get(k: String): JsonElement? = (this as? JsonObject)?.get(k)
+
+    private val dateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+    private fun date(s: String, offsetHours: Int): Long =
+        runCatching { LocalDateTime.parse(s.trim(), dateFmt).toInstant(ZoneOffset.ofHours(offsetHours)).toEpochMilli() }.getOrDefault(0)
+
+    /** IPRoyal residential `GET /v1/me`: `available_traffic` in GB. */
+    fun parseIpRoyalMe(body: String): Long {
+        val gb = json.parseToJsonElement(body)["available_traffic"].num() ?: throw IOException("IPRoyal didn't report the traffic left")
+        return (gb * GB).roundToLong()
+    }
+
+    /** IPRoyal reseller `GET /orders`. */
+    fun parseIpRoyalOrders(body: String): List<ProviderOrder> {
+        val data = json.parseToJsonElement(body)["data"] as? JsonArray ?: return emptyList()
+        return data.mapNotNull { o ->
+            o.obj() ?: return@mapNotNull null
+            val product = o["product_name"].str().lowercase()
+            val type = if ("mobile" in product || "4g" in product) ProxyType.MOBILE else ProxyType.ISP
+            val hosts = (o["proxy_data"]["proxies"] as? JsonArray).orEmpty().mapNotNull { p ->
+                when (p) {
+                    is JsonPrimitive -> p.str().substringBefore(':').trim()
+                    is JsonObject -> (p["ip"].str().ifEmpty { p["host"].str() }).trim()
+                    else -> null
+                }?.takeIf { it.isNotEmpty() }
+            }
+            ProviderOrder(o["id"].str(), type, date(o["expire_date"].str(), 0), hosts, o["location"].str())
+        }
+    }
+
+    /** Sets [proxies]' expiry from the IPRoyal orders that name their host. */
+    fun applyOrders(proxies: List<StaticProxy>, orders: List<ProviderOrder>): List<StaticProxy> = proxies.map { p ->
+        val o = orders.filter { it.type == p.type && p.host.trim() in it.hosts && it.expiresAt > 0 }.maxByOrNull { it.expiresAt }
+        if (o != null) p.copy(expiresAt = o.expiresAt) else p
+    }
+
+    private fun mobileproxyCheck(e: JsonElement) {
+        if (e["status"].str().equals("err", true)) throw IOException(e["message"].str().ifEmpty { "mobileproxy.space returned an error" })
+    }
+
+    /** mobileproxy.space `get_my_proxy`: a JSON array (numbers may be strings), or an error object. */
+    fun parseMobileproxyList(body: String): List<StaticProxy> {
+        val e = json.parseToJsonElement(body)
+        mobileproxyCheck(e)
+        val arr = e as? JsonArray ?: throw IOException("Unexpected answer from mobileproxy.space")
+        return arr.mapNotNull { p ->
+            p.obj() ?: return@mapNotNull null
+            val id = p["proxy_id"].str().removeSuffix(".0")
+            val name = p["proxy_comment"].str().trim().ifEmpty {
+                listOf(p["proxy_geo"].str(), p["proxy_operator"].str()).filter { it.isNotBlank() }.joinToString(" · ")
+            }
+            StaticProxy(
+                id = "mps$id", type = ProxyType.MOBILE, name = name,
+                host = p["proxy_hostname"].str().ifBlank { p["proxy_host_ip"].str() }.trim(),
+                httpPort = p["proxy_http_port"].int(), socksPort = p["proxy_socks5_port"].int(),
+                username = p["proxy_login"].str(), password = p["proxy_pass"].str(),
+                rotateUrl = p["proxy_change_ip_url"].str(), expiresAt = date(p["proxy_exp"].str(), 3), remoteId = id,
+            )
+        }
+    }
+
+    /** mobileproxy.space `get_balance`. */
+    fun parseMobileproxyBalance(body: String): Double {
+        val e = json.parseToJsonElement(body)
+        mobileproxyCheck(e)
+        return e["balance"].num() ?: throw IOException("mobileproxy.space didn't report the balance")
+    }
+
+    /** Geonode `monitor-light/proxies`: bytes used (no documented figure for what's left). */
+    fun parseGeonodeUsage(body: String): Long =
+        json.parseToJsonElement(body)["data"]["bandwidth"]["data"]["default"].num()?.toLong()
+            ?: throw IOException("Geonode didn't report the traffic used")
+
+    // endregion
+
+    // region fetching
+
+    private val http = OkHttpClient.Builder().dns(Resolver).callTimeout(30, TimeUnit.SECONDS).build()
+
+    private fun get(url: String, headers: Map<String, String>, who: String): String {
+        val req = Request.Builder().url(url).header("Accept", "application/json").apply { headers.forEach { (k, v) -> header(k, v) } }.build()
+        return http.newCall(req).execute().use { r ->
+            if (r.code == 401 || r.code == 403) throw IOException("$who rejected the API token")
+            if (r.code == 429) throw IOException("$who: too many requests, try again in a minute")
+            if (!r.isSuccessful) throw IOException("$who API error ${r.code}")
+            r.body?.string().orEmpty()
+        }
+    }
+
+    const val MPS_API = "https://mpsapi.com/api.html"
+
+    fun fetchMobileproxyList(token: String): List<StaticProxy> =
+        parseMobileproxyList(get("$MPS_API?command=get_my_proxy", mapOf("Authorization" to "Bearer ${token.trim()}"), "mobileproxy.space"))
+
+    fun fetchIpRoyalOrders(token2: String): List<ProviderOrder> =
+        parseIpRoyalOrders(get("https://apid.iproyal.com/v1/reseller/orders?per_page=100&status=confirmed", mapOf("X-Access-Token" to token2.trim()), "IPRoyal"))
+
+    /**
+     * Asks the provider what's left. Blocking (call on IO). Returns the balance and, when the provider's API lists the
+     * proxies or their expiry, the account with its proxies updated. Errors go into [Balance.error] (partial results kept).
+     */
+    fun fetch(a: Account, now: Long = System.currentTimeMillis()): Pair<Balance, Account> {
+        var b = Balance(a.provider, fetchedAt = now)
+        var acc = a
+        val errors = mutableListOf<String>()
+        fun attempt(block: () -> Unit) = try { block() } catch (e: Exception) { errors += (e.message ?: e.javaClass.simpleName) }
+        when (a.provider) {
+            Provider.IPROYAL -> {
+                if (a.apiToken.isNotBlank()) attempt {
+                    b = b.copy(trafficLeftBytes = parseIpRoyalMe(get("https://resi-api.iproyal.com/v1/me", mapOf("Authorization" to "Bearer ${a.apiToken.trim()}"), "IPRoyal")))
+                }
+                if (a.apiToken2.isNotBlank()) attempt {
+                    val orders = fetchIpRoyalOrders(a.apiToken2)
+                    fun soonest(t: ProxyType) = orders.filter { it.type == t && it.expiresAt > 0 }.minOfOrNull { it.expiresAt }
+                    b = b.copy(ispExpiry = soonest(ProxyType.ISP), mobileExpiry = soonest(ProxyType.MOBILE))
+                    acc = acc.copy(proxies = applyOrders(acc.proxies, orders))
+                }
+            }
+            Provider.GEONODE -> ProviderLocations.geonodeAuth(a)?.let { (u, p) ->
+                attempt {
+                    b = b.copy(trafficUsedBytes = parseGeonodeUsage(get("https://monitor.geonode.com/monitor-light/proxies", mapOf("Authorization" to Credentials.basic(u, p)), "Geonode")))
+                }
+            }
+            Provider.MOBILEPROXY -> if (a.apiToken.isNotBlank()) {
+                val auth = mapOf("Authorization" to "Bearer ${a.apiToken.trim()}")
+                attempt { acc = acc.copy(proxies = mergeRemote(acc.proxies, ProxyType.MOBILE, fetchMobileproxyList(a.apiToken))) }
+                attempt { b = b.copy(money = parseMobileproxyBalance(get("$MPS_API?command=get_balance", auth, "mobileproxy.space")), currency = "RUB") }
+            }
+            Provider.GENERIC -> {}
+        }
+        return b.copy(error = errors.distinct().joinToString("; ").ifEmpty { null }) to acc
+    }
+
+    /**
+     * Changes a mobile proxy's IP through its change-IP link. Returns the provider's message (new IP when it says).
+     * mobileproxy.space answers JSON with `format=json`; other links are just requested.
+     */
+    fun rotate(url: String): String {
+        val u = if ("changeip.mobileproxy.space" in url && "format=" !in url) url + (if ('?' in url) "&" else "?") + "format=json" else url
+        val req = Request.Builder().url(u).header("User-Agent", "Mozilla/5.0 ResProxy").build()
+        return http.newCall(req).execute().use { r ->
+            val body = r.body?.string().orEmpty()
+            if (!r.isSuccessful) throw IOException("Change-IP link answered ${r.code}")
+            val e = runCatching { json.parseToJsonElement(body) }.getOrNull()
+            if (e != null && e["status"].str().equals("err", true)) throw IOException(e["message"].str().ifEmpty { "Change-IP link failed" })
+            e?.get("new_ip").str().ifEmpty { e?.get("message").str() }
+        }
+    }
+
+    // endregion
+
+    // region alerts
+
+    /** When [p] stops working: its own expiry, else the soonest order of its type the provider reported. */
+    fun expiryOf(p: StaticProxy, b: Balance?): Long =
+        p.expiresAt.takeIf { it > 0 } ?: (if (p.type == ProxyType.MOBILE) b?.mobileExpiry else b?.ispExpiry) ?: 0
+
+    /** Low-balance conditions true right now; the caller notifies the ones it hasn't notified yet. */
+    fun dueAlerts(s: AppSettings, accounts: Collection<Account>, balances: Map<Provider, Balance>, now: Long): List<Alert> {
+        if (!s.balanceAlerts) return emptyList()
+        val out = mutableListOf<Alert>()
+        for (a in accounts) {
+            val b = balances[a.provider]
+            val label = a.provider.label
+            b?.trafficLeftBytes?.let { left ->
+                if (left < s.lowTrafficMb.toLong() * 1024 * 1024) {
+                    out += Alert("${a.provider}:traffic", "$label: traffic running low", "${formatBytes(left)} of residential traffic left")
+                }
+            }
+            for (p in a.proxies) {
+                val exp = expiryOf(p, b).takeIf { it > 0 } ?: continue
+                if (exp - now < s.lowDays * DAY_MS) {
+                    val what = "${p.type.label} proxy ${p.label}"
+                    out += Alert("${a.provider}:exp:${p.id}", "$label: proxy expiring",
+                        if (exp <= now) "$what has expired" else "$what expires in ${formatLeft(exp - now)}")
+                }
+            }
+        }
+        return out
+    }
+
+    fun formatBytes(b: Long): String = when {
+        b >= GB -> String.format(java.util.Locale.US, "%.1f GB", b.toDouble() / GB)
+        else -> String.format(java.util.Locale.US, "%.0f MB", b.toDouble() / 1_000_000)
+    }
+
+    fun formatLeft(ms: Long): String {
+        val h = ms / 3_600_000
+        return when {
+            ms <= 0 -> "expired"
+            h >= 48 -> "${h / 24} days"
+            h >= 1 -> "$h h"
+            else -> "${ms / 60_000} min"
+        }
+    }
+
+    // endregion
+}

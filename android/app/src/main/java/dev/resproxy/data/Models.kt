@@ -3,11 +3,30 @@ package dev.resproxy.data
 import kotlinx.serialization.Serializable
 import java.util.UUID
 
+/** What a provider sells: rotating residential pools, static ISP IPs, dedicated mobile modems. */
 @Serializable
-enum class Provider(val label: String) {
-    IPROYAL("IPRoyal"),
-    GEONODE("Geonode"),
-    GENERIC("Custom"),
+enum class ProxyType(val label: String) {
+    RESIDENTIAL("Residential"),
+    ISP("ISP (static)"),
+    MOBILE("Mobile"),
+}
+
+/**
+ * [types]: the proxy types the app supports for this provider (first = default). [rotating] residential pools take
+ * targeting and session parameters; ISP and mobile proxies are a list of fixed endpoints ([StaticProxy]).
+ */
+@Serializable
+enum class Provider(val label: String, val types: List<ProxyType>) {
+    IPROYAL("IPRoyal", listOf(ProxyType.RESIDENTIAL, ProxyType.ISP, ProxyType.MOBILE)),
+    GEONODE("Geonode", listOf(ProxyType.RESIDENTIAL, ProxyType.ISP)),
+    MOBILEPROXY("mobileproxy.space", listOf(ProxyType.MOBILE)),
+    GENERIC("Custom", listOf(ProxyType.RESIDENTIAL)),
+    ;
+
+    companion object {
+        /** Providers offered in the UI, in display order. */
+        val shown = listOf(IPROYAL, GEONODE, MOBILEPROXY)
+    }
 }
 
 @Serializable
@@ -20,8 +39,34 @@ enum class TunnelMode { FULL, PROXY_ONLY }
 enum class SplitMode { ALL, ONLY_SELECTED, EXCEPT_SELECTED }
 
 /**
- * Provider login. The API fields are only used to fetch location lists: IPRoyal wants a dashboard
- * API token ([apiToken]); Geonode wants the dashboard login ([apiLogin] / [apiPassword]).
+ * One fixed proxy endpoint: a static ISP IP or a dedicated mobile modem. Credentials are used verbatim.
+ * [httpPort] / [socksPort] 0 = that protocol isn't offered. [rotateUrl]: a mobile proxy's change-IP link.
+ * [expiresAt]: epoch ms the provider stops serving it (0 = unknown). [remoteId]: the provider's id when it came from
+ * its API (a refresh updates these entries and keeps the ones added by hand).
+ */
+@Serializable
+data class StaticProxy(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val type: ProxyType = ProxyType.ISP,
+    val name: String = "",
+    val host: String = "",
+    val httpPort: Int = 0,
+    val socksPort: Int = 0,
+    val username: String = "",
+    val password: String = "",
+    val country: String = "",
+    val rotateUrl: String = "",
+    val expiresAt: Long = 0,
+    val remoteId: String = "",
+) {
+    val label: String get() = name.ifBlank { host }
+}
+
+/**
+ * Provider login. [username] / [password] are the residential proxy login. The API fields fetch location lists,
+ * balances and the proxy list: IPRoyal's residential API takes [apiToken], its main API (ISP / mobile orders,
+ * dashboard → Settings → API) [apiToken2]; Geonode the dashboard login ([apiLogin] / [apiPassword]);
+ * mobileproxy.space its API token ([apiToken]). [proxies]: ISP and mobile proxies.
  */
 @Serializable
 data class Account(
@@ -31,7 +76,14 @@ data class Account(
     val apiToken: String = "",
     val apiLogin: String = "",
     val apiPassword: String = "",
-)
+    val apiToken2: String = "",
+    val proxies: List<StaticProxy> = emptyList(),
+) {
+    fun proxies(type: ProxyType) = proxies.filter { it.type == type }
+
+    /** Whether this account can connect with [type]. */
+    fun ready(type: ProxyType) = if (type == ProxyType.RESIDENTIAL) username.isNotBlank() else proxies(type).isNotEmpty()
+}
 
 /** Target location as provider codes; names are kept for display. Empty code = any. */
 @Serializable
@@ -92,9 +144,26 @@ data class Profile(
     val tunnelMode: TunnelMode = TunnelMode.FULL,
     val splitMode: SplitMode = SplitMode.ALL,
     val apps: Set<String> = emptySet(),
+    val proxyType: ProxyType = ProxyType.RESIDENTIAL,
+    /** Set for ISP / mobile: the endpoint is used verbatim, no targeting or sessions. */
+    val static: StaticProxy? = null,
 ) {
+    /** A static IP or a modem: no sticky sessions to switch. */
+    val isStatic: Boolean get() = static != null
+
     companion object {
-        fun from(account: Account, s: AppSettings, sessionId: String) = Profile(
+        fun from(account: Account, s: AppSettings, sessionId: String): Profile {
+            val st = if (s.proxyType == ProxyType.RESIDENTIAL) null else s.selectedProxy(account)
+            val base = residential(account, s, sessionId)
+            return if (st == null) base else base.copy(
+                id = "${account.provider.name}:${st.id}", name = "${account.provider.label} · ${st.label}",
+                host = st.host, port = 0, username = st.username, password = st.password,
+                country = "", state = "", city = "", sticky = false, sessionId = "",
+                proxyType = s.proxyType, static = st,
+            )
+        }
+
+        private fun residential(account: Account, s: AppSettings, sessionId: String) = Profile(
             id = account.provider.name,
             name = account.provider.label,
             provider = account.provider,
@@ -159,7 +228,28 @@ data class AppSettings(
      * exit IP until the session's lifetime runs out. "New IP" replaces the entry.
      */
     val sessions: Map<String, SavedSession> = emptyMap(),
+    /** Which of the provider's products is used. ISP / mobile pick one of the account's [StaticProxy]s ([proxyId]). */
+    val proxyType: ProxyType = ProxyType.RESIDENTIAL,
+    val proxyId: String = "",
+    /**
+     * Proxy types whose IP is never changed by the app on its own (no auto-rotate, no switch when the exit stops
+     * answering); "New IP" asks twice. Default: ISP, a paid static IP.
+     */
+    val keepIp: Set<ProxyType> = setOf(ProxyType.ISP),
+    /** Notify when a provider's balance runs low: traffic below [lowTrafficMb] or time below [lowDays]. */
+    val balanceAlerts: Boolean = true,
+    val lowTrafficMb: Int = 1024,
+    val lowDays: Int = 3,
 ) {
+    /** The selected ISP / mobile proxy of [account] (the first of the type when [proxyId] is gone), or null. */
+    fun selectedProxy(account: Account?): StaticProxy? {
+        val list = account?.proxies(proxyType).orEmpty()
+        return list.firstOrNull { it.id == proxyId } ?: list.firstOrNull()
+    }
+
+    /** The current IP must not be changed by the app on its own. */
+    val ipLocked: Boolean get() = proxyType in keepIp
+
     /** Lifetime the provider actually applies (Geonode caps sticky sessions at 24 h). */
     val effectiveLifetime: Int get() = connection.lifetimeMinutes.coerceIn(1, if (provider == Provider.GEONODE) 1440 else MAX_LIFETIME_MINUTES)
 

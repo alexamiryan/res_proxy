@@ -45,7 +45,7 @@ public enum Locations {
         switch provider {
         case .IPROYAL: return !a.apiToken.trimmingCharacters(in: .whitespaces).isEmpty
         case .GEONODE: return geonodeAuth(a) != nil
-        case .GENERIC: return false
+        case .MOBILEPROXY, .GENERIC: return false
         }
     }
 

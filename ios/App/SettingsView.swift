@@ -10,16 +10,11 @@ struct SettingsView: View {
     var body: some View {
         let s = model.settings
         List {
-            Section("Proxy accounts") {
-                ForEach([Provider.IPROYAL, .GEONODE]) { p in
-                    let a = model.account(p)
-                    NavigationLink {
-                        AccountView(provider: p)
-                    } label: {
-                        SettingLabel(title: p.label + (p == s.provider ? " · in use" : ""),
-                                     subtitle: a.username.isEmpty ? "Not set up" : Presets.baseUsername(p, a.username),
-                                     icon: "person.crop.circle.fill")
-                    }
+            Section {
+                NavigationLink {
+                    ProvidersView()
+                } label: {
+                    SettingLabel(title: "Providers", subtitle: providerSummary, icon: "server.rack")
                 }
             }
             Section {
@@ -48,6 +43,14 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("Settings")
+    }
+
+    var providerSummary: String {
+        let s = model.settings
+        let ready = Provider.shown.filter { model.account($0).readyAny }.map(\.label)
+        if ready.isEmpty { return "Not set up" }
+        let using = s.provider.types.count > 1 ? "\(s.provider.label) · \(s.proxyType.shortLabel)" : s.provider.label
+        return "Using \(using)" + (ready.count > 1 ? " · \(ready.count) set up" : "")
     }
 
     var vpnSummary: String {
@@ -81,80 +84,6 @@ struct SecretField: View {
         }
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
-    }
-}
-
-// MARK: account
-
-/// Like Android's AccountScreen: intro, username/password (a pasted proxy line fills both), optional location-list
-/// credentials, Save.
-struct AccountView: View {
-    @EnvironmentObject var model: AppModel
-    @Environment(\.dismiss) private var dismiss
-    let provider: Provider
-    @State private var a = Account(provider: .IPROYAL)
-    @State private var loaded = false
-
-    var body: some View {
-        Form {
-            Section {
-                Text(intro).font(.subheadline)
-            }
-            Section {
-                TextField("Proxy username", text: $a.username)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .onChange(of: a.username) { v in fillFromLine(v) }
-                SecretField(title: "Proxy password", text: $a.password, secure: true)
-            } footer: {
-                if a.username.contains("@") {
-                    Text("This looks like your website login email. The proxy username is a different, generated value.").foregroundStyle(Brand.down)
-                }
-            }
-            Section {
-                if provider == .IPROYAL {
-                    SecretField(title: "API token", text: $a.apiToken, secure: true)
-                } else {
-                    SecretField(title: "Dashboard login (email)", text: $a.apiLogin)
-                    SecretField(title: "Dashboard password", text: $a.apiPassword, secure: true)
-                }
-            } header: { Text("Location lists (optional)") } footer: {
-                Text(provider == .IPROYAL
-                     ? "IPRoyal only shares its list of available states and cities with an API token (dashboard → Settings → API). Without it you can still pick any country and US state, and type a city."
-                     : "Geonode's API for the list of available states and cities uses your dashboard login (the email and password for app.geonode.com). Without it you can still pick any country and type a state or city.")
-            }
-            Section {
-                Button {
-                    model.saveAccount(a)
-                    if model.settings.provider != provider && model.account(model.settings.provider).username.isEmpty { model.setProvider(provider) }
-                    dismiss()
-                } label: { Text("Save").frame(maxWidth: .infinity).fontWeight(.semibold) }
-                .disabled(a.username.trimmingCharacters(in: .whitespaces).isEmpty || a.password.isEmpty)
-            } footer: { Text("Stored encrypted on this device only.") }
-        }
-        .navigationTitle("\(provider.label) account")
-        .onAppear { if !loaded { a = model.account(provider); loaded = true } }
-    }
-
-    var intro: String {
-        (provider == .IPROYAL
-            ? "Use the proxy username and password from your IPRoyal dashboard (Residential → Proxy access) — not your website login."
-            : "Use the proxy username and password from your Geonode dashboard (Proxies → Residential), usually a username like geonode_abc123.")
-            + " You can also paste the whole proxy line (host:port:username:password)."
-    }
-
-    /// A whole proxy line pasted into the username field fills username, password and gateway.
-    func fillFromLine(_ v: String) {
-        guard v.contains(":"), let line = Presets.parseProxyLine(v) else { return }
-        a.username = line.username
-        a.password = line.password
-        if let h = line.host, let p = line.port {
-            model.updateSettings {
-                var gw = $0.connection.gateways
-                gw[provider.rawValue] = Gateway(host: h, port: p)
-                $0.connection.gateways = gw
-                if let pr = line.protocol { $0.connection.protocol = pr }
-            }
-        }
     }
 }
 
@@ -198,8 +127,38 @@ struct ProtectionView: View {
             } header: { Text("Connection health") } footer: {
                 Text("ResProxy watches whether apps' connections actually get answers, the VPN handshake and the proxy. When something breaks while it still looks connected, it rebuilds the connection on its own; the kill switch keeps traffic blocked meanwhile.")
             }
+            Section {
+                ForEach(ProxyType.allCases) { t in
+                    SwitchRow(title: t.label, subtitle: keepSubtitle(t),
+                              isOn: Binding(get: { model.settings.keepIp.contains(t) },
+                                            set: { v in model.updateSettings { $0.setKeepIp(t, v) } }))
+                }
+            } header: { Text("Keep IP") } footer: {
+                Text("A kept IP is never changed on its own: no auto-rotate, and a bad check blocks traffic until you act. New IP and picking another IP ask twice.")
+            }
+            Section {
+                SwitchRow(title: "Balance alerts", subtitle: "Notify when traffic or time runs low", isOn: settingBinding(model, \.balanceAlerts))
+                if model.settings.balanceAlerts {
+                    NumberField(title: "Traffic left below (MB)", value: model.settings.lowTrafficMb, range: 1...99_999) { v in
+                        model.updateSettings { $0.lowTrafficMb = v }
+                    }
+                    NumberField(title: "Expiring within (days)", value: model.settings.lowDays, range: 1...365) { v in
+                        model.updateSettings { $0.lowDays = v }
+                    }
+                }
+            } header: { Text("Balances") } footer: {
+                Text("Checked about hourly for providers with API access (Settings → Providers). Each alert comes once and again only after the balance recovered and ran low again.")
+            }
         }
         .navigationTitle("Protection")
+    }
+
+    func keepSubtitle(_ t: ProxyType) -> String {
+        switch t {
+        case .RESIDENTIAL: return "Never rotate the residential session on its own"
+        case .ISP: return "A paid static IP: keep it, even when a check flags it"
+        case .MOBILE: return "Never ask the modem for a new IP on its own"
+        }
     }
 }
 
@@ -216,17 +175,17 @@ struct ReputationView: View {
                           isOn: settingBinding(model, \.recheckOnConnect))
                 SwitchRow(title: "Auto-rotate bad IPs", subtitle: "Switch to a new IP until the reputation is acceptable",
                           isOn: settingBinding(model, \.autoRotate))
-                if model.settings.autoRotate {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Accept an IP only if it is").font(.subheadline)
-                        Picker("Accept", selection: settingBinding(model, \.rotateThreshold)) {
-                            Text("Clean").tag(Verdict.SUSPICIOUS)
-                            Text("Not bad").tag(Verdict.BAD)
-                        }
-                        .pickerStyle(.segmented).labelsHidden()
+                // Also without auto-rotate: it decides whether traffic is let through.
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Accept an IP only if it is").font(.subheadline)
+                    Picker("Accept", selection: settingBinding(model, \.rotateThreshold)) {
+                        Text("Clean").tag(Verdict.SUSPICIOUS)
+                        Text("Not bad").tag(Verdict.BAD)
                     }
-                    .padding(.vertical, 4)
+                    .pickerStyle(.segmented).labelsHidden()
+                    Text("ISP IPs are often listed as hosting (suspicious): choose Not bad to use them.").font(.caption).foregroundStyle(.secondary)
                 }
+                .padding(.vertical, 4)
             }
             Section {
                 SecretField(title: "AbuseIPDB", text: $k.abuseIpDb, secure: true)
@@ -266,32 +225,38 @@ struct AdvancedView: View {
                 }
                 .pickerStyle(.segmented).labelsHidden()
             }
-            Section {
-                SwitchRow(title: "Sticky IP", subtitle: "Keep the same IP until you tap New IP or the lifetime ends", isOn: settingBinding(model, \.connection.sticky))
-                if s.connection.sticky {
-                    NumberField(title: "Session lifetime (minutes)", value: s.connection.lifetimeMinutes, range: 1...MAX_LIFETIME_MINUTES) { v in
-                        model.updateSettings { $0.connection.lifetimeMinutes = v }
+            if s.proxyType != .RESIDENTIAL {
+                Section {
+                    Text("\(s.provider.label) \(s.proxyType.shortLabel) proxies use their own host, ports and login (Settings → Providers). The protocol above is used when the proxy offers it.").font(.footnote)
+                }
+            } else {
+                Section {
+                    SwitchRow(title: "Sticky IP", subtitle: "Keep the same IP until you tap New IP or the lifetime ends", isOn: settingBinding(model, \.connection.sticky))
+                    if s.connection.sticky {
+                        NumberField(title: "Session lifetime (minutes)", value: s.connection.lifetimeMinutes, range: 1...MAX_LIFETIME_MINUTES) { v in
+                            model.updateSettings { $0.connection.lifetimeMinutes = v }
+                        }
                     }
+                } header: { Text("Session") } footer: {
+                    if s.connection.sticky { Text("Max: IPRoyal 7 days (10080), Geonode 24 h (1440, applied automatically).") }
                 }
-            } header: { Text("Session") } footer: {
-                if s.connection.sticky { Text("Max: IPRoyal 7 days (10080), Geonode 24 h (1440, applied automatically).") }
-            }
-            Section("Gateway · \(p.label)") {
-                if p == .GEONODE {
-                    HStack(spacing: 8) {
-                        chip("France", "")
-                        chip("US", "us.proxy.geonode.io")
-                        chip("Singapore", "sg.proxy.geonode.io")
+                Section("Gateway · \(p.label)") {
+                    if p == .GEONODE {
+                        HStack(spacing: 8) {
+                            chip("France", "")
+                            chip("US", "us.proxy.geonode.io")
+                            chip("Singapore", "sg.proxy.geonode.io")
+                        }
                     }
+                    LabeledContent("Host") {
+                        TextField(Presets.defaultHost(p), text: $host).multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                    LabeledContent("Port (0 = default " + String(Presets.defaultPort(p, s.connection.protocol, sticky: s.connection.sticky)) + ")") {
+                        TextField("0", text: $port).keyboardType(.numberPad).multilineTextAlignment(.trailing).frame(maxWidth: 80)
+                    }
+                    if model.account(p).ready(.RESIDENTIAL) { GeneratedCredentials(account: model.account(p)) }
                 }
-                LabeledContent("Host") {
-                    TextField(Presets.defaultHost(p), text: $host).multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                }
-                LabeledContent("Port (0 = default " + String(Presets.defaultPort(p, s.connection.protocol, sticky: s.connection.sticky)) + ")") {
-                    TextField("0", text: $port).keyboardType(.numberPad).multilineTextAlignment(.trailing).frame(maxWidth: 80)
-                }
-                if !model.account(p).username.isEmpty { GeneratedCredentials(account: model.account(p)) }
             }
             Section {
                 Text("All TCP traffic and DNS go through the proxy. There is no UDP, so apps fall back to TCP.").font(.footnote)
@@ -339,7 +304,7 @@ struct UsageView: View {
     @State private var usage: [String: SharedStore.Usage] = [:]
 
     var body: some View {
-        let rows = Provider.allCases.filter { !model.account($0).username.isEmpty || usage[$0.rawValue] != nil }
+        let rows = Provider.allCases.filter { model.account($0).readyAny || usage[$0.rawValue] != nil }
         Form {
             Section {
                 if rows.isEmpty { Text("No traffic yet.").foregroundStyle(.secondary) }

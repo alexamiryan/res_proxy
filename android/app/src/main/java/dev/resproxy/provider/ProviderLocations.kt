@@ -64,7 +64,7 @@ class ProviderLocations(private val provider: Provider, private val cacheFile: F
         Provider.IPROYAL -> !account?.apiToken.isNullOrBlank()
         // Dashboard login if set, else the proxy credentials (Geonode's API takes either as Basic auth).
         Provider.GEONODE -> account != null && geonodeAuth(account) != null
-        Provider.GENERIC -> false
+        Provider.GENERIC, Provider.MOBILEPROXY -> false
     }
 
     /** Refreshes from the API when possible and the cache is older than a day (or [force]). */

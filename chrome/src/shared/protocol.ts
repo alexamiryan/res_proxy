@@ -1,6 +1,7 @@
 // Messages between the extension pages (popup, options) and the background service worker.
 
-import type { Account, ApiKeys, AppSettings, MullvadAccount, Provider, VpnProfile } from '../core/models'
+import type { Account, ApiKeys, AppSettings, MullvadAccount, Provider, ProxyType, StaticProxy, VpnProfile } from '../core/models'
+import type { Balance } from '../core/providers'
 import type { ReputationReport } from '../core/reputation'
 import type { MullvadRelay } from '../core/vpn'
 import type { LocationCatalog } from '../core/locations'
@@ -53,6 +54,8 @@ export interface UiState {
   mullvad: { number: string; expiry: string; deviceName: string; deviceId: string; signedOut: boolean } | null
   prefs: LocalPrefs
   usage: Partial<Record<Provider, UsageTotals>>
+  /** Last fetched provider balances (traffic left, expiry, money). */
+  balances: Partial<Record<Provider, Balance>>
   helper: HelperInfo
   extensionId: string
 }
@@ -67,6 +70,17 @@ export type Request =
   | { type: 'updateSettings'; patch: Partial<AppSettings> }
   | { type: 'selectProvider'; provider: Provider }
   | { type: 'saveAccount'; account: Account }
+  /** Merges fields into the stored account (created if missing); proxies are changed with the messages below. */
+  | { type: 'patchAccount'; provider: Provider; patch: Partial<Omit<Account, 'provider' | 'proxies'>> }
+  /** Provider + proxy type (and for ISP / mobile which proxy) to use; applies to a running connection. */
+  | { type: 'selectProxy'; provider: Provider; proxyType: ProxyType; proxyId?: string }
+  /** Parses pasted lines and adds them to the account; returns how many lines were proxies. */
+  | { type: 'addProxies'; provider: Provider; proxyType: ProxyType; text: string }
+  | { type: 'saveProxy'; provider: Provider; proxy: StaticProxy }
+  | { type: 'deleteProxy'; provider: Provider; id: string }
+  /** "Refresh from provider": imports the account's proxies from the provider's API; returns how many. */
+  | { type: 'importProxies'; provider: Provider }
+  | { type: 'refreshBalances'; force?: boolean }
   | { type: 'deleteAccount'; provider: Provider }
   | { type: 'saveApiKeys'; keys: ApiKeys }
   | { type: 'saveVpnProfile'; profile: VpnProfile }
@@ -96,4 +110,4 @@ export interface BackupPreview {
   mullvadDevice?: string
 }
 
-export type { MullvadRelay, LocationCatalog, MullvadAccount }
+export type { MullvadRelay, LocationCatalog, MullvadAccount, Balance }

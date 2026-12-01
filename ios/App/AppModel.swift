@@ -21,6 +21,17 @@ let appFetch: Fetcher = { r in
     return HTTPResponse(status: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: String(decoding: data, as: UTF8.self))
 }
 
+/// Shows notifications (balance alerts the app itself posts) while the app is in the foreground too; iOS hides them
+/// otherwise, and the alert is already recorded as sent.
+final class ForegroundNotifications: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = ForegroundNotifications()
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list])
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     let store = SharedStore.shared
@@ -36,18 +47,22 @@ final class AppModel: ObservableObject {
     @Published var relays: [MullvadRelay]
     @Published var pings: [String: Int] = [:]
     @Published var catalogs: [Provider: LocationCatalog] = [:]
+    /// Providers' balances, keyed by provider name (App Group, shared with the tunnel; never in backups).
+    @Published var balances: [String: Balance] = [:]
 
     private var manager: NETunnelProviderManager?
     private var poller: Task<Void, Never>?
     private var observer: NSObjectProtocol?
 
     init() {
+        UNUserNotificationCenter.current().delegate = ForegroundNotifications.shared
         settings = store.settings()
         accounts = store.accounts()
         apiKeys = store.apiKeys()
         vpnProfiles = store.vpnProfiles()
         mullvad = store.mullvad()
         relays = store.cachedRelays()
+        balances = store.balances()
         for p in [Provider.IPROYAL, .GEONODE] { catalogs[p] = store.cachedCatalog(p) ?? Locations.builtIn() }
         #if DEBUG
         if ProcessInfo.processInfo.environment["RP_DEMO"] != nil { loadDemo(); return }
@@ -81,7 +96,8 @@ final class AppModel: ObservableObject {
     }
     #endif
 
-    var hasAccount: Bool { accounts.contains { !$0.username.trimmingCharacters(in: .whitespaces).isEmpty } }
+    /// Any provider set up for any of its proxy types.
+    var hasAccount: Bool { accounts.contains { $0.readyAny } }
     func account(_ p: Provider) -> Account { accounts.first { $0.provider == p } ?? Account(provider: p) }
 
     // MARK: VPN manager
@@ -137,8 +153,10 @@ final class AppModel: ObservableObject {
 
     func connect() async {
         error = nil
-        guard hasAccount, !account(settings.provider).username.isEmpty else {
-            error = "Add your \(settings.provider.label) account first (Settings → Proxy accounts)"
+        guard account(settings.provider).ready(settings.proxyType) else {
+            error = settings.proxyType == .RESIDENTIAL
+                ? "Add your \(settings.provider.label) account first (Settings → Providers)"
+                : "Add your \(settings.provider.label) \(settings.proxyType.shortLabel) proxies first (Settings → Providers)"
             return
         }
         do {
@@ -206,6 +224,8 @@ final class AppModel: ObservableObject {
         mirrorDiagnostics()
         Task {
             if isActive, let r = await send(TunnelMessage(.status)), let s = r.status {
+                // The tunnel switched proxy on its own (ISP auto-rotate, New IP): pick up its settings.
+                if s.profileId != status.profileId && status.profileId != nil { settings = store.settings() }
                 status = s
             } else if !isActive {
                 // Show why it stopped (e.g. an error the tunnel saved), otherwise disconnected.
@@ -248,6 +268,23 @@ final class AppModel: ObservableObject {
         Task { _ = await send(TunnelMessage(.applyLocation)) }
     }
 
+    /// Provider + proxy type from the home proxy picker.
+    func setProxy(_ p: Provider, _ t: ProxyType) {
+        updateSettings {
+            $0 = $0.switchingProvider(to: p)
+            $0.proxyType = p.types.contains(t) ? t : p.types[0]
+            // Back to residential: this provider + location's remembered session, if still alive.
+            if $0.proxyType == .RESIDENTIAL { $0 = $0.restoreSession() }
+        }
+        Task { _ = await send(TunnelMessage(.applyLocation)) }
+        Task { await refreshCatalog(p, force: false) }
+    }
+
+    /// Another ISP / mobile proxy; a running tunnel rebuilds on the settings change.
+    func selectProxy(_ id: String) {
+        updateSettings { $0.proxyId = id }
+    }
+
     func setLocation(_ l: Location) {
         updateSettings {
             $0.location = l
@@ -259,7 +296,62 @@ final class AppModel: ObservableObject {
     func saveAccount(_ a: Account) {
         store.saveAccount(a)
         accounts = store.accounts()
+        if !a.hasBalanceApi {
+            store.removeBalance(a.provider)
+            balances[a.provider.rawValue] = nil
+        }
         Task { await refreshCatalog(a.provider, force: false) }
+    }
+
+    /// Read-modify-write of the stored account (proxy list edits save right away).
+    func updateAccount(_ p: Provider, _ f: (inout Account) -> Void) {
+        var a = store.account(p) ?? Account(provider: p)
+        f(&a)
+        store.saveAccount(a)
+        accounts = store.accounts()
+    }
+
+    // MARK: providers: balances and proxy lists
+
+    var providerClient: ProviderClient { ProviderClient(fetch: appFetch) }
+
+    /// Fetches balances older than an hour (all with `force`), applies order expiries to the proxies, and notifies
+    /// low balances not notified yet (the tunnel does the same about hourly; they share the record).
+    func refreshBalances(force: Bool, only: Provider? = nil) async {
+        #if DEBUG
+        if demo { return }
+        #endif
+        for a in accounts where a.hasBalanceApi && (only == nil || only == a.provider) {
+            if !force, let b = balances[a.provider.rawValue], nowMs() - b.fetchedAt < Providers.balanceMaxAgeMs { continue }
+            guard let fetched = await providerClient.balance(a) else { continue }
+            let b = store.saveBalance(fetched)
+            balances[a.provider.rawValue] = b
+            // Order expiries onto the proxies they cover (matched by host).
+            if !b.orders.isEmpty, let cur = store.account(a.provider) {
+                let applied = Providers.applyOrderExpiries(cur.proxies, b.orders)
+                if applied != cur.proxies { updateAccount(a.provider) { $0.proxies = applied } }
+            }
+        }
+        let alerts = store.takeBalanceAlerts()
+        guard !alerts.isEmpty else { return }
+        let center = UNUserNotificationCenter.current()
+        _ = try? await center.requestAuthorization(options: [.alert])
+        for a in alerts {
+            let c = UNMutableNotificationContent()
+            c.title = a.title
+            c.body = a.body
+            try? await center.add(UNNotificationRequest(identifier: "balance-\(a.key)", content: c, trigger: nil))
+        }
+    }
+
+    /// Imports the provider's proxy list (mobileproxy.space): entries from its API are updated or replaced, the ones
+    /// added by hand stay. Returns how many the provider listed.
+    @discardableResult
+    func refreshProxies(_ p: Provider) async throws -> Int {
+        let a = store.account(p) ?? Account(provider: p)
+        let remote = try await providerClient.mobileProxies(a)
+        updateAccount(p) { $0.proxies = Providers.mergeRemote($0.proxies, remote: remote, type: .MOBILE) }
+        return remote.count
     }
 
     func saveApiKeys(_ k: ApiKeys) {
@@ -275,7 +367,7 @@ final class AppModel: ObservableObject {
     // MARK: locations
 
     func refreshCatalog(_ p: Provider, force: Bool) async {
-        guard p != .GENERIC else { return }
+        guard p.hasLocationApi else { return }
         let acc = account(p)
         guard Locations.canFetch(p, acc) else { return }
         if !force, let c = catalogs[p], c.source != .BUILT_IN, nowMs() - c.fetchedAt < Locations.maxAgeMs { return }
@@ -362,6 +454,11 @@ final class AppModel: ObservableObject {
             var x = b.settings
             x.wasConnected = false
             x.sessionId = ""
+            // Each device picks its own ISP / mobile IP: keep this one's choice while it names an imported proxy.
+            let acc = b.accounts.last(where: { a in a.provider == x.provider })
+            if !s.proxyId.isEmpty, acc?.proxies.contains(where: { p in p.type == x.proxyType && p.id == s.proxyId }) == true {
+                x.proxyId = s.proxyId
+            }
             s = x
         }
         store.saveAccounts(b.accounts)
@@ -378,6 +475,7 @@ final class AppModel: ObservableObject {
         apiKeys = store.apiKeys()
         vpnProfiles = store.vpnProfiles()
         mullvad = store.mullvad()
+        balances = store.balances()
     }
 
     // MARK: latency (VPN list sorting)

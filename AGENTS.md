@@ -6,7 +6,8 @@ same commit (a commit hook checks for this, see the end of this file).
 
 ## What this is
 
-ResProxy sends traffic through residential proxies (IPRoyal, Geonode, custom), optionally reaching the proxy through
+ResProxy sends traffic through residential, static ISP and mobile proxies (IPRoyal, Geonode, mobileproxy.space, custom),
+optionally reaching the proxy through
 a WireGuard VPN first (imported `.conf` profiles or a Mullvad account). It checks the exit IP's reputation
 (Clean / Suspicious / Bad) and can rotate the IP until the result is acceptable. One repo, several platforms:
 
@@ -22,6 +23,26 @@ a WireGuard VPN first (imported `.conf` profiles or a Mullvad account). It check
 syntax, verdict rules) changes on every platform in the same commit, with the vectors regenerated. New settings
 fields get defaults and are added to Android's `Models.kt` even when only one platform uses them, so backups
 round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-only).
+
+## Providers and proxy types
+
+- `Provider.types` (Android `Models.kt`, Chrome `PROVIDER_INFO`, iOS `Provider.types`) is the one capability table:
+  IPRoyal residential / ISP / mobile, Geonode residential / ISP, mobileproxy.space mobile. UIs list `Provider.shown`
+  instead of hard-coding providers. Adding a provider = a table entry, an `Account` intro / API fields, balance parsing.
+- One `Account` per provider: residential login + `proxies` (ISP / mobile `StaticProxy` entries, encrypted with the
+  account) + API tokens. Settings only hold the selection (`provider`, `proxyType`, `proxyId`).
+- Static proxies are used verbatim (no targeting, no sessions). New IP: ISP → next proxy of the account; mobile → GET its
+  `rotateUrl` and re-check after ~15 s. `keepIp` (default ISP) disables every automatic change (auto-rotate, the dead
+  exit-node switch); UIs ask twice before New IP, picking another IP / product or (residential) location. Android's
+  notification "New IP…" opens the app when the IP is kept.
+- Balances (`provider/Providers.kt`, Chrome `core/providers.ts` + `background/balances.ts`, iOS `Providers.swift`):
+  IPRoyal residential traffic (`resi-api /v1/me`), IPRoyal ISP / mobile order expiry (`apid` orders, `apiToken2`),
+  Geonode traffic used, mobileproxy.space proxies + expiry + money (also imports its proxies). Fetched about hourly
+  (Android: `KeepAliveJob`; Chrome: `balances` alarm; iOS: app + tunnel); low-balance alerts once per crossing (notified
+  keys stored, re-armed when the condition clears). Not in backups. Endpoints and quirks: `shared/FORMAT.md` → Balances.
+- None of the provider APIs have been called live yet (no credentials when written): parsers follow the docs and
+  `shared/test-vectors/providers.json`. IPRoyal doesn't document the per-proxy fields of ISP orders, so ISP proxies are
+  pasted (`host:port:user:pass` lines) and the API only supplies expiry, matched by host.
 
 ## Android traffic path
 
@@ -91,6 +112,11 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 - App ↔ tunnel: settings JSON in the App Group (`group.dev.resproxy`), secrets in the Keychain (access group
   `$(AppIdentifierPrefix)dev.resproxy.shared`), commands and status via `sendProviderMessage` (`TunnelMessage`),
   last status / usage as files in the App Group.
+- ISP / mobile: as on Android (New IP per type, mobile change-IP link with a 15 s wait inside the check task, kept IPs).
+  The tunnel refreshes balances about hourly and posts low-balance notifications; balance calls and the change-IP GET
+  go direct (not through the VPN chain). No dead exit-node session switch on iOS.
+- The ISP / mobile / balances code (Dec 2026) was written on Windows without a Swift compiler: build it on the Mac and
+  regenerate `backup-ios.txt` (`WRITE_VECTORS=1 swift test`) before relying on it.
 - Not on iOS: per-app split (needs MDM), proxy-only mode, site split. Their fields stay in settings for round trips.
 
 ## Invariants (don't break these)
@@ -146,9 +172,9 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 | `vpn/ProxyVpnService.kt` | TUN lifecycle, `watchSettings` (live apply), `healthLoop` (stall/handshake/engine detection), `repair`, network-change callback, reputation check + auto-rotate |
 | `vpn/` other | `HevConfig` (YAML), `Routes` (LAN-bypass route complement), `TunnelState` (status + controller), `SystemHooks` (boot receiver, QS tile), `KeepAlive` (reconnect policy, `KeepAliveJob` watchdog), `TunnelNative` (JNI) |
 | `net/` | `Upstream` (SOCKS5/HTTP clients, RTT samples), `LoopbackServers` (relay, HTTP proxy, `RelayHealth`), `Resolver` (system DNS + DoH), `WireGuard` (config parser + JNI), `Mullvad` (API, relay list, wg-quick builder), `X25519`, `ProxyProbe`, `LatencyProbe` (parallel ICMP ping to every Mullvad relay / profile endpoint; results sort the Settings → VPN list and the home VPN picker) |
-| `provider/` | Credential presets per provider (`Presets.kt`), location catalogs (`ProviderLocations.kt`) |
+| `provider/` | Credential presets per provider (`Presets.kt`, `StaticPreset` for ISP / mobile), location catalogs (`ProviderLocations.kt`), `Providers.kt` (pasted proxy lists, provider APIs, balances, change-IP link, low-balance alerts) |
 | `reputation/` | Sources, parsers, `ReputationAggregator` verdict rules |
-| `ui/` | Compose screens. Settings = hub (`SettingsScreen`) + pages (`SettingsPageScreen`, `SettingsPage` enum: VPN, Split tunnelling, Protection, …); building blocks `SettingsGroup` / `SettingRow` / `SwitchRow` / `Hint` in `Components.kt`; VPN page and home VPN picker in `VpnSection.kt` |
+| `ui/` | Compose screens. Settings = hub (`SettingsScreen`) + pages (`SettingsPageScreen`, `SettingsPage` enum: VPN, Split tunnelling, Protection, …); building blocks `SettingsGroup` / `SettingRow` / `SwitchRow` / `Hint` in `Components.kt`; VPN page and home VPN picker in `VpnSection.kt`; provider page (`AccountScreen`: login, ISP / mobile lists, API, balance) and home proxy / IP pickers + `ConfirmTwice` in `ProviderUi.kt` |
 | `app/src/main/jni/` | ndk-build for vendored hev-socks5-tunnel 2.19.3 (symlinks replaced by file copies) |
 | `app/src/test/` | JVM unit tests (no device needed). `SharedVectorsTest` reads `../shared/test-vectors` |
 
@@ -156,8 +182,8 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 
 | Path | What |
 |---|---|
-| `src/core/` | Platform-neutral ports of the Kotlin logic: `models` (settings, normalization, sessions), `backup`, `presets`, `locations`, `reputation` (parsers, DNSBL, verdict), `vpn` (wg-quick parser, Mullvad API/relays), `pac` |
-| `src/background/` | `main.ts` (listeners, message API, catalogs, backup), `tunnel.ts` (controller), `browser.ts` (PAC, DNR gate, WebRTC, badge), `helper.ts` (native messaging client), `store.ts`, `log.ts` |
+| `src/core/` | Platform-neutral ports of the Kotlin logic: `models` (settings, normalization, sessions, `PROVIDER_INFO`), `backup`, `presets`, `providers` (proxy lists, provider API parsing, alerts), `locations`, `reputation` (parsers, DNSBL, verdict), `vpn` (wg-quick parser, Mullvad API/relays), `pac` |
+| `src/background/` | `main.ts` (listeners, message API, catalogs, backup), `tunnel.ts` (controller), `browser.ts` (PAC, DNR gate, WebRTC, badge), `helper.ts` (native messaging client), `balances.ts` (hourly balances, alerts; `chrome.storage.local` keys `balances` / `balanceAlerted`), `store.ts`, `log.ts` |
 | `src/ui/` | `popup.tsx` (home), `options.tsx` (settings pages), `pickers.tsx` (location, VPN), `components.tsx`, `blocked.ts` |
 | `src/shared/protocol.ts` | Status type and the page ↔ worker message API |
 | `static/` | manifest (version and `key` stamped by `build.mjs`), HTML, `styles.css` |
@@ -177,11 +203,11 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 
 | Path | What |
 |---|---|
-| `ResProxyCore/` | Swift package shared by app and tunnel: ports of `chrome/src/core` (Models, Presets, Backup, Reputation, Vpn = wg-quick + Mullvad, Locations) plus `Store` (App Group + Keychain) and `Status` (TunnelStatus, app ↔ tunnel messages). `swift test` runs on macOS against `shared/test-vectors` |
-| `App/` | SwiftUI app: `AppModel` (NETunnelProviderManager, polling, actions, backup import), Home, Settings pages, pickers, `Pinger` (ICMP for the VPN list while disconnected). Screens follow Android's arrangement (power button home, location/VPN cards, settings hub with icon rows) in iOS style; `Theme.swift` has the shared colours (Android's status/verdict colours, brand green `#1E6B45`) and building blocks (`Card`, `PickerRow`, `SettingLabel`, `SwitchRow`, `NumberField`) |
+| `ResProxyCore/` | Swift package shared by app and tunnel: ports of `chrome/src/core` (Models, Presets, Backup, Reputation, Vpn = wg-quick + Mullvad, Locations) plus `Store` (App Group + Keychain; `balances.json` / `balance-alerts.json`, not in backups), `Providers` (capabilities, pasted lists, provider API parsing, balances, alerts, `ProviderClient`) and `Status` (TunnelStatus, app ↔ tunnel messages). `swift test` runs on macOS against `shared/test-vectors` |
+| `App/` | SwiftUI app: `AppModel` (NETunnelProviderManager, polling, actions, backup import, balances), Home, Settings pages, pickers (`ProxyPicker`, `IpPicker`, `ConfirmTwice` in `Pickers.swift`), `ProvidersView` (Providers page, per-provider page, proxy editor, paste sheet), `Pinger` (ICMP for the VPN list while disconnected). Screens follow Android's arrangement (power button home, location/VPN cards, settings hub with icon rows) in iOS style; `Theme.swift` has the shared colours (Android's status/verdict colours, brand green `#1E6B45`) and building blocks (`Card`, `PickerRow`, `SettingLabel`, `SwitchRow`, `NumberField`) |
 | `App/Assets.xcassets` | App icon (Android's launcher shield, rendered by `scripts/make-icon.swift`) and `AccentColor` |
 | `Tunnel/` | Packet tunnel: `PacketTunnelProvider`, `TunnelController`, `Native.swift` (Go bridge + hev wrappers), `TunFd.c` |
-| `scripts/gen-project.py` | Writes `ResProxy.xcodeproj` (no XcodeGen). Re-run after adding/removing files; don't hand-edit the pbxproj |
+| `scripts/gen-project.py` | Writes `ResProxy.xcodeproj` (no XcodeGen). Re-run after adding/removing files; don't hand-edit the pbxproj. On Windows it writes CRLF (convert to LF) and stamps the version with the commit count |
 | `scripts/build-native.sh` | Builds `build/native/<sdk>/libhev.a` + `libresproxy.a` (Go) and headers; the tunnel target runs it as a build phase |
 
 ## Build and test (iOS, macOS host)
@@ -194,7 +220,7 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 - Install/launch on the phone: `xcrun devicectl device install app --device <udid> build/dd/Build/Products/Debug-iphoneos/ResProxy.app`.
   Logs: `xcrun devicectl device …` or Console.app, subsystem `dev.resproxy.tunnel`.
 - Packet tunnels don't run in the Simulator; test the VPN on a device. The UI does: Debug builds take launch env
-  `RP_DEMO=1` (sample account + connected status in memory, nothing saved), `RP_SCREEN=settings|vpn|protection|reputation|advanced|backup|account|vpnpicker`
+  `RP_DEMO=1` (sample account + connected status in memory, nothing saved), `RP_SCREEN=settings|vpn|protection|reputation|advanced|backup|account|vpnpicker|providers|proxypicker`
   and `RP_SCROLL=1` (Home scrolled to the bottom), e.g. `SIMCTL_CHILD_RP_DEMO=1 xcrun simctl launch <sim> dev.resproxy`,
   then `xcrun simctl io <sim> screenshot x.png`.
 - Tunnel log: Settings → Diagnostics (`diag.log` in the App Group, written by `TunnelController`'s `log`, also to the
