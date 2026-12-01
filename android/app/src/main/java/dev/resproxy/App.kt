@@ -35,6 +35,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import dev.resproxy.provider.keepingFrom
 import java.io.File
 
 private const val BALANCE_EVERY_MS = 60 * 60 * 1000L
@@ -220,7 +221,7 @@ class AppContainer(context: Context) {
             if (!dev.resproxy.provider.Providers.canFetchBalance(a)) continue
             if (!force && now - (known[a.provider]?.fetchedAt ?: 0) < BALANCE_EVERY_MS) continue
             val (b, updated) = kotlinx.coroutines.withContext(Dispatchers.IO) { dev.resproxy.provider.Providers.fetch(a, now) }
-            balances.save(b)
+            balances.save(b.keepingFrom(known[a.provider]))
             // Re-read: the user may have edited the account meanwhile; only the proxy list is the API's to change.
             if (updated.proxies != a.proxies) accounts.get(a.provider)?.let { cur -> accounts.save(cur.copy(proxies = updated.proxies)) }
         }

@@ -15,7 +15,7 @@ import {
   accountReady, clamp, ipLocked, locationLabel, parseVpnExit, proxyTypeOf, selectedProxy, staticLabel, withSession, randomId,
 } from '../core/models'
 import { type Endpoint, buildEndpoint, newSessionId, profileFrom } from '../core/presets'
-import { rotateRequestUrl } from '../core/providers'
+import { isIpRoyalRotate, rotateRequestUrl } from '../core/providers'
 import { buildPac } from '../core/pac'
 import {
   type ReputationReport, type SourceResult, DNSBL_ZONES, IP_ECHO, PROBE_URL, isDeadExitStatus, REPORT_CACHE_MS, aggregate, dnsblName,
@@ -578,7 +578,16 @@ export class Tunnel {
     // No probes while the modem reconnects.
     this.lastProbe = Date.now() + MOBILE_ROTATE_WAIT_MS
     try {
-      const r = await withTimeout(this.apiFetch(rotateRequestUrl(st.rotateUrl), { headers: { Accept: 'application/json' } }), 30_000)
+      const url = rotateRequestUrl(st.rotateUrl)
+      const headers: Record<string, string> = { Accept: 'application/json' }
+      let method = 'GET'
+      if (isIpRoyalRotate(url)) {
+        const token = (await loadSecrets()).accounts.IPROYAL?.apiToken2.trim() ?? ''
+        if (!token) throw new Error("IPRoyal's rotation API needs the main API token (Providers → IPRoyal)")
+        headers['X-Access-Token'] = token
+        method = 'POST'
+      }
+      const r = await withTimeout(this.apiFetch(url, { method, headers }), 30_000)
       const body = await r.text()
       let err = r.ok ? '' : `HTTP ${r.status}`
       try {

@@ -290,7 +290,9 @@ class ProxyVpnService : VpnService() {
             tun = listOf(cs.tunnelMode, cs.splitMode, cs.apps.sorted(), s.bypassLan, lockdown()).toString(),
             upstream = listOf(
                 s.provider, cs.protocol, cs.sticky, cs.lifetimeMinutes, cs.gateways, acc?.username, acc?.password,
-                s.chainEnabled, s.vpnExit, vpn, s.proxyType, s.selectedProxy(acc),
+                s.chainEnabled, s.vpnExit, vpn, s.proxyType,
+                // Endpoint only: the hourly balance refresh updates names and expiry dates.
+                s.selectedProxy(acc)?.let { listOf(it.id, it.host, it.httpPort, it.socksPort, it.username, it.password) },
             ).toString(),
         )
     }
@@ -499,7 +501,7 @@ class ProxyVpnService : VpnService() {
     private suspend fun rotateMobile(st: StaticProxy): Boolean {
         blockTraffic()
         TunnelState.update { it.copy(phase = Phase.ROTATING, exitIp = null, report = null, message = "Asking the modem for a new IP…") }
-        val result = runCatching { withContext(Dispatchers.IO) { Providers.rotate(st.rotateUrl) } }
+        val result = runCatching { withContext(Dispatchers.IO) { Providers.rotate(st.rotateUrl, container.accounts.get(container.settings.current().provider)?.apiToken2.orEmpty()) } }
         result.onSuccess { log("mobile IP change requested: ${it.ifEmpty { "ok" }}") }
         result.onFailure { log("mobile IP change failed: ${it.message}") }
         // The modem reconnects to the carrier: give it time before checking the new IP.
@@ -1134,7 +1136,7 @@ class ProxyVpnService : VpnService() {
                 st?.let { tried += it.id }
                 // ISP proxies are often listed as hosting, which counts as suspicious.
                 val hostingHint = if (st?.type == ProxyType.ISP && report.verdict == Verdict.SUSPICIOUS)
-                    " ISP IPs are often listed as hosting: to use it anyway, set the rotate threshold to Bad in Settings → Protection." else ""
+                    " ISP IPs are often listed as hosting: to use it anyway, set “Accept an IP only if it is” to Not bad in Settings → IP reputation." else ""
                 if (s.ipLocked) {
                     waitingForUser = true
                     log("exit IP ${report.ip} is ${verdictWord(report.verdict)}, IP is kept: blocked until the user acts")

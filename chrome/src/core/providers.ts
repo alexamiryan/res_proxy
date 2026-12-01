@@ -214,6 +214,9 @@ export function parseGeonodeUsage(body: string): number {
 }
 
 /** Adds `format=json` to mobileproxy.space's change-IP link (it answers HTML otherwise). */
+/** IPRoyal's API rotation (`/v1/reseller/orders/4g/rotate-ip/{key}`): a POST with the main API token. */
+export const isIpRoyalRotate = (url: string) => url.includes('apid.iproyal.com/v1/reseller/orders/4g/rotate-ip/')
+
 export function rotateRequestUrl(url: string): string {
   try {
     const u = new URL(url.trim())

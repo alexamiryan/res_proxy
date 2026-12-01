@@ -8,6 +8,7 @@ import dev.resproxy.data.ProxyType
 import dev.resproxy.data.StaticProxy
 import dev.resproxy.provider.Balance
 import dev.resproxy.provider.Providers
+import dev.resproxy.provider.keepingFrom
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -143,6 +144,17 @@ class ProvidersTest {
         assertTrue(Providers.dueAlerts(s.copy(balanceAlerts = false), listOf(a), mapOf(Provider.IPROYAL to b), now).isEmpty())
         val plenty = b.copy(trafficLeftBytes = 5 * Providers.GB, mobileExpiry = null)
         assertEquals(listOf("IPROYAL:exp:soon"), Providers.dueAlerts(s, listOf(a), mapOf(Provider.IPROYAL to plenty), now).map { it.key })
+    }
+
+    @Test fun failedFetchKeepsLastFigures() {
+        val prev = Balance(Provider.IPROYAL, trafficLeftBytes = 500, ispExpiry = 9, fetchedAt = 1)
+        val failed = Balance(Provider.IPROYAL, fetchedAt = 2, error = "IPRoyal API error 502")
+        val kept = failed.keepingFrom(prev)
+        assertEquals(500L, kept.trafficLeftBytes)
+        assertEquals(9L, kept.ispExpiry)
+        assertEquals("IPRoyal API error 502", kept.error)
+        // A clean fetch replaces everything (a figure the provider stopped reporting goes away).
+        assertNull(Balance(Provider.IPROYAL, fetchedAt = 3).keepingFrom(prev).trafficLeftBytes)
     }
 
     @Test fun oldBackupsGetDefaults() {

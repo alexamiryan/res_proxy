@@ -271,7 +271,8 @@ private fun ReputationSettings(s: AppSettings, update: ((AppSettings) -> AppSett
         SwitchRow("Auto-rotate bad IPs", "Switch to a new IP until the reputation is acceptable", s.autoRotate) { v ->
             update { it.copy(autoRotate = v) }
         }
-        if (s.autoRotate) {
+        // Also gates a kept IP (Keep IP) and auto-rotate off: always shown.
+        run {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Accept an IP only if it is", style = MaterialTheme.typography.bodyMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

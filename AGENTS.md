@@ -33,8 +33,9 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   account) + API tokens. Settings only hold the selection (`provider`, `proxyType`, `proxyId`).
 - Static proxies are used verbatim (no targeting, no sessions). New IP: ISP → next proxy of the account; mobile → GET its
   `rotateUrl` and re-check after ~15 s. `keepIp` (default ISP) disables every automatic change (auto-rotate, the dead
-  exit-node switch); UIs ask twice before New IP, picking another IP / product or (residential) location. Android's
-  notification "New IP…" opens the app when the IP is kept.
+  exit-node switch); every UI asks twice before New IP and picking another IP, Android also before switching product or
+  (residential) location. Android's notification "New IP…" opens the app when the IP is kept. IPRoyal's API rotation
+  link (`apid…/4g/rotate-ip/{key}`) is sent as a POST with `apiToken2` (Android, Chrome; iOS still a plain GET).
 - Balances (`provider/Providers.kt`, Chrome `core/providers.ts` + `background/balances.ts`, iOS `Providers.swift`):
   IPRoyal residential traffic (`resi-api /v1/me`), IPRoyal ISP / mobile order expiry (`apid` orders, `apiToken2`),
   Geonode traffic used, mobileproxy.space proxies + expiry + money (also imports its proxies). Fetched about hourly

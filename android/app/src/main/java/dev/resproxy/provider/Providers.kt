@@ -17,6 +17,7 @@ import kotlinx.serialization.json.contentOrNull
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.time.LocalDateTime
 import java.time.ZoneOffset
@@ -40,6 +41,19 @@ data class Balance(
     val mobileExpiry: Long? = null,
     val fetchedAt: Long = 0,
     val error: String? = null,
+)
+
+/**
+ * After a fetch where some part failed ([Balance.error]): figures that part would have set are taken from [prev], so
+ * a failed check neither blanks the display nor re-arms an alert.
+ */
+fun Balance.keepingFrom(prev: Balance?): Balance = if (error == null || prev == null) this else copy(
+    trafficLeftBytes = trafficLeftBytes ?: prev.trafficLeftBytes,
+    trafficUsedBytes = trafficUsedBytes ?: prev.trafficUsedBytes,
+    money = money ?: prev.money,
+    currency = currency.ifEmpty { prev.currency },
+    ispExpiry = ispExpiry ?: prev.ispExpiry,
+    mobileExpiry = mobileExpiry ?: prev.mobileExpiry,
 )
 
 /** An IPRoyal ISP / mobile order: when it ends and which proxy hosts it covers. */
@@ -210,6 +224,7 @@ object Providers {
     }
 
     const val MPS_API = "https://mpsapi.com/api.html"
+    private const val IPROYAL_ROTATE = "apid.iproyal.com/v1/reseller/orders/4g/rotate-ip/"
 
     fun fetchMobileproxyList(token: String): List<StaticProxy> =
         parseMobileproxyList(get("$MPS_API?command=get_my_proxy", mapOf("Authorization" to "Bearer ${token.trim()}"), "mobileproxy.space"))
@@ -257,9 +272,15 @@ object Providers {
      * Changes a mobile proxy's IP through its change-IP link. Returns the provider's message (new IP when it says).
      * mobileproxy.space answers JSON with `format=json`; other links are just requested.
      */
-    fun rotate(url: String): String {
+    fun rotate(url: String, ipRoyalToken: String = ""): String {
         val u = if ("changeip.mobileproxy.space" in url && "format=" !in url) url + (if ('?' in url) "&" else "?") + "format=json" else url
-        val req = Request.Builder().url(u).header("User-Agent", "Mozilla/5.0 ResProxy").build()
+        val b = Request.Builder().url(u).header("User-Agent", "Mozilla/5.0 ResProxy")
+        // IPRoyal's API rotation (`/v1/reseller/orders/4g/rotate-ip/{key}`) is a POST with the main API token.
+        if (IPROYAL_ROTATE in u) {
+            if (ipRoyalToken.isBlank()) throw IOException("IPRoyal's rotation API needs the main API token (Settings → Providers → IPRoyal)")
+            b.header("X-Access-Token", ipRoyalToken.trim()).post(ByteArray(0).toRequestBody(null))
+        }
+        val req = b.build()
         return http.newCall(req).execute().use { r ->
             val body = r.body?.string().orEmpty()
             if (!r.isSuccessful) throw IOException("Change-IP link answered ${r.code}")
