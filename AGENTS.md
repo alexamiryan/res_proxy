@@ -517,7 +517,3 @@ reminder to review this file. If nothing here needs to change, the commit can go
 - Protocol/provisioning: `docs/CONTROL-API.md`; copyable control-center prompt: `docs/CONTROL-CENTER-HANDOFF.md`.
   `CGO_ENABLED=0 go test ./cmd/... ./internal/...` includes mTLS/role/revocation/queue tests and an HTTPS
   exchange between two actual tsnet test nodes. Race checks: `CGO_ENABLED=1 go test -race ./internal/control ./internal/tailnet`.
-
-- Relay byte counters update after socket writes; a peer may echo before the writer resumes to increment them.
-  Tests asserting asynchronous counters must await the update with a bounded timeout instead of assuming echo
-  receipt implies accounting has finished (`TailnetTest.proxyOnlyModeSendsTailnetConnectsAroundTheGate`).
