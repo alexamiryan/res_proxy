@@ -198,6 +198,9 @@ class TailnetTest {
             }
             assertTrue(proxied.isEmpty())
             assertEquals(0L, proxy.bytesUp.get())
+            // The peer may echo before the upload thread resumes after write() to count bytes.
+            val countDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2)
+            while (up.get() == 0L && System.nanoTime() < countDeadline) Thread.sleep(5)
             assertTrue(up.get() > 0)
             Socket("127.0.0.1", proxy.port).use { s ->
                 s.soTimeout = 3000

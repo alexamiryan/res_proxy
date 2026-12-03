@@ -405,6 +405,9 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
   (198.18.0.2) is simply unused there because the TUN's DNS server is 100.100.100.100. With Always-on + "Block connections
   without VPN", Android drops everything not routed into the TUN, so with the proxy off only the tailnet works (the
   Tailscale app has the same limit): logged, shown on the Tailnet page and in the notification. The tailnet makes `libwgbridge.so` ~22 MB per ABI (was ~7 MB); the debug APK is ~110 MB.
+- Relay byte counters update after socket writes; a peer may echo before the writer resumes to increment them.
+  Tests asserting asynchronous counters must await the update with a bounded timeout instead of assuming echo
+  receipt implies accounting has finished (`TailnetTest.proxyOnlyModeSendsTailnetConnectsAroundTheGate`).
 - hev's stats are from its own side: tx = read from the TUN (apps' upload), rx = written to it (download). The Android
   meter had them swapped, which also made the old "engine stalled" check watch downloads and fire during streaming.
   The check now needs: no relay connection open or opened for 30 s while apps sent > 8 KB, or hev's thread gone
