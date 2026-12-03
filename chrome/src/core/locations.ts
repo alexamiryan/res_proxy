@@ -84,7 +84,7 @@ export function authError(provider: Provider, a: Account): string {
   if (provider === 'IPROYAL') return 'IPRoyal rejected the API token'
   return a.apiLogin.trim()
     ? 'Geonode rejected the dashboard login used for the location list'
-    : "Geonode didn't accept the proxy login for the location list. Add your dashboard login in Settings → Accounts."
+    : "Geonode didn't accept the proxy login for the location list. Add your dashboard login in Settings → Providers."
 }
 
 const ISO = ('AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF ' +

@@ -1,5 +1,6 @@
-// Home: same arrangement as android/.../ui/HomeScreen.kt — power button, status, provider, location card, VPN card,
-// then while connected the connection and reputation cards and New IP / Re-check.
+// Home: same arrangement as android/.../ui/HomeScreen.kt — power button, status, proxy (provider · type) with its
+// balance, location card (residential) or IP card (ISP / mobile), VPN card, then while connected the connection and
+// reputation cards and New IP / Re-check.
 
 import ResProxyCore
 import SwiftUI
@@ -10,8 +11,11 @@ struct HomeView: View {
     @EnvironmentObject var model: AppModel
     @State private var picking: PlaceKind?
     @State private var showVpn = false
+    @State private var showProxyPicker = false
+    @State private var showIpPicker = false
     @State private var accountFor: Provider?
     @State private var showAccount = false
+    @State private var confirmNewIp = false
 
     private var s: AppSettings { model.settings }
     private var st: TunnelStatus { model.status }
@@ -45,23 +49,22 @@ struct HomeView: View {
                     WelcomeCard { open(account: $0) }
                 } else {
                     VStack(spacing: 12) {
-                        Picker("Provider", selection: Binding(get: { s.provider }, set: { switchProvider($0) })) {
-                            ForEach([Provider.IPROYAL, .GEONODE]) { Text($0.label).tag($0) }
-                        }
-                        .pickerStyle(.segmented)
-                        locationCard
+                        proxyCard
+                        if s.proxyType == .RESIDENTIAL { locationCard } else { ipCard }
                         vpnCard
                         if active {
                             ConnectionCard(status: st)
                             ReputationCard(status: st)
                             HStack(spacing: 12) {
-                                Button { model.rotate() } label: { Label("New IP", systemImage: "shuffle").frame(maxWidth: .infinity) }
-                                    .disabled(!(phase == .CONNECTED || phase == .PROXY_DOWN) || !s.connection.sticky)
+                                Button { tapNewIp() } label: { Label("New IP", systemImage: "shuffle").frame(maxWidth: .infinity) }
+                                    .disabled(!(phase == .CONNECTED || phase == .PROXY_DOWN) || !canChangeIp)
                                 Button { model.recheck() } label: { Label("Re-check", systemImage: "arrow.clockwise").frame(maxWidth: .infinity) }
                                     .disabled(st.checking || phase != .CONNECTED)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.large)
+                            .modifier(ConfirmTwice(isPresented: $confirmNewIp, title: "Change the kept IP?",
+                                                   message: keptMessage) { model.rotate() })
                         }
                     }
                 }
@@ -85,9 +88,22 @@ struct HomeView: View {
         .navigationDestination(isPresented: $showAccount) { AccountView(provider: accountFor ?? s.provider) }
         .sheet(item: $picking) { kind in placePicker(kind) }
         .sheet(isPresented: $showVpn) { NavigationStack { VpnPicker() } }
-        .refreshable { model.refreshStatus() }
+        .sheet(isPresented: $showProxyPicker) {
+            NavigationStack {
+                ProxyPicker { p in
+                    // Not set up yet: open its page once the sheet is gone.
+                    showProxyPicker = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { open(account: p) }
+                }
+            }
+        }
+        .sheet(isPresented: $showIpPicker) { NavigationStack { IpPicker() } }
+        .refreshable { model.refreshStatus(); await model.refreshBalances(force: true) }
         .onAppear { model.startPolling() }
-        .task { await model.refreshCatalog(s.provider, force: false) }
+        .task {
+            await model.refreshCatalog(s.provider, force: false)
+            await model.refreshBalances(force: false)
+        }
     }
 
     // MARK: power
@@ -116,7 +132,7 @@ struct HomeView: View {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         if active {
             Task { await model.disconnect() }
-        } else if model.account(s.provider).username.trimmingCharacters(in: .whitespaces).isEmpty {
+        } else if !model.account(s.provider).ready(s.proxyType) {
             open(account: s.provider)
         } else {
             Task { await model.connect() }
@@ -125,14 +141,59 @@ struct HomeView: View {
 
     private func open(account p: Provider) { accountFor = p; showAccount = true }
 
-    private func switchProvider(_ p: Provider) {
-        if model.account(p).username.trimmingCharacters(in: .whitespaces).isEmpty {
-            if active { Task { await model.disconnect() } }
-            model.setProvider(p)
-            open(account: p)
-        } else {
-            model.setProvider(p)
-            Task { await model.refreshCatalog(p, force: false) }
+    // MARK: new IP
+
+    /// Residential needs sticky sessions; ISP needs another proxy, mobile a change-IP link or another proxy.
+    private var canChangeIp: Bool {
+        let a = model.account(s.provider)
+        switch s.proxyType {
+        case .RESIDENTIAL: return s.connection.sticky
+        case .ISP: return a.proxies(.ISP).count > 1
+        case .MOBILE:
+            return a.proxies(.MOBILE).count > 1 || !(s.selectedProxy(a)?.rotateUrl.trimmingCharacters(in: .whitespaces).isEmpty ?? true)
+        }
+    }
+
+    private var keptMessage: String {
+        "You chose to keep this \(s.proxyType.shortLabel) IP (Settings → Protection → Keep IP). Apps and sites that know it may treat the new one as a different device."
+    }
+
+    private func tapNewIp() {
+        if s.ipLocked { confirmNewIp = true } else { model.rotate() }
+    }
+
+    // MARK: proxy
+
+    private var proxyCard: some View {
+        let types = s.provider.types
+        return Card(spacing: 0) {
+            PickerRow(label: "Proxy", value: types.count > 1 ? "\(s.provider.label) · \(s.proxyType.shortLabel)" : s.provider.label) { showProxyPicker = true }
+            if let b = model.balances[s.provider.rawValue] {
+                let line = b.summary()
+                if !line.isEmpty {
+                    Text(line).font(.caption).foregroundStyle(b.errors.isEmpty ? Color.secondary : Brand.down).padding(.bottom, 4)
+                }
+            }
+        }
+    }
+
+    private var ipCard: some View {
+        let a = model.account(s.provider)
+        let sel = s.selectedProxy(a)
+        return Card(spacing: 0) {
+            CardLabel(s.proxyType == .ISP ? "ISP proxy" : "Mobile proxy").padding(.bottom, 2)
+            if let sel {
+                PickerRow(label: "IP", value: sel.label) { showIpPicker = true }
+                Text(verbatim: StaticProxyInfo.details(sel)).font(.caption).foregroundStyle(.secondary).padding(.bottom, 2)
+                if s.ipLocked {
+                    Text("Kept: never changed automatically; changing it asks twice.").font(.caption).foregroundStyle(.secondary).padding(.top, 2)
+                }
+            } else {
+                Button { open(account: s.provider) } label: {
+                    Text("Add your \(s.provider.label) \(s.proxyType.shortLabel) proxies").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered).padding(.vertical, 6)
+            }
         }
     }
 
@@ -175,12 +236,12 @@ struct HomeView: View {
     private var locationHint: String? {
         if let e = catalog.error { return e }
         let a = model.account(s.provider)
-        if a.username.isEmpty { return "Set up your \(s.provider.label) account to connect." }
+        if !a.ready(.RESIDENTIAL) { return "Set up your \(s.provider.label) residential login to connect (Settings → Providers)." }
         if s.provider == .IPROYAL && a.apiToken.isEmpty {
-            return "Add your IPRoyal API token in Settings → Proxy accounts to choose from the list of available cities."
+            return "Add your IPRoyal residential API token in Settings → Providers to choose from the list of available cities."
         }
         if s.provider == .GEONODE && catalog.source == .BUILT_IN && a.apiLogin.isEmpty {
-            return "Add your Geonode login in Settings → Proxy accounts to choose from the list of states and cities."
+            return "Add your Geonode login in Settings → Providers to choose from the list of states and cities."
         }
         return nil
     }
@@ -271,9 +332,9 @@ struct WelcomeCard: View {
     var body: some View {
         Card(spacing: 12) {
             Text("Get started").font(.headline)
-            Text("Add your residential proxy account:").font(.subheadline)
-            HStack(spacing: 8) {
-                ForEach([Provider.IPROYAL, .GEONODE]) { p in
+            Text("Add your proxy provider (residential, ISP or mobile proxies):").font(.subheadline)
+            VStack(spacing: 8) {
+                ForEach(Provider.shown) { p in
                     Button { setUp(p) } label: { Text("Set up \(p.label)").frame(maxWidth: .infinity) }
                 }
             }

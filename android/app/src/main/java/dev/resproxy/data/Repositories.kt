@@ -33,6 +33,10 @@ class AccountRepository(private val store: DataStore<Preferences>, private val s
         }
     }
 
+    suspend fun remove(provider: Provider) {
+        store.edit { prefs -> prefs[KEY] = secrets.encrypt(json.encodeToString(mapSerializer, decode(prefs) - provider)) }
+    }
+
     /** Replaces all accounts (backup import). */
     suspend fun replaceAll(accounts: List<Account>) {
         store.edit { prefs ->
@@ -251,5 +255,40 @@ class StatsRepository(private val store: DataStore<Preferences>) {
 
     private companion object {
         val KEY = stringPreferencesKey("usage")
+    }
+}
+
+/** What each provider last said is left, and which low-balance alerts were already shown. Not secret, not backed up. */
+class BalanceRepository(private val store: DataStore<Preferences>) {
+
+    private val mapSerializer = MapSerializer(Provider.serializer(), dev.resproxy.provider.Balance.serializer())
+    private val setSerializer = kotlinx.serialization.builtins.SetSerializer(String.serializer())
+
+    val balances: Flow<Map<Provider, dev.resproxy.provider.Balance>> = store.data.map { decode(it) }
+
+    suspend fun current() = balances.first()
+
+    suspend fun save(b: dev.resproxy.provider.Balance) {
+        store.edit { prefs -> prefs[KEY] = json.encodeToString(mapSerializer, decode(prefs) + (b.provider to b)) }
+    }
+
+    suspend fun remove(p: Provider) {
+        store.edit { prefs -> prefs[KEY] = json.encodeToString(mapSerializer, decode(prefs) - p) }
+    }
+
+    suspend fun notified(): Set<String> = store.data.first()[NOTIFIED]?.let {
+        runCatching { json.decodeFromString(setSerializer, it) }.getOrNull()
+    }.orEmpty()
+
+    suspend fun setNotified(keys: Set<String>) {
+        store.edit { it[NOTIFIED] = json.encodeToString(setSerializer, keys) }
+    }
+
+    private fun decode(prefs: Preferences): Map<Provider, dev.resproxy.provider.Balance> =
+        prefs[KEY]?.let { runCatching { json.decodeFromString(mapSerializer, it) }.getOrNull() } ?: emptyMap()
+
+    private companion object {
+        val KEY = stringPreferencesKey("balances")
+        val NOTIFIED = stringPreferencesKey("balance_notified")
     }
 }

@@ -1,20 +1,22 @@
 import { render } from 'preact'
 import { useEffect, useState } from 'preact/hooks'
 import {
-  type Account, type AppSettings, type ApiKeys, type Provider, type VpnProfile, MAX_LIFETIME_MINUTES, PROVIDERS, PROVIDER_LABEL,
-  emptyAccount, randomId,
+  type Account, type AppSettings, type ApiKeys, type Provider, type ProxyType, type StaticProxy, type VpnProfile, MAX_LIFETIME_MINUTES, PROVIDERS,
+  PROVIDER_INFO, PROVIDER_LABEL, PROXY_TYPES, PROXY_TYPE_LABEL, accountProxies, emptyAccount, emptyStaticProxy, proxyTypeOf, randomId, readyTypes,
+  selectedProxy, staticLabel,
 } from '../core/models'
 import { baseUsername, buildEndpoint, parseProxyLine, presetOf, profileFrom } from '../core/presets'
+import { balanceSummary, fmtDate, hasBalanceApi } from '../core/providers'
 import { type MullvadDeviceInfo, parseWireGuard, wgEndpoint } from '../core/vpn'
 import { normalizeSite } from '../core/pac'
 import type { BackupPreview, HelperInfo, UiState } from '../shared/protocol'
 import { formatBytes, send, useUiState } from './api'
 import { Confirm, ErrorText, Group, Hint, NumberField, Row, Segmented, SwitchRow, TextField } from './components'
-import { LocationPicker, VpnPicker } from './pickers'
+import { BalanceLine, IpPicker, LocationPicker, ProxyPicker, VpnPicker, expiryText } from './pickers'
 
-type Page = 'accounts' | 'location' | 'vpn' | 'split' | 'protection' | 'reputation' | 'backup' | 'usage' | 'advanced' | 'helper'
+type Page = 'providers' | 'location' | 'vpn' | 'split' | 'protection' | 'reputation' | 'backup' | 'usage' | 'advanced' | 'helper'
 const PAGES: [Page, string][] = [
-  ['accounts', 'Proxy accounts'], ['location', 'Location'], ['vpn', 'VPN'], ['split', 'Split tunnelling'], ['protection', 'Protection'],
+  ['providers', 'Providers'], ['location', 'Proxy & location'], ['vpn', 'VPN'], ['split', 'Split tunnelling'], ['protection', 'Protection'],
   ['reputation', 'IP reputation'], ['backup', 'Backup & transfer'], ['usage', 'Data usage'], ['advanced', 'Advanced'], ['helper', 'Helper app'],
 ]
 
@@ -45,8 +47,10 @@ function Options() {
   useEffect(checkHelper, [])
   if (!state) return <div class="loading">Loading…</div>
   const st: UiState = { ...state, helper: helper ?? state.helper }
-  const [page, arg] = hash.split('/') as [Page | 'account', string | undefined]
-  const current: Page = page === 'account' ? 'accounts' : PAGES.some(([p]) => p === page) ? (page as Page) : 'accounts'
+  const [page, arg] = hash.split('/') as [Page | 'provider' | 'account' | 'accounts', string | undefined]
+  // `account/X` and `accounts`: links from older builds.
+  const editing = page === 'provider' || page === 'account'
+  const current: Page = editing || page === 'accounts' ? 'providers' : PAGES.some(([p]) => p === page) ? (page as Page) : 'providers'
 
   return (
     <div class="options">
@@ -56,8 +60,16 @@ function Options() {
         {PAGES.map(([p, label]) => <a href={`#${p}`} class={p === current ? 'on' : ''} aria-current={p === current ? 'page' : undefined}>{label}</a>)}
       </nav>
       <main class="content">
-        {current === 'accounts' && <AccountsPage state={st} provider={page === 'account' ? (arg as Provider) : undefined} go={go} />}
-        {current === 'location' && <Group title="Location"><LocationPicker state={st} /></Group>}
+        {current === 'providers' && <ProvidersPage state={st} provider={editing ? (arg as Provider) : undefined} go={go} />}
+        {current === 'location' && (
+          <Group title="Proxy and location">
+            <div class="form">
+              <ProxyPicker state={st} />
+              {proxyTypeOf(st.settings) === 'RESIDENTIAL' ? <LocationPicker state={st} /> : <IpPicker state={st} />}
+              <BalanceLine state={st} provider={st.settings.provider} />
+            </div>
+          </Group>
+        )}
         {current === 'vpn' && <VpnPage state={st} />}
         {current === 'split' && <SplitPage s={st.settings} />}
         {current === 'protection' && <ProtectionPage state={st} />}
@@ -71,101 +83,299 @@ function Options() {
   )
 }
 
-// ---------- accounts ----------
+// ---------- providers ----------
 
-function AccountsPage({ state, provider, go }: { state: UiState; provider?: Provider; go: (h: string) => void }) {
-  if (provider && PROVIDERS.includes(provider)) return <AccountEditor state={state} provider={provider} onDone={() => go('accounts')} />
+function typeSummary(state: UiState, p: Provider): string {
+  const a = state.accounts[p]
+  return PROVIDER_INFO[p].types.map((t) => {
+    if (t === 'RESIDENTIAL') return `${PROXY_TYPE_LABEL[t]}${a?.username.trim() ? ` (${baseUsername(p, a.username)})` : ''}`
+    const n = accountProxies(a, t).length
+    return `${PROXY_TYPE_LABEL[t]}${n ? ` (${n})` : ''}`
+  }).join(' · ')
+}
+
+function ProvidersPage({ state, provider, go }: { state: UiState; provider?: Provider; go: (h: string) => void }) {
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  if (provider && PROVIDERS.includes(provider)) return <ProviderEditor state={state} provider={provider} onDone={() => go('providers')} />
+  const withApi = PROVIDERS.some((p) => hasBalanceApi(state.accounts[p]))
   return (
     <>
-      <Group title="Proxy accounts">
+      <Group title="Providers">
         {PROVIDERS.map((p) => {
-          const a = state.accounts[p]
+          const ready = readyTypes(state.accounts[p])
+          const bal = balanceSummary(state.balances[p])
           return (
-            <Row title={PROVIDER_LABEL[p]} sub={a?.username ? baseUsername(p, a.username) : 'Not set up'} onClick={() => go(`account/${p}`)}>
-              {state.settings.provider === p && a?.username ? <span class="chip">In use</span> : <span class="chev">›</span>}
+            <Row title={PROVIDER_LABEL[p]} sub={<>{typeSummary(state, p)}{bal && <><br />{bal}</>}{!ready.length && <><br />Not set up</>}</>} onClick={() => go(`provider/${p}`)}>
+              {state.settings.provider === p && ready.length ? <span class="chip">In use</span> : <span class="chev">›</span>}
             </Row>
           )
         })}
+        {withApi && (
+          <div class="form">
+            <div class="actions">
+              <button class="btn" disabled={busy} onClick={() => {
+                setBusy(true); setErr('')
+                send({ type: 'refreshBalances' }).catch((e: Error) => setErr(e.message)).finally(() => setBusy(false))
+              }}>{busy ? 'Refreshing…' : 'Refresh balances'}</button>
+            </div>
+            <ErrorText>{err}</ErrorText>
+          </div>
+        )}
       </Group>
       <Hint>Stored encrypted in this browser only. Use Backup & transfer to copy them to Android or another browser.</Hint>
     </>
   )
 }
 
-function AccountEditor({ state, provider, onDone }: { state: UiState; provider: Provider; onDone: () => void }) {
-  const [a, setA] = useState<Account>(state.accounts[provider] ?? emptyAccount(provider))
-  const [err, setErr] = useState('')
+function ProviderEditor({ state, provider, onDone }: { state: UiState; provider: Provider; onDone: () => void }) {
+  const info = PROVIDER_INFO[provider]
+  const a = state.accounts[provider]
   const [confirmDelete, setConfirmDelete] = useState(false)
+  /** After adding the first usable login / proxy: use it if the current selection can't connect. */
+  const adopt = async (type: ProxyType) => {
+    const s = state.settings
+    if (!readyTypes(state.accounts[s.provider]).includes(proxyTypeOf(s))) await send({ type: 'selectProxy', provider, proxyType: type })
+  }
+  return (
+    <>
+      <button class="link" onClick={onDone}>‹ Providers</button>
+      <h2 class="page-title">{info.label}</h2>
+      {hasBalanceApi(a) && <BalanceGroup state={state} provider={provider} />}
+      {info.types.includes('RESIDENTIAL') && <ResidentialLogin state={state} provider={provider} adopt={adopt} />}
+      {info.types.filter((t) => t !== 'RESIDENTIAL').map((t) => <ProxyList state={state} provider={provider} type={t} adopt={adopt} />)}
+      {(info.api.apiToken || info.api.apiToken2 || info.api.dashboardLogin) && <ApiGroup state={state} provider={provider} />}
+      {a && (
+        <div class="actions">
+          <button class="btn danger" onClick={() => setConfirmDelete(true)}>Remove {info.label}</button>
+        </div>
+      )}
+      <Hint>Stored encrypted in this browser only.</Hint>
+      {confirmDelete && (
+        <Confirm title={`Remove ${info.label}?`} text="Its login, proxies and API credentials are deleted from this browser." confirm="Remove" danger
+          onCancel={() => setConfirmDelete(false)} onConfirm={() => { void send({ type: 'deleteAccount', provider }).then(onDone) }} />
+      )}
+    </>
+  )
+}
+
+function BalanceGroup({ state, provider }: { state: UiState; provider: Provider }) {
+  const b = state.balances[provider]
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const text = balanceSummary(b)
+  return (
+    <Group title="Balance">
+      <Row title={text || (b ? 'No figures yet' : 'Not fetched yet')}
+        sub={<>{b?.fetchedAt ? `Updated ${new Date(b.fetchedAt).toLocaleString()}` : 'Fetched about hourly'}{b?.error && <><br /><span class="bad">{b.error}</span></>}</>}>
+        <button class="btn small" disabled={busy} onClick={() => {
+          setBusy(true); setErr('')
+          send({ type: 'refreshBalances' }).catch((e: Error) => setErr(e.message)).finally(() => setBusy(false))
+        }}>{busy ? 'Refreshing…' : 'Refresh'}</button>
+      </Row>
+      {provider === 'GEONODE' && <div class="form"><Hint>Geonode reports traffic used, not what's left, so there's no low-traffic alert.</Hint></div>}
+      {err && <div class="form"><ErrorText>{err}</ErrorText></div>}
+    </Group>
+  )
+}
+
+function ResidentialLogin({ state, provider, adopt }: { state: UiState; provider: Provider; adopt: (t: ProxyType) => Promise<void> }) {
+  const a = state.accounts[provider] ?? emptyAccount(provider)
+  const [username, setUsername] = useState(a.username)
+  const [password, setPassword] = useState(a.password)
+  const [err, setErr] = useState('')
+  const [saved, setSaved] = useState(false)
   const gw = state.settings.connection.gateways[provider] ?? { host: '', port: 0 }
   const [host, setHost] = useState(gw.host)
   const [port, setPort] = useState(gw.port ? String(gw.port) : '')
-  const looksLikeEmail = /@.+\./.test(a.username) && !a.username.includes(':')
-  const set = (k: keyof Account, v: string) => {
-    if (k === 'username' || k === 'password') {
-      const line = parseProxyLine(v)
-      if (line) {
-        setA({ ...a, username: line.username, password: line.password })
-        if (provider === 'GENERIC' && line.host) { setHost(line.host); setPort(String(line.port ?? '')) }
-        return
-      }
+  const looksLikeEmail = /@.+\./.test(username) && !username.includes(':')
+  const setLogin = (k: 'username' | 'password', v: string) => {
+    setSaved(false)
+    const line = parseProxyLine(v)
+    if (line) {
+      setUsername(line.username); setPassword(line.password)
+      if (provider === 'GENERIC' && line.host) { setHost(line.host); setPort(String(line.port ?? '')) }
+      return
     }
-    setA({ ...a, [k]: v })
+    if (k === 'username') setUsername(v)
+    else setPassword(v)
   }
   const save = async () => {
     setErr('')
-    if (!a.username.trim()) { setErr('Enter the proxy username'); return }
+    if (!username.trim()) { setErr('Enter the proxy username'); return }
     if (provider === 'GENERIC' && !host.trim()) { setErr('Enter the proxy host'); return }
     try {
-      await send({ type: 'saveAccount', account: { ...a, username: a.username.trim() } })
+      await send({ type: 'patchAccount', provider, patch: { username: username.trim(), password } })
       const p = Number(port) || 0
       if (host.trim() !== gw.host || p !== gw.port) {
         await patch({ connection: { ...state.settings.connection, gateways: { ...state.settings.connection.gateways, [provider]: { host: host.trim(), port: p } } } })
       }
-      if (!PROVIDERS.some((x) => x !== provider && state.accounts[x]?.username)) await send({ type: 'selectProvider', provider })
-      onDone()
+      await adopt('RESIDENTIAL')
+      setSaved(true)
     } catch (e) { setErr((e as Error).message) }
   }
   return (
-    <>
-      <button class="link" onClick={onDone}>‹ Proxy accounts</button>
-      <Group title={`${PROVIDER_LABEL[provider]} account`}>
-        <div class="form">
-          {provider === 'GENERIC' && (
-            <div class="two">
-              <TextField label="Proxy host" value={host} onSave={setHost} debounceMs={0} />
-              <TextField label="Port" value={port} onSave={setPort} debounceMs={0} />
-            </div>
-          )}
-          <TextField label="Proxy username" value={a.username} onSave={(v) => set('username', v)} debounceMs={0} />
-          {looksLikeEmail && provider !== 'GENERIC' && <p class="hint warn">This looks like your website login email. The proxy username is a different, generated value.</p>}
-          <TextField label="Proxy password" type="password" value={a.password} onSave={(v) => set('password', v)} debounceMs={0} />
-          {provider === 'IPROYAL' && (
-            <>
-              <TextField label="API token (optional, for the city list)" type="password" value={a.apiToken} onSave={(v) => set('apiToken', v)} debounceMs={0} />
-              <Hint>IPRoyal dashboard → Settings → API. Used only to list the locations you can target.</Hint>
-            </>
-          )}
-          {provider === 'GEONODE' && (
-            <>
-              <TextField label="Dashboard login (email, optional)" value={a.apiLogin} onSave={(v) => set('apiLogin', v)} debounceMs={0} />
-              <TextField label="Dashboard password" type="password" value={a.apiPassword} onSave={(v) => set('apiPassword', v)} debounceMs={0} />
-              <Hint>Used for the location list. Without it the proxy login is tried.</Hint>
-            </>
-          )}
-          <Hint>You can paste a whole proxy line (host:port:user:pass or user:pass@host:port).</Hint>
-          <ErrorText>{err}</ErrorText>
-          <div class="actions">
-            {state.accounts[provider] && <button class="btn danger" onClick={() => setConfirmDelete(true)}>Remove</button>}
-            <button class="btn primary" onClick={() => void save()}>Save</button>
+    <Group title={PROVIDER_INFO[provider].types.length > 1 ? 'Residential login' : 'Proxy login'}>
+      <div class="form">
+        {provider === 'GENERIC' && (
+          <div class="two">
+            <TextField label="Proxy host" value={host} onSave={setHost} debounceMs={0} />
+            <TextField label="Port" value={port} onSave={setPort} debounceMs={0} />
           </div>
+        )}
+        <TextField label="Proxy username" value={username} onSave={(v) => setLogin('username', v)} debounceMs={0} />
+        {looksLikeEmail && provider !== 'GENERIC' && <p class="hint warn">This looks like your website login email. The proxy username is a different, generated value.</p>}
+        <TextField label="Proxy password" type="password" value={password} onSave={(v) => setLogin('password', v)} debounceMs={0} />
+        <Hint>You can paste a whole proxy line (host:port:user:pass or user:pass@host:port).</Hint>
+        <ErrorText>{err}</ErrorText>
+        {saved && <p class="hint ok">Saved.</p>}
+        <div class="actions"><button class="btn primary" onClick={() => void save()}>Save login</button></div>
+      </div>
+    </Group>
+  )
+}
+
+/** ISP or mobile proxies of one provider: paste many lines at once, edit, delete; mobileproxy.space imports its own. */
+function ProxyList({ state, provider, type, adopt }: { state: UiState; provider: Provider; type: ProxyType; adopt: (t: ProxyType) => Promise<void> }) {
+  const a = state.accounts[provider]
+  const list = accountProxies(a, type)
+  const info = PROVIDER_INFO[provider]
+  const [text, setText] = useState('')
+  const [msg, setMsg] = useState('')
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [edit, setEdit] = useState<StaticProxy | null>(null)
+  const [del, setDel] = useState<StaticProxy | null>(null)
+  const b = state.balances[provider]
+  const plan = type === 'ISP' ? b?.ispExpiry : b?.mobileExpiry
+  const run = async (f: () => Promise<string>) => {
+    setErr(''); setMsg(''); setBusy(true)
+    try { setMsg(await f()) } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
+  }
+  return (
+    <Group title={`${PROXY_TYPE_LABEL[type]} proxies`}>
+      {list.map((p) => (
+        <Row title={staticLabel(p)} sub={[
+          p.name.trim() ? p.host : '',
+          p.httpPort ? `HTTP ${p.httpPort}` : '', p.socksPort ? `SOCKS5 ${p.socksPort}` : '',
+          p.country.toUpperCase(), p.rotateUrl ? 'change-IP link' : '', p.remoteId ? `from ${info.label}` : '',
+          expiryText(p.expiresAt || plan || 0),
+        ].filter(Boolean).join(' · ')}>
+          {state.settings.provider === provider && proxyTypeOf(state.settings) === type && selectedProxy(state.settings, a)?.id === p.id && <span class="chip">In use</span>}
+          <button class="btn small" onClick={() => setEdit(p)}>Edit</button>
+          <button class="btn small danger" onClick={() => setDel(p)}>Delete</button>
+        </Row>
+      ))}
+      <div class="form">
+        {list.length === 0 && <Hint>No {PROXY_TYPE_LABEL[type]} proxies yet.</Hint>}
+        {info.importsProxies && (
+          <div class="actions" style="justify-content:flex-start">
+            <button class="btn primary" disabled={busy || !a?.apiToken.trim()} onClick={() => void run(async () => {
+              const n = await send<number>({ type: 'importProxies', provider })
+              await adopt(type)
+              return `${n} proxies from ${info.label}. Ones you added by hand are kept.`
+            })}>Refresh from provider</button>
+            {!a?.apiToken.trim() && <span class="hint">Enter the API token below first.</span>}
+          </div>
+        )}
+        <TextField label="Paste proxies, one per line" value={text} onSave={setText} debounceMs={0} multiline mono
+          placeholder={'host:port:user:pass\nuser:pass@host:port\nsocks5://user:pass@host:port  https://change-ip-link'} />
+        <Hint>
+          A link after a proxy (separated by a space) is its change-IP link.{provider === 'IPROYAL' && type === 'ISP' ? ' IPRoyal ISP: the HTTP (12323) and SOCKS5 (12324) ports are both filled in.' : ''} Proxies already in the list are updated.
+        </Hint>
+        <div class="actions">
+          <button class="btn" onClick={() => setEdit(emptyStaticProxy(type))}>Add one by hand</button>
+          {/* A text or CSV file with one proxy per line (an order exported from the dashboard). */}
+          <label class={`btn${busy ? ' disabled' : ''}`}>
+            Load from file
+            <input type="file" accept=".txt,.csv,.tsv,text/plain,text/csv" style="display:none" disabled={busy}
+              onChange={(e) => {
+                const input = e.currentTarget
+                const file = input.files?.[0]
+                input.value = ''
+                if (!file) return
+                void run(async () => {
+                  if (file.size > 1 << 20) throw new Error('The file is larger than 1 MB.')
+                  const n = await send<number>({ type: 'addProxies', provider, proxyType: type, text: await file.text() })
+                  if (!n) throw new Error(`No proxies found in ${file.name} (one per line: host:port:username:password, or CSV).`)
+                  await adopt(type)
+                  return `Loaded ${n} ${n === 1 ? 'proxy' : 'proxies'} from ${file.name}.`
+                })
+              }} />
+          </label>
+          <button class="btn primary" disabled={busy || !text.trim()} onClick={() => void run(async () => {
+            const n = await send<number>({ type: 'addProxies', provider, proxyType: type, text })
+            setText('')
+            await adopt(type)
+            return `Added ${n} ${n === 1 ? 'proxy' : 'proxies'}.`
+          })}>Add pasted</button>
         </div>
-      </Group>
-      <Hint>Stored encrypted in this browser only.</Hint>
-      {confirmDelete && (
-        <Confirm title={`Remove ${PROVIDER_LABEL[provider]} account?`} confirm="Remove" danger onCancel={() => setConfirmDelete(false)}
-          onConfirm={() => { void send({ type: 'deleteAccount', provider }).then(onDone) }} />
-      )}
-    </>
+        {msg && <p class="hint ok">{msg}</p>}
+        <ErrorText>{err}</ErrorText>
+      </div>
+      {edit && <StaticProxyEditor provider={provider} proxy={edit} onClose={() => setEdit(null)} onSaved={() => void adopt(type)} />}
+      {del && <Confirm title={`Delete ${staticLabel(del)}?`} confirm="Delete" danger onCancel={() => setDel(null)}
+        text={del.remoteId && info.importsProxies ? `“Refresh from provider” brings it back while ${info.label} still lists it.` : undefined}
+        onConfirm={() => { void send({ type: 'deleteProxy', provider, id: del.id }); setDel(null) }} />}
+    </Group>
+  )
+}
+
+function StaticProxyEditor({ provider, proxy, onClose, onSaved }: { provider: Provider; proxy: StaticProxy; onClose: () => void; onSaved: () => void }) {
+  const [p, setP] = useState(proxy)
+  const [err, setErr] = useState('')
+  const set = <K extends keyof StaticProxy>(k: K, v: StaticProxy[K]) => setP((x) => ({ ...x, [k]: v }))
+  const portOf = (v: string) => Math.max(0, Math.min(65535, Math.round(Number(v)) || 0))
+  const save = () => {
+    setErr('')
+    void send({ type: 'saveProxy', provider, proxy: { ...p, host: p.host.trim(), rotateUrl: p.rotateUrl.trim(), country: p.country.trim().toLowerCase() } })
+      .then(() => { onSaved(); onClose() }, (e: Error) => setErr(e.message))
+  }
+  return (
+    <div class="modal-back" onClick={onClose}>
+      <div class="modal wide" role="dialog" aria-modal="true" aria-label={`${PROXY_TYPE_LABEL[p.type]} proxy`} onClick={(e) => e.stopPropagation()}>
+        <h3>{PROXY_TYPE_LABEL[p.type]} proxy</h3>
+        <TextField label="Name (optional)" value={p.name} onSave={(v) => set('name', v)} debounceMs={0} autoFocus />
+        <TextField label="Host" value={p.host} onSave={(v) => set('host', v)} debounceMs={0} />
+        <div class="two even">
+          <TextField label="HTTP port (0 = none)" value={String(p.httpPort)} onSave={(v) => set('httpPort', portOf(v))} debounceMs={0} />
+          <TextField label="SOCKS5 port (0 = none)" value={String(p.socksPort)} onSave={(v) => set('socksPort', portOf(v))} debounceMs={0} />
+        </div>
+        <TextField label="Username" value={p.username} onSave={(v) => set('username', v)} debounceMs={0} />
+        <TextField label="Password" type="password" value={p.password} onSave={(v) => set('password', v)} debounceMs={0} />
+        <TextField label="Country code (optional, e.g. us)" value={p.country} onSave={(v) => set('country', v)} debounceMs={0} />
+        {p.type === 'MOBILE' && <TextField label="Change-IP link (optional)" type="password" value={p.rotateUrl} onSave={(v) => set('rotateUrl', v)} debounceMs={0} />}
+        {p.expiresAt > 0 && <Hint>Expiry from the provider: {fmtDate(p.expiresAt)}</Hint>}
+        <ErrorText>{err}</ErrorText>
+        <div class="actions">
+          <button class="btn" onClick={onClose}>Cancel</button>
+          <button class="btn primary" onClick={save}>Save</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** API credentials (saved as you type): locations, balances and proxy import. */
+function ApiGroup({ state, provider }: { state: UiState; provider: Provider }) {
+  const a = state.accounts[provider] ?? emptyAccount(provider)
+  const api = PROVIDER_INFO[provider].api
+  const save = (k: 'apiToken' | 'apiToken2' | 'apiLogin' | 'apiPassword') => (v: string) =>
+    void send({ type: 'patchAccount', provider, patch: { [k]: v.trim() } as Partial<Account> })
+  return (
+    <Group title="API access">
+      <div class="form">
+        {api.apiToken && <TextField label={api.apiToken} type="password" value={a.apiToken} onSave={save('apiToken')} />}
+        {api.apiToken2 && <TextField label={api.apiToken2} type="password" value={a.apiToken2} onSave={save('apiToken2')} />}
+        {api.dashboardLogin && (
+          <>
+            <TextField label="Dashboard login (email)" value={a.apiLogin} onSave={save('apiLogin')} />
+            <TextField label="Dashboard password" type="password" value={a.apiPassword} onSave={save('apiPassword')} />
+          </>
+        )}
+        <Hint>{PROVIDER_INFO[provider].hint} Saved automatically.</Hint>
+      </div>
+    </Group>
   )
 }
 
@@ -405,12 +615,37 @@ function ProtectionPage({ state }: { state: UiState }) {
       </Group>
       <Group title="IP check">
         <SwitchRow title="Check on connect" sub="Tabs get internet only after the exit IP passes the reputation check." checked={s.recheckOnConnect} onChange={(v) => void patch({ recheckOnConnect: v })} />
-        <SwitchRow title="Auto-rotate bad IPs" sub="Get a new sticky session until the IP is acceptable." checked={s.autoRotate} onChange={(v) => void patch({ autoRotate: v })} />
+        <SwitchRow title="Auto-rotate bad IPs" checked={s.autoRotate} onChange={(v) => void patch({ autoRotate: v })}
+          sub="Residential: new sticky sessions until the IP is acceptable. ISP: tries each of your other ISP proxies once. Mobile: the change-IP link. Never for types under Keep IP." />
         <div class="form">
           <span class="field-label">Accept an IP only if it is</span>
           <Segmented label="Accept threshold" value={s.rotateThreshold === 'BAD' ? 'BAD' : 'SUSPICIOUS'} onChange={(v) => void patch({ rotateThreshold: v })}
             options={[{ value: 'SUSPICIOUS', label: 'Clean' }, { value: 'BAD', label: 'Not bad' }]} />
+          <Hint>ISP IPs are often listed as hosting / datacenter (suspicious). To use them anyway, choose Not bad.</Hint>
         </div>
+      </Group>
+      <Group title="Keep IP">
+        {PROXY_TYPES.map((t) => (
+          <SwitchRow title={PROXY_TYPE_LABEL[t]} checked={s.keepIp.includes(t)}
+            sub={t === 'ISP' ? 'A paid static IP: never changed on its own.' : t === 'MOBILE' ? "Don't call the change-IP link or switch modems on its own." : "Don't switch sessions on its own, even when the exit stops answering."}
+            onChange={(v) => void patch({ keepIp: PROXY_TYPES.filter((x) => (x === t ? v : s.keepIp.includes(x))) })} />
+        ))}
+        <div class="form">
+          <Hint>With Keep IP, a bad IP blocks traffic until you act, and New IP or picking another IP asks twice.</Hint>
+        </div>
+      </Group>
+      <Group title="Balance alerts">
+        <SwitchRow title="Warn when running low" sub="A notification when traffic or time runs low, once each time (again after you top up)." checked={s.balanceAlerts}
+          onChange={(v) => void patch({ balanceAlerts: v })} />
+        {s.balanceAlerts && (
+          <div class="form">
+            <div class="two even">
+              <NumberField label="Traffic left below" suffix="MB" min={0} max={1_000_000} value={s.lowTrafficMb} onSave={(v) => void patch({ lowTrafficMb: v })} />
+              <NumberField label="Expiring within" suffix="days" min={0} max={90} value={s.lowDays} onSave={(v) => void patch({ lowDays: v })} />
+            </div>
+            <Hint>Needs the provider's API credentials (Settings → Providers). Checked about hourly.</Hint>
+          </div>
+        )}
       </Group>
       <Hint>Chrome removes an extension's proxy when the extension is turned off or removed; traffic then goes direct.</Hint>
     </>
@@ -582,19 +817,46 @@ function AdvancedPage({ state }: { state: UiState }) {
   const gw = c.gateways[s.provider] ?? { host: '', port: 0 }
   const setGw = (g: { host: string; port: number }) => patch({ connection: { ...c, gateways: { ...c.gateways, [s.provider]: g } } })
   const acc = state.accounts[s.provider]
+  const type = proxyTypeOf(s)
+  const st = selectedProxy(s, acc)
   let preview: ReturnType<typeof buildEndpoint> | null = null
-  if (acc) preview = buildEndpoint(profileFrom(acc, s, s.sessionId || 'session1'))
+  if (acc && (type === 'RESIDENTIAL' || st)) preview = buildEndpoint(profileFrom(acc, s, s.sessionId || 'session1'))
+  const protocolGroup = (
+    <div class="form">
+      <span class="field-label">Protocol</span>
+      <Segmented label="Protocol" value={c.protocol} onChange={(v) => void patch({ connection: { ...c, protocol: v } })}
+        options={[{ value: 'SOCKS5', label: 'SOCKS5' }, { value: 'HTTP', label: 'HTTP' }]} />
+      {type === 'RESIDENTIAL' && c.protocol === 'SOCKS5' && !state.helper.installed && s.provider !== 'GENERIC' && (
+        <Hint>Chrome can't log in to a SOCKS5 proxy by itself. Without the helper app, the extension uses {PROVIDER_LABEL[s.provider]}'s HTTP gateway with the same credentials.</Hint>
+      )}
+      {type !== 'RESIDENTIAL' && (
+        <Hint>Used when the proxy offers it, otherwise the one it has. Without the helper app, Chrome uses the proxy's HTTP port (SOCKS5 with a password needs the helper).</Hint>
+      )}
+    </div>
+  )
+  if (type !== 'RESIDENTIAL') {
+    return (
+      <>
+        <Group title={`Connection · ${PROVIDER_LABEL[s.provider]} · ${PROXY_TYPE_LABEL[type]}`}>
+          {protocolGroup}
+          <div class="form"><Hint>Host, ports and login come from the selected proxy (Settings → Providers); no sessions or targeting.</Hint></div>
+        </Group>
+        {preview && st && (
+          <Group title="Connection details">
+            <div class="form mono small">
+              <div>{preview.protocol.toLowerCase()}://{preview.host}:{preview.port}</div>
+              <div>user: {preview.username}</div>
+              <div>pass: {preview.password ? '•'.repeat(Math.min(12, preview.password.length)) : ''}</div>
+            </div>
+          </Group>
+        )}
+      </>
+    )
+  }
   return (
     <>
       <Group title={`Connection · ${PROVIDER_LABEL[s.provider]}`}>
-        <div class="form">
-          <span class="field-label">Protocol</span>
-          <Segmented label="Protocol" value={c.protocol} onChange={(v) => void patch({ connection: { ...c, protocol: v } })}
-            options={[{ value: 'SOCKS5', label: 'SOCKS5' }, { value: 'HTTP', label: 'HTTP' }]} />
-          {c.protocol === 'SOCKS5' && !state.helper.installed && s.provider !== 'GENERIC' && (
-            <Hint>Chrome can't log in to a SOCKS5 proxy by itself. Without the helper app, the extension uses {PROVIDER_LABEL[s.provider]}'s HTTP gateway with the same credentials.</Hint>
-          )}
-        </div>
+        {protocolGroup}
         <SwitchRow title="Sticky IP" sub="Keep the same exit IP for the session lifetime. Off: a new IP per connection." checked={c.sticky}
           onChange={(v) => void patch({ connection: { ...c, sticky: v } })} />
         <div class="form">

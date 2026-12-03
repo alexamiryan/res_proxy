@@ -80,18 +80,24 @@ fun SettingsScreen(onBack: () -> Unit, onAccount: (Provider) -> Unit, onPage: (S
     val accounts by c.accounts.accounts.collectAsState(initial = emptyMap())
     val profiles by c.vpn.profiles.collectAsState(initial = emptyList())
     val mullvad by c.vpn.mullvad.collectAsState(initial = null)
+    val balances by c.balances.balances.collectAsState(initial = emptyMap())
     val s = settings ?: return
 
     Page("Settings", onBack) {
-        SettingsGroup("Proxy accounts") {
-            for (p in listOf(Provider.IPROYAL, Provider.GEONODE)) {
+        SettingsGroup("Proxy providers") {
+            Provider.shown.forEachIndexed { i, p ->
+                if (i > 0) GroupDivider()
                 val a = accounts[p]
+                val set = p.types.filter { a?.ready(it) == true }
+                val summary = if (set.isEmpty()) "Not set up" else listOfNotNull(
+                    set.joinToString(", ") { t ->
+                        if (t == dev.resproxy.data.ProxyType.RESIDENTIAL) t.label else "${a!!.proxies(t).size} ${t.label.substringBefore(' ')}"
+                    },
+                    balanceLines(p, a, balances[p]).firstOrNull()?.substringAfter(": ")?.let { "left: $it" }
+                        ?.takeIf { balances[p]?.trafficLeftBytes != null || balances[p]?.money != null },
+                ).joinToString(" · ")
                 SettingRow(
-                    p.label + if (p == s.provider) " · in use" else "",
-                    // Pasted Geonode usernames carry targeting parameters (stripped at connect); show the base name.
-                    if (a == null) "Not set up" else if (p == Provider.GEONODE) a.username.substringBefore('-') else a.username,
-                    Icons.Default.AccountCircle,
-                    onClick = { onAccount(p) },
+                    p.label + if (p == s.provider) " · in use" else "", summary, Icons.Default.AccountCircle, onClick = { onAccount(p) },
                 )
             }
         }
@@ -177,6 +183,28 @@ fun SettingsPageScreen(page: SettingsPage, onBack: () -> Unit) {
                         update { it.copy(bypassLan = v) }
                     }
                 }
+                SettingsGroup("Keep IP") {
+                    Hint("A kept IP is never changed on its own: no auto-rotate, not even when it's flagged or stops answering. " +
+                        "New IP and picking another IP ask twice.")
+                    dev.resproxy.data.ProxyType.entries.forEachIndexed { i, t ->
+                        if (i > 0) GroupDivider()
+                        SwitchRow(t.label, null, t in s.keepIp) { v ->
+                            update { it.copy(keepIp = if (v) it.keepIp + t else it.keepIp - t) }
+                        }
+                    }
+                    if (dev.resproxy.data.ProxyType.RESIDENTIAL in s.keepIp) {
+                        Hint("Residential sessions still end when their lifetime runs out (Advanced → Session lifetime).")
+                    }
+                }
+                SettingsGroup("Low balance alerts") {
+                    SwitchRow("Notify when running low", "Residential traffic or ISP / mobile proxy time, checked about hourly", s.balanceAlerts) { v ->
+                        update { it.copy(balanceAlerts = v) }
+                    }
+                    if (s.balanceAlerts) Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NumberField("Traffic below (MB)", s.lowTrafficMb) { v -> update { it.copy(lowTrafficMb = v) } }
+                        NumberField("Days before a proxy expires", s.lowDays) { v -> update { it.copy(lowDays = v) } }
+                    }
+                }
                 SettingsGroup("Stay connected") {
                     BackgroundUseRow()
                 }
@@ -248,7 +276,8 @@ private fun ReputationSettings(s: AppSettings, update: ((AppSettings) -> AppSett
         SwitchRow("Auto-rotate bad IPs", "Switch to a new IP until the reputation is acceptable", s.autoRotate) { v ->
             update { it.copy(autoRotate = v) }
         }
-        if (s.autoRotate) {
+        // Also gates a kept IP (Keep IP) and auto-rotate off: always shown.
+        run {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Accept an IP only if it is", style = MaterialTheme.typography.bodyMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -284,7 +313,7 @@ private fun UsageSettings() {
     val accounts by c.accounts.accounts.collectAsState(initial = emptyMap())
     val usage by c.stats.totals.collectAsState(initial = emptyMap())
     SettingsGroup {
-        val shown = listOf(Provider.IPROYAL, Provider.GEONODE).filter { it in accounts || usage[it.name] != null }
+        val shown = Provider.shown.filter { it in accounts || usage[it.name] != null }
         if (shown.isEmpty()) Hint("No traffic yet.")
         shown.forEachIndexed { i, p ->
             if (i > 0) GroupDivider()
