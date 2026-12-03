@@ -228,6 +228,8 @@ data class AppSettings(
      * exit IP until the session's lifetime runs out. "New IP" replaces the entry.
      */
     val sessions: Map<String, SavedSession> = emptyMap(),
+    /** This phone as a device in the user's tailnet (Android only; Chrome and iOS keep it for round trips). */
+    val tailnet: TailnetSettings = TailnetSettings(),
     /** Which of the provider's products is used. ISP / mobile pick one of the account's [StaticProxy]s ([proxyId]). */
     val proxyType: ProxyType = ProxyType.RESIDENTIAL,
     val proxyId: String = "",
@@ -271,6 +273,23 @@ data class AppSettings(
         const val SCHEMA = 3
     }
 }
+
+/**
+ * Joining a tailnet. The auth key and the node's key are secrets kept per install ([TailnetRepository]), never in
+ * settings or backups.
+ */
+@Serializable
+data class TailnetSettings(
+    val enabled: Boolean = false,
+    /** Device name in the tailnet; empty = `resproxy-<phone model>`. */
+    val hostname: String = "",
+    /** Coordination server; empty = Tailscale. Set for Headscale. */
+    val controlUrl: String = "",
+    /** Inbound: peers reach services on the phone that listen on all interfaces, on any port. */
+    val acceptInbound: Boolean = true,
+    /** Inbound: these ports also reach services that listen on 127.0.0.1 only (explicit opt-in). */
+    val loopbackPorts: Set<Int> = emptySet(),
+)
 
 @Serializable
 data class SavedSession(val id: String, val createdAt: Long, val lifetimeMinutes: Int) {

@@ -77,7 +77,7 @@ import dev.resproxy.vpn.TunnelStatus
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSettings: () -> Unit) {
+fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSettings: () -> Unit, onTailnetSettings: () -> Unit) {
     val ctx = LocalContext.current
     val c = ctx.container
     val scope = rememberCoroutineScope()
@@ -224,6 +224,8 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
                         }
                     }
                 }
+                Spacer(Modifier.height(12.dp))
+                TailnetCard(s.tailnet, onOpen = onTailnetSettings)
                 if (pickingVpn) VpnPickerDialog(
                     s,
                     onDismiss = { pickingVpn = false },
@@ -346,7 +348,7 @@ private fun PowerButton(status: TunnelStatus, onClick: () -> Unit) {
         Phase.CONNECTED -> if (status.trafficBlocked) StatusColors.pending else StatusColors.connected
         Phase.CONNECTING, Phase.ROTATING -> StatusColors.pending
         Phase.PROXY_DOWN, Phase.ERROR -> StatusColors.down
-        Phase.DISCONNECTED -> StatusColors.idle
+        Phase.DISCONNECTED, Phase.TAILNET_ONLY -> StatusColors.idle
     }
     val color by animateColorAsState(target, label = "power")
     Box(contentAlignment = Alignment.Center) {
@@ -369,7 +371,8 @@ private fun PowerButton(status: TunnelStatus, onClick: () -> Unit) {
 }
 
 private fun phaseLabel(s: TunnelStatus) = when (s.phase) {
-    Phase.DISCONNECTED -> "Not connected"
+    // The power button is the proxy's; the tailnet has its own card.
+    Phase.DISCONNECTED, Phase.TAILNET_ONLY -> "Not connected"
     Phase.CONNECTING -> "Connecting…"
     Phase.CONNECTED -> if (!s.trafficBlocked) "Connected" else if (s.checking) "Checking IP · traffic blocked" else "Traffic blocked"
     Phase.ROTATING -> "Getting a new IP…"
