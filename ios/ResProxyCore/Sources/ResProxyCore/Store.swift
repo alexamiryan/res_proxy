@@ -155,6 +155,39 @@ public final class SharedStore: @unchecked Sendable {
         writeJSON("usage.json", u)
     }
 
+    // MARK: provider balances (App Group, not in backups)
+
+    /// Keyed by provider name.
+    public func balances() -> [String: Balance] { readJSON("balances.json", [String: Balance].self) ?? [:] }
+    /// Saves a fetched balance (keeping the last good figures of APIs that failed this time); returns what was saved.
+    @discardableResult
+    public func saveBalance(_ b: Balance) -> Balance {
+        lock.lock(); defer { lock.unlock() }
+        var all = balances()
+        let merged = b.keepingLastGood(all[b.provider.rawValue])
+        all[b.provider.rawValue] = merged
+        writeJSON("balances.json", all)
+        return merged
+    }
+    public func removeBalance(_ p: Provider) {
+        lock.lock(); defer { lock.unlock() }
+        var all = balances()
+        all[p.rawValue] = nil
+        writeJSON("balances.json", all)
+    }
+
+    /// Low-balance alerts not notified yet (app and tunnel share the record, so each crossing is notified once).
+    public func takeBalanceAlerts(now: Int64 = nowMs()) -> [BalanceAlert] {
+        let s = settings()
+        let accs = accounts()
+        lock.lock(); defer { lock.unlock() }
+        let due = Providers.dueAlerts(settings: s, accounts: accs, balances: balances(), now: now)
+        let fired = Set(readJSON("balance-alerts.json", [String].self) ?? [])
+        let r = Providers.alertsToSend(due, fired: fired)
+        if r.fired != fired { writeJSON("balance-alerts.json", r.fired.sorted()) }
+        return r.send
+    }
+
     /// Last status the tunnel wrote (the app reads it when the tunnel isn't answering messages).
     public func lastStatus() -> TunnelStatus? { readJSON("status.json", TunnelStatus.self) }
     public func saveStatus(_ s: TunnelStatus) { writeJSON("status.json", s) }

@@ -201,6 +201,37 @@ export function Confirm({ title, text, confirm, onConfirm, onCancel, danger }: {
   )
 }
 
+/**
+ * Two confirmation steps in a row (changing a kept ISP / mobile IP): the action runs only after both. Second step's
+ * button sits where Cancel was, so a double click can't confirm both by accident.
+ */
+export function ConfirmTwice({ title, text, again, confirm, onConfirm, onCancel }: {
+  title: string; text: ComponentChildren; again: ComponentChildren; confirm: string; onConfirm: () => void; onCancel: () => void
+}) {
+  const [step, setStep] = useState(1)
+  return (
+    <div class="modal-back" onClick={onCancel}>
+      <div class="modal" role="dialog" aria-modal="true" aria-label={title} onClick={(e) => e.stopPropagation()}>
+        <h3>{step === 1 ? title : 'Are you sure?'}</h3>
+        <div class="modal-text">{step === 1 ? text : again}</div>
+        <div class="actions">
+          {step === 1 ? (
+            <>
+              <button type="button" class="btn" autoFocus onClick={onCancel}>Cancel</button>
+              <button type="button" class="btn danger" onClick={() => setStep(2)}>Continue</button>
+            </>
+          ) : (
+            <>
+              <button type="button" class="btn danger" onClick={onConfirm}>{confirm}</button>
+              <button type="button" class="btn primary" autoFocus onClick={onCancel}>Keep this IP</button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export function VerdictChip({ verdict }: { verdict: string }) {
   return <span class={`chip v-${verdict.toLowerCase()}`}>{verdict === 'UNKNOWN' ? 'Unknown' : verdict[0] + verdict.slice(1).toLowerCase()}</span>
 }

@@ -11,7 +11,13 @@ struct ResProxyApp: App {
             RootView()
                 .environmentObject(model)
                 .onChange(of: phase) { p in
-                    if p == .active { model.reload(); model.startPolling() } else { model.stopPolling() }
+                    if p == .active {
+                        model.reload()
+                        model.startPolling()
+                        Task { await model.refreshBalances(force: false) }
+                    } else {
+                        model.stopPolling()
+                    }
                 }
         }
     }
@@ -35,6 +41,8 @@ struct RootView: View {
         case "advanced": AdvancedView()
         case "backup": BackupView()
         case "account": AccountView(provider: .GEONODE)
+        case "providers": ProvidersView()
+        case "proxypicker": ProxyPicker { _ in }
         case "vpnpicker": VpnPicker()
         default: HomeView()
         }

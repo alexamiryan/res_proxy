@@ -63,6 +63,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.text.style.TextAlign
 import dev.resproxy.data.Location
 import dev.resproxy.data.Provider
+import dev.resproxy.data.ProxyType
 import dev.resproxy.provider.CatalogSource
 import dev.resproxy.provider.LocationCatalog
 import kotlinx.coroutines.launch
@@ -93,6 +94,19 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
     val relays by c.mullvad.relays.collectAsState()
     val mullvadAccount by c.vpn.mullvad.collectAsState(initial = null)
     var pickingVpn by remember { mutableStateOf(false) }
+    val balances by c.balances.balances.collectAsState(initial = emptyMap())
+    var pickingProduct by remember { mutableStateOf(false) }
+    var pickingIp by remember { mutableStateOf(false) }
+    /** A change of a kept IP waiting for its two confirmations: (description, action). */
+    var confirming by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    val proxyType = settings?.proxyType ?: ProxyType.RESIDENTIAL
+    val ready = account?.ready(proxyType) == true
+
+    /** Runs [action] right away, or after two confirmations when it changes a kept IP of a running tunnel. */
+    fun guarded(what: String, action: () -> Unit) {
+        if (settings?.ipLocked == true && status.isActive) confirming = what to action else action()
+    }
+    LaunchedEffect(Unit) { runCatching { c.refreshBalances() } }
 
     LaunchedEffect(provider, account) { locations.refresh(account) }
 
@@ -103,12 +117,12 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
     fun toggle() {
         when {
             status.isActive -> TunnelController.disconnect(ctx)
-            account == null -> onAccount(provider)
+            !ready -> onAccount(provider)
             else -> VpnService.prepare(ctx)?.let { consent.launch(it) } ?: TunnelController.connect(ctx)
         }
     }
 
-    fun setLocation(loc: Location) {
+    fun setLocation(loc: Location) = guarded("Move to ${loc.label}") {
         scope.launch {
             c.settings.update { it.copy(location = loc).restoreSession() }
             TunnelController.applyLocation(ctx)
@@ -141,32 +155,60 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
                 WelcomeCard(onAccount)
                 return@Column
             }
-            Choice(PROVIDERS, provider, { it.label }) { p ->
-                scope.launch {
-                    c.settings.switchProvider(p)
-                    if (accounts[p] == null) {
-                        TunnelController.disconnect(ctx)
-                        onAccount(p)
-                    } else {
-                        TunnelController.applyLocation(ctx)
+            settings?.let { s ->
+                ProxyCard(s, accounts, balances, onPickProduct = { pickingProduct = true }, onPickIp = { pickingIp = true })
+                if (pickingProduct) ProductPickerDialog(s, accounts, balances, onDismiss = { pickingProduct = false }) { p, t ->
+                    pickingProduct = false
+                    if (p == s.provider && t == s.proxyType) return@ProductPickerDialog
+                    guarded("Switch to ${productLabel(p, t)}") {
+                        scope.launch {
+                            c.settings.switchProvider(p)
+                            c.settings.update { it.copy(proxyType = t) }
+                            if (accounts[p]?.ready(t) != true) {
+                                TunnelController.disconnect(ctx)
+                                onAccount(p)
+                            } else {
+                                TunnelController.applyLocation(ctx)
+                            }
+                        }
                     }
                 }
-            }
-            Spacer(Modifier.height(12.dp))
-            settings?.let { s ->
+                if (pickingIp) IpPickerDialog(
+                    s, account, balances[provider],
+                    onDismiss = { pickingIp = false },
+                    onManage = { pickingIp = false; onAccount(provider) },
+                ) { picked ->
+                    pickingIp = false
+                    if (picked.id == s.selectedProxy(account)?.id) return@IpPickerDialog
+                    guarded("Switch to ${picked.label}") {
+                        scope.launch {
+                            c.settings.update { it.copy(proxyId = picked.id) }
+                            TunnelController.applyLocation(ctx)
+                        }
+                    }
+                }
+                confirming?.let { (what, action) ->
+                    ConfirmTwice(what, onConfirm = { confirming = null; action() }, onDismiss = { confirming = null })
+                }
+                Spacer(Modifier.height(12.dp))
                 val hint = when {
-                    account == null -> "Set up your ${provider.label} account to connect."
+                    !ready -> "Set up your ${productLabel(provider, proxyType)} proxies to connect."
                     !locations.canFetch(account) && provider == Provider.IPROYAL ->
-                        "Add your IPRoyal API token in Settings → Accounts to choose from the list of available cities."
+                        "Add your IPRoyal API token in Settings → Providers to choose from the list of available cities."
                     !locations.canFetch(account) ->
-                        "Add your Geonode login in Settings → Accounts to choose from the list of states and cities."
+                        "Add your Geonode login in Settings → Providers to choose from the list of states and cities."
                     else -> null
                 }
                 val freeText = catalog.source == CatalogSource.BUILT_IN
                 // Geonode targets states in every country; IPRoyal only in the US (built-in list).
-                LocationCard(s.location, catalog, hint, freeTextCities = freeText,
-                    freeTextStates = freeText && provider == Provider.GEONODE, onChange = ::setLocation)
-                Spacer(Modifier.height(12.dp))
+                if (proxyType == ProxyType.RESIDENTIAL) {
+                    LocationCard(s.location, catalog, hint, freeTextCities = freeText,
+                        freeTextStates = freeText && provider == Provider.GEONODE, onChange = ::setLocation)
+                    Spacer(Modifier.height(12.dp))
+                } else if (!ready) {
+                    Text(hint.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(12.dp))
+                }
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                         PickerRow("VPN before proxy", vpnLabel(s, vpnProfiles, relays)) { pickingVpn = true }
@@ -206,7 +248,7 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
                 Spacer(Modifier.height(12.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     FilledTonalButton(
-                        onClick = { TunnelController.rotate(ctx) },
+                        onClick = { guarded("Get a new IP") { TunnelController.rotate(ctx) } },
                         enabled = status.phase == Phase.CONNECTED || status.phase == Phase.PROXY_DOWN,
                         modifier = Modifier.weight(1f),
                     ) { Icon(Icons.Default.Shuffle, null); Spacer(Modifier.width(8.dp)); Text("New IP") }
@@ -222,7 +264,7 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
     }
 }
 
-private val PROVIDERS = listOf(Provider.IPROYAL, Provider.GEONODE)
+private val PROVIDERS = Provider.shown
 
 /** First run: set up a provider account, or bring everything over from another profile/phone. */
 @Composable
@@ -230,10 +272,10 @@ private fun WelcomeCard(onAccount: (Provider) -> Unit) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Get started", style = MaterialTheme.typography.titleMedium)
-            Text("Add your residential proxy account:", style = MaterialTheme.typography.bodyMedium)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PROVIDERS.forEach { p ->
-                    FilledTonalButton(onClick = { onAccount(p) }, modifier = Modifier.weight(1f)) { Text("Set up ${p.label}") }
+            Text("Add your proxy provider:", style = MaterialTheme.typography.bodyMedium)
+            PROVIDERS.forEach { p ->
+                FilledTonalButton(onClick = { onAccount(p) }, modifier = Modifier.fillMaxWidth()) {
+                    Text(p.label + " · " + p.types.joinToString(", ") { if (it == ProxyType.ISP) "ISP" else it.label.lowercase() })
                 }
             }
             HorizontalDivider()

@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { open, seal, normPayload, WrongPassphraseError, looksLikeBackup } from '../src/core/backup'
 import { buildEndpoint, parseProxyLine, type Profile } from '../src/core/presets'
-import { defaultSettings, normSettings, restoreSession, withSession, sessionKey, MAX_LIFETIME_MINUTES } from '../src/core/models'
+import { defaultSettings, emptyAccount, normSettings, restoreSession, withSession, sessionKey, MAX_LIFETIME_MINUTES } from '../src/core/models'
 import { aggregate, interpretDnsbl, Parsers, dnsblName, parseEcho, isDeadExitStatus } from '../src/core/reputation'
 import { parseWireGuard, parseRelays, pickRelay, relayLabel, wgQuick, parseDevices } from '../src/core/vpn'
 import { buildPac, evalPac, normalizeSite } from '../src/core/pac'
@@ -217,7 +217,7 @@ describe('locations', () => {
   it('falls back to built-in countries and uses proxy login for Geonode', () => {
     const b = builtInCatalog()
     expect(b.countries.find((c) => c.code === 'us')?.states?.length).toBe(51)
-    expect(geonodeAuth({ provider: 'GEONODE', username: 'geonode_abc-type-residential', password: 'p', apiToken: '', apiLogin: '', apiPassword: '' })).toEqual(['geonode_abc', 'p'])
+    expect(geonodeAuth({ ...emptyAccount('GEONODE'), username: 'geonode_abc-type-residential', password: 'p' })).toEqual(['geonode_abc', 'p'])
   })
 })
 

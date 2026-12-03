@@ -1,9 +1,15 @@
 // Provider credential presets — port of android/.../provider/Presets.kt. Shared vectors: shared/test-vectors/presets.json.
 
-import { type Account, type AppSettings, type Protocol, type Provider, MAX_LIFETIME_MINUTES, clamp, randomId } from './models'
+import {
+  type Account, type AppSettings, type Protocol, type Provider, type ProxyType, type StaticProxy, MAX_LIFETIME_MINUTES, clamp, proxyTypeOf,
+  randomId, selectedProxy,
+} from './models'
 
 /** Everything the upstream needs, derived from Account + AppSettings at connect time. */
 export interface Profile {
+  proxyType: ProxyType
+  /** Set for ISP / mobile: the endpoint is used verbatim, no targeting or sessions. */
+  static: StaticProxy | null
   provider: Provider
   protocol: Protocol
   host: string
@@ -28,8 +34,18 @@ export interface Endpoint {
 }
 
 export function profileFrom(account: Account, s: AppSettings, sessionId = s.sessionId): Profile {
+  const st = selectedProxy(s, account)
+  if (st) {
+    return {
+      proxyType: proxyTypeOf(s), static: st, provider: account.provider, protocol: s.connection.protocol,
+      host: st.host, port: 0, username: st.username, password: st.password,
+      country: '', state: '', city: '', sticky: false, lifetimeMinutes: s.connection.lifetimeMinutes, sessionId: '',
+    }
+  }
   const gw = s.connection.gateways[account.provider]
   return {
+    proxyType: 'RESIDENTIAL',
+    static: null,
     provider: account.provider,
     protocol: s.connection.protocol,
     host: gw?.host ?? '',
@@ -114,7 +130,20 @@ export function presetOf(provider: Provider): Preset {
   return provider === 'IPROYAL' ? IpRoyal : provider === 'GEONODE' ? Geonode : Generic
 }
 
-export const buildEndpoint = (p: Profile): Endpoint => presetOf(p.provider).build(p)
+/**
+ * ISP and mobile proxies: a fixed endpoint with its own login, used verbatim (trimmed; no targeting, no sessions,
+ * no gateway override). The chosen protocol when the proxy offers it, otherwise the one it has (SOCKS5 first).
+ */
+export function staticEndpoint(st: StaticProxy, protocol: Protocol): Endpoint {
+  const [proto, port]: [Protocol, number] =
+    protocol === 'SOCKS5' && st.socksPort > 0 ? ['SOCKS5', st.socksPort]
+      : protocol === 'HTTP' && st.httpPort > 0 ? ['HTTP', st.httpPort]
+        : st.socksPort > 0 ? ['SOCKS5', st.socksPort]
+          : ['HTTP', st.httpPort]
+  return { host: st.host.trim(), port, protocol: proto, username: st.username.trim(), password: st.password.trim() }
+}
+
+export const buildEndpoint = (p: Profile): Endpoint => (p.static ? staticEndpoint(p.static, p.protocol) : presetOf(p.provider).build(p))
 
 /** 8 lowercase alphanumerics: accepted by both IPRoyal and Geonode session syntax. */
 export const newSessionId = () => randomId(8)

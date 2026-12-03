@@ -34,12 +34,18 @@
     "sessions": {
       "GEONODE|fr||paris": { "id": "ab12cd34", "createdAt": 1762290000000, "lifetimeMinutes": 720 }
     },
-    "tailnet": { "enabled": false, "hostname": "", "controlUrl": "", "acceptInbound": true, "loopbackPorts": [] }
+    "tailnet": { "enabled": false, "hostname": "", "controlUrl": "", "acceptInbound": true, "loopbackPorts": [] },
+    "proxyType": "RESIDENTIAL",
+    "proxyId": "",
+    "keepIp": ["ISP"],
+    "balanceAlerts": true,
+    "lowTrafficMb": 1024,
+    "lowDays": 3
   },
   "accounts": [
-    { "provider": "IPROYAL", "username": "ipuser", "password": "ippass", "apiToken": "iptoken", "apiLogin": "", "apiPassword": "" },
-    { "provider": "GEONODE", "username": "geonode_abc", "password": "gpass", "apiToken": "", "apiLogin": "me@example.com", "apiPassword": "dash" },
-    { "provider": "GENERIC", "username": "u", "password": "p:with:colons", "apiToken": "", "apiLogin": "", "apiPassword": "" }
+    { "provider": "IPROYAL", "username": "ipuser", "password": "ippass", "apiToken": "iptoken", "apiLogin": "", "apiPassword": "", "apiToken2": "", "proxies": [] },
+    { "provider": "GEONODE", "username": "geonode_abc", "password": "gpass", "apiToken": "", "apiLogin": "me@example.com", "apiPassword": "dash", "apiToken2": "", "proxies": [] },
+    { "provider": "GENERIC", "username": "u", "password": "p:with:colons", "apiToken": "", "apiLogin": "", "apiPassword": "", "apiToken2": "", "proxies": [] }
   ],
   "chain": null,
   "apiKeys": { "abuseIpDb": "abuse-key", "ipqs": "", "proxycheck": "pc-key", "ipapiIs": "", "scamalyticsUser": "scamuser", "scamalyticsKey": "scamkey" },

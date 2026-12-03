@@ -4,16 +4,52 @@
 
 import Foundation
 
+/// What a provider sells: rotating residential pools, static ISP IPs, dedicated mobile modems.
+public enum ProxyType: String, Codable, CaseIterable, Identifiable, Sendable {
+    case RESIDENTIAL, ISP, MOBILE
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .RESIDENTIAL: return "Residential"
+        case .ISP: return "ISP (static)"
+        case .MOBILE: return "Mobile"
+        }
+    }
+    /// Short form for rows ("IPRoyal · ISP").
+    public var shortLabel: String {
+        switch self {
+        case .RESIDENTIAL: return "Residential"
+        case .ISP: return "ISP"
+        case .MOBILE: return "Mobile"
+        }
+    }
+}
+
 public enum Provider: String, Codable, CaseIterable, Identifiable, Sendable {
-    case IPROYAL, GEONODE, GENERIC
+    case IPROYAL, GEONODE, MOBILEPROXY, GENERIC
     public var id: String { rawValue }
     public var label: String {
         switch self {
         case .IPROYAL: return "IPRoyal"
         case .GEONODE: return "Geonode"
+        case .MOBILEPROXY: return "mobileproxy.space"
         case .GENERIC: return "Custom"
         }
     }
+
+    /// The proxy types the app supports for this provider (first = default). Residential pools take targeting and
+    /// session parameters; ISP and mobile proxies are a list of fixed endpoints (`StaticProxy`).
+    public var types: [ProxyType] {
+        switch self {
+        case .IPROYAL: return [.RESIDENTIAL, .ISP, .MOBILE]
+        case .GEONODE: return [.RESIDENTIAL, .ISP]
+        case .MOBILEPROXY: return [.MOBILE]
+        case .GENERIC: return [.RESIDENTIAL]
+        }
+    }
+
+    /// Providers offered in the UI, in display order.
+    public static let shown: [Provider] = [.IPROYAL, .GEONODE, .MOBILEPROXY]
 }
 
 public enum ProxyProtocol: String, Codable, CaseIterable, Sendable { case SOCKS5, HTTP }
@@ -82,6 +118,62 @@ extension KeyedDecodingContainer where K == AnyKey {
 
 // MARK: - model
 
+/// One fixed proxy endpoint: a static ISP IP or a dedicated mobile modem. Credentials are used verbatim.
+/// `httpPort` / `socksPort` 0 = that protocol isn't offered. `rotateUrl`: a mobile proxy's change-IP link.
+/// `expiresAt`: epoch ms the provider stops serving it (0 = unknown). `remoteId`: the provider's id when it came from
+/// its API (a refresh updates these entries and keeps the ones added by hand).
+public struct StaticProxy: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var type: ProxyType = .ISP
+    public var name = ""
+    public var host = ""
+    public var httpPort = 0
+    public var socksPort = 0
+    public var username = ""
+    public var password = ""
+    public var country = ""
+    public var rotateUrl = ""
+    public var expiresAt: Int64 = 0
+    public var remoteId = ""
+
+    public init(id: String = randomId(8), type: ProxyType = .ISP, name: String = "", host: String = "", httpPort: Int = 0, socksPort: Int = 0,
+                username: String = "", password: String = "", country: String = "", rotateUrl: String = "", expiresAt: Int64 = 0,
+                remoteId: String = "") {
+        self.id = id; self.type = type; self.name = name; self.host = host; self.httpPort = httpPort; self.socksPort = socksPort
+        self.username = username; self.password = password; self.country = country; self.rotateUrl = rotateUrl
+        self.expiresAt = expiresAt; self.remoteId = remoteId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        let id: String = c.v("id", "")
+        self.id = id.isEmpty ? randomId(8) : id
+        type = c.e("type", ProxyType.ISP)
+        name = c.v("name", ""); host = c.v("host", "")
+        httpPort = c.int("httpPort", 0); socksPort = c.int("socksPort", 0)
+        username = c.v("username", ""); password = c.v("password", "")
+        country = c.v("country", ""); rotateUrl = c.v("rotateUrl", "")
+        expiresAt = c.int64("expiresAt", 0); remoteId = c.v("remoteId", "")
+    }
+
+    public var label: String { name.trimmingCharacters(in: .whitespaces).isEmpty ? host : name }
+
+    /// `host:port` of the preferred protocol, for display.
+    public var address: String {
+        let port = socksPort > 0 ? socksPort : httpPort
+        return port > 0 ? "\(host):\(port)" : host
+    }
+
+    /// Same endpoint and login (pasted duplicates are merged on this).
+    public func sameEndpoint(_ o: StaticProxy) -> Bool {
+        host.caseInsensitiveCompare(o.host) == .orderedSame && httpPort == o.httpPort && socksPort == o.socksPort && username == o.username
+    }
+}
+
+/// Provider login. `username` / `password` are the residential proxy login. The API fields fetch location lists,
+/// balances and the proxy list: IPRoyal's residential API takes `apiToken`, its main API (ISP / mobile orders,
+/// dashboard → Settings → API) `apiToken2`; Geonode the dashboard login (`apiLogin` / `apiPassword`);
+/// mobileproxy.space its API token (`apiToken`). `proxies`: ISP and mobile proxies.
 public struct Account: Codable, Equatable, Sendable {
     public var provider: Provider
     public var username = ""
@@ -89,19 +181,46 @@ public struct Account: Codable, Equatable, Sendable {
     public var apiToken = ""
     public var apiLogin = ""
     public var apiPassword = ""
+    public var apiToken2 = ""
+    public var proxies: [StaticProxy] = []
 
-    public init(provider: Provider, username: String = "", password: String = "", apiToken: String = "", apiLogin: String = "", apiPassword: String = "") {
+    public init(provider: Provider, username: String = "", password: String = "", apiToken: String = "", apiLogin: String = "",
+                apiPassword: String = "", apiToken2: String = "", proxies: [StaticProxy] = []) {
         self.provider = provider; self.username = username; self.password = password
         self.apiToken = apiToken; self.apiLogin = apiLogin; self.apiPassword = apiPassword
+        self.apiToken2 = apiToken2; self.proxies = proxies
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
-        provider = c.e("provider", .IPROYAL)
+        provider = c.e("provider", Provider.IPROYAL)
         username = c.v("username", ""); password = c.v("password", "")
         apiToken = c.v("apiToken", ""); apiLogin = c.v("apiLogin", ""); apiPassword = c.v("apiPassword", "")
+        apiToken2 = c.v("apiToken2", "")
+        if var arr = try? c.nestedUnkeyedContainer(forKey: AnyKey("proxies")) {
+            while !arr.isAtEnd {
+                if let p = try? arr.decode(StaticProxy.self) {
+                    proxies.append(p)
+                } else if (try? arr.decode(SkipValue.self)) == nil {
+                    break // not an object: can't step over it
+                }
+            }
+        }
     }
+
+    public func proxies(_ type: ProxyType) -> [StaticProxy] { proxies.filter { $0.type == type } }
+
+    /// Whether this account can connect with `type`.
+    public func ready(_ type: ProxyType) -> Bool {
+        type == .RESIDENTIAL ? !username.trimmingCharacters(in: .whitespaces).isEmpty : !proxies(type).isEmpty
+    }
+
+    /// Ready for any of its provider's types.
+    public var readyAny: Bool { provider.types.contains { ready($0) } }
 }
+
+/// Decodes (and discards) a JSON object: steps over bad array elements.
+struct SkipValue: Decodable {}
 
 public struct Location: Codable, Equatable, Hashable, Sendable {
     public var country = "", countryName = ""
@@ -228,6 +347,16 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var bypassLan = true
     public var sessions: [String: SavedSession] = [:]
     public var tailnet = TailnetSettings()
+    /// Which of the provider's products is used. ISP / mobile pick one of the account's `StaticProxy`s (`proxyId`).
+    public var proxyType: ProxyType = .RESIDENTIAL
+    public var proxyId = ""
+    /// Proxy types whose IP is never changed by the app on its own (no auto-rotate); "New IP" asks twice.
+    /// An array (JSON has no sets), unique, in `ProxyType.allCases` order.
+    public var keepIp: [ProxyType] = [.ISP]
+    /// Notify when a provider's balance runs low: traffic below `lowTrafficMb` (MiB) or time below `lowDays`.
+    public var balanceAlerts = true
+    public var lowTrafficMb = 1024
+    public var lowDays = 3
 
     public init() {}
 
@@ -257,11 +386,39 @@ public struct AppSettings: Codable, Equatable, Sendable {
                 if let s = try? nested.decode(SavedSession.self, forKey: k) { sessions[k.stringValue] = s }
             }
         }
+        proxyType = c.e("proxyType", ProxyType.RESIDENTIAL)
+        proxyId = c.v("proxyId", "")
+        // Missing = default ([ISP]); present = exactly what's listed (unknown names dropped).
+        if let list = try? c.decodeIfPresent([String?].self, forKey: AnyKey("keepIp")) {
+            let set = Set(list.compactMap { $0.flatMap { ProxyType(rawValue: $0) } })
+            keepIp = ProxyType.allCases.filter { set.contains($0) }
+        }
+        balanceAlerts = c.v("balanceAlerts", true)
+        lowTrafficMb = c.int("lowTrafficMb", 1024)
+        lowDays = c.int("lowDays", 3)
         if schema < 2 {
             killSwitch = true; autoConnect = true; autoRotate = true; rotateThreshold = .SUSPICIOUS; maxRotations = 10
         }
         if schema < 3 && connection.lifetimeMinutes == 1440 { connection.lifetimeMinutes = MAX_LIFETIME_MINUTES }
         schema = max(schema, SETTINGS_SCHEMA)
+    }
+
+    // MARK: proxy type and static proxies
+
+    /// The selected ISP / mobile proxy of `account` (the first of the type when `proxyId` is gone), or nil.
+    public func selectedProxy(_ account: Account?) -> StaticProxy? {
+        guard proxyType != .RESIDENTIAL, let list = account?.proxies(proxyType) else { return nil }
+        return list.first { $0.id == proxyId } ?? list.first
+    }
+
+    /// The current IP must not be changed by the app on its own.
+    public var ipLocked: Bool { keepIp.contains(proxyType) }
+
+    /// Adds or removes `t` from `keepIp`, keeping it unique and in `allCases` order.
+    public mutating func setKeepIp(_ t: ProxyType, _ on: Bool) {
+        var set = Set(keepIp)
+        if on { set.insert(t) } else { set.remove(t) }
+        keepIp = ProxyType.allCases.filter { set.contains($0) }
     }
 
     // MARK: sticky sessions per provider + location
@@ -303,6 +460,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         s.savedLocations[provider.rawValue] = location
         s.provider = p
         s.location = savedLocations[p.rawValue] ?? Location()
+        if !p.types.contains(s.proxyType) { s.proxyType = p.types[0] }
         return s.restoreSession()
     }
 }

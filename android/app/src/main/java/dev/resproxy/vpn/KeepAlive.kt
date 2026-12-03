@@ -144,6 +144,8 @@ class KeepAliveJob : JobService() {
         container.appScope.launch {
             try {
                 KeepAlive.ensureRunning(applicationContext, if (params.jobId == SOON_ID) "restart" else "watchdog")
+                // Provider balances (at most hourly) and low-balance alerts ride on the watchdog.
+                if (params.jobId != SOON_ID) runCatching { container.refreshBalances() }
             } finally {
                 jobFinished(params, false)
             }
