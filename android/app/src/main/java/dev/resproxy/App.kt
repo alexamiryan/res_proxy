@@ -34,24 +34,32 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import dev.resproxy.provider.keepingFrom
 import java.io.File
+
+private const val BALANCE_EVERY_MS = 60 * 60 * 1000L
 
 private val Context.dataStore by preferencesDataStore("resproxy")
 
 class AppContainer(context: Context) {
+    private val appContext = context.applicationContext
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val secrets = SecretStore()
     val accounts = AccountRepository(context.dataStore, secrets)
     val settings = SettingsRepository(context.dataStore, secrets)
     val stats = StatsRepository(context.dataStore)
     val vpn = VpnRepository(context.dataStore, secrets)
+    val tailnetSecrets = dev.resproxy.data.TailnetRepository(context.dataStore, secrets)
+    /** This install's tailnet node (runs inside the tunnel service). */
+    val tailnet = dev.resproxy.vpn.TailnetController(context.applicationContext, settings, tailnetSecrets)
     val mullvad = MullvadClient(File(context.filesDir, "mullvad_relays.json"))
     val latency = dev.resproxy.net.LatencyProbe()
     val reputation = ReputationRepository(settings)
-    private val locationCatalogs = mapOf(
-        Provider.IPROYAL to ProviderLocations(Provider.IPROYAL, File(context.filesDir, "iproyal_locations.json")),
-        Provider.GEONODE to ProviderLocations(Provider.GEONODE, File(context.filesDir, "geonode_locations.json")),
-    )
+    private val locationCatalogs = Provider.entries.associateWith {
+        ProviderLocations(it, File(context.filesDir, "${it.name.lowercase()}_locations.json"))
+    }
+    val balances = dev.resproxy.data.BalanceRepository(context.dataStore)
 
     fun locations(provider: Provider): ProviderLocations = locationCatalogs.getValue(provider)
     /** Completes once stored data has been migrated to the current schema. */
@@ -83,13 +91,23 @@ class AppContainer(context: Context) {
         setMullvadNumber(b.mullvadNumber)
         b.mullvadDevice?.let { adoptMullvadDevice(b.mullvadNumber, it) }
         settings.setKeys(b.apiKeys)
-        settings.update {
+        settings.update { cur ->
             val exit = if (legacy != null && b.settings.vpnExit.isEmpty()) VpnExit.imported(legacy.id) else b.settings.vpnExit
-            b.settings.copy(wasConnected = false, sessionId = "", vpnExit = exit)
+            b.settings.copy(wasConnected = false, sessionId = "", vpnExit = exit, proxyId = importedProxyId(cur, b))
         }
         accounts.replaceAll(b.accounts)
         b.accounts.forEach { acc -> locationCatalogs[acc.provider]?.let { appScope.launch { it.refresh(acc, force = true) } } }
+        appScope.launch { refreshBalances(force = true) }
     }.await()
+
+    /**
+     * Each device picks its own ISP / mobile IP: an import keeps this install's choice while it still names one of the
+     * imported proxies of the imported product.
+     */
+    private fun importedProxyId(cur: AppSettings, b: BackupPayload): String {
+        val acc = b.accounts.lastOrNull { it.provider == b.settings.provider }
+        return cur.proxyId.takeIf { id -> acc?.proxies(b.settings.proxyType)?.any { it.id == id } == true } ?: b.settings.proxyId
+    }
 
     /** Keeps this install's Mullvad device when the number is unchanged; a new number logs in again on connect. */
     suspend fun setMullvadNumber(number: String) {
@@ -185,11 +203,52 @@ class AppContainer(context: Context) {
         return true
     }
 
-    /** Connection spec for the selected provider, or null when no account is set up. */
+    /** Connection spec for the selected provider and proxy type, or null when that isn't set up. */
     suspend fun connectionProfile(sessionId: String? = null): Profile? {
         val s = settings.current()
-        val account = accounts.get(s.provider)?.takeIf { it.username.isNotBlank() } ?: return null
+        val account = accounts.get(s.provider)?.takeIf { it.ready(s.proxyType) } ?: return null
         return Profile.from(account, s, sessionId ?: s.sessionId)
+    }
+
+    private val balanceLock = kotlinx.coroutines.sync.Mutex()
+
+    /**
+     * Asks every provider with API access what's left (at most hourly unless [force]), stores it, updates proxy lists
+     * the provider's API reports (mobileproxy.space, IPRoyal order expiries) and notifies low balances once.
+     */
+    suspend fun refreshBalances(force: Boolean = false, only: Provider? = null) = balanceLock.withLock {
+        val now = System.currentTimeMillis()
+        val known = balances.current()
+        for (a in accounts.accounts.first().values) {
+            if (only != null && a.provider != only) continue
+            if (!dev.resproxy.provider.Providers.canFetchBalance(a)) continue
+            if (!force && now - (known[a.provider]?.fetchedAt ?: 0) < BALANCE_EVERY_MS) continue
+            val (b, updated) = kotlinx.coroutines.withContext(Dispatchers.IO) { dev.resproxy.provider.Providers.fetch(a, now) }
+            balances.save(b.keepingFrom(known[a.provider]))
+            // Re-read: the user may have edited the account meanwhile; only the proxy list is the API's to change.
+            if (updated.proxies != a.proxies) accounts.get(a.provider)?.let { cur -> accounts.save(cur.copy(proxies = updated.proxies)) }
+        }
+        notifyLowBalances()
+    }
+
+    private suspend fun notifyLowBalances() {
+        val due = dev.resproxy.provider.Providers.dueAlerts(
+            settings.current(), accounts.accounts.first().values, balances.current(), System.currentTimeMillis(),
+        )
+        val sent = balances.notified()
+        val nm = appContext.getSystemService(android.app.NotificationManager::class.java)
+        for (a in due) {
+            if (a.key in sent) continue
+            val n = android.app.Notification.Builder(appContext, App.CHANNEL_BALANCE)
+                .setSmallIcon(R.drawable.ic_shield).setContentTitle(a.title).setContentText(a.text)
+                .setContentIntent(android.app.PendingIntent.getActivity(appContext, 7,
+                    android.content.Intent(appContext, MainActivity::class.java), android.app.PendingIntent.FLAG_IMMUTABLE))
+                .setAutoCancel(true).build()
+            runCatching { nm.notify(1000 + (a.key.hashCode() and 0xffff), n) }
+            DiagLog.log("balance alert: ${a.title} — ${a.text}")
+        }
+        // Conditions that went away (topped up, renewed) are re-armed.
+        balances.setNotified(due.map { it.key }.toSet())
     }
 }
 
@@ -217,6 +276,7 @@ class App : Application() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL_VPN, "VPN status", NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel(CHANNEL_ALERTS, "IP reputation alerts", NotificationManager.IMPORTANCE_DEFAULT))
+        nm.createNotificationChannel(NotificationChannel(CHANNEL_BALANCE, "Low balance", NotificationManager.IMPORTANCE_DEFAULT))
         KeepAliveJob.schedule(this)
     }
 
@@ -246,6 +306,7 @@ class App : Application() {
     companion object {
         const val CHANNEL_VPN = "vpn"
         const val CHANNEL_ALERTS = "alerts"
+        const val CHANNEL_BALANCE = "balance"
     }
 }
 

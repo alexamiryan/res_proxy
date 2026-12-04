@@ -542,13 +542,13 @@ fun VpnPickerDialog(s: AppSettings, onDismiss: () -> Unit, onManage: () -> Unit,
 }
 
 @Composable
-private fun GroupLabel(t: String) {
+internal fun GroupLabel(t: String) {
     Text(t, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
         modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp))
 }
 
 @Composable
-private fun PickRow(
+internal fun PickRow(
     title: String, subtitle: String?, selected: Boolean, bold: Boolean = false,
     trailing: (@Composable () -> Unit)? = null, onClick: () -> Unit,
 ) {

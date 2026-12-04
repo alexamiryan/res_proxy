@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { open, seal, normPayload, WrongPassphraseError, looksLikeBackup } from '../src/core/backup'
 import { buildEndpoint, parseProxyLine, type Profile } from '../src/core/presets'
-import { defaultSettings, normSettings, restoreSession, withSession, sessionKey, MAX_LIFETIME_MINUTES } from '../src/core/models'
+import { defaultSettings, emptyAccount, normSettings, restoreSession, withSession, sessionKey, MAX_LIFETIME_MINUTES } from '../src/core/models'
 import { aggregate, interpretDnsbl, Parsers, dnsblName, parseEcho, isDeadExitStatus } from '../src/core/reputation'
 import { parseWireGuard, parseRelays, pickRelay, relayLabel, wgQuick, parseDevices } from '../src/core/vpn'
 import { buildPac, evalPac, normalizeSite } from '../src/core/pac'
@@ -79,6 +79,12 @@ describe('settings', () => {
     expect(s.connection.lifetimeMinutes).toBe(MAX_LIFETIME_MINUTES)
     expect(s.schema).toBe(3)
     expect(normSettings({ schema: 3, connection: { lifetimeMinutes: 1440 } }).connection.lifetimeMinutes).toBe(1440)
+  })
+
+  it('keeps Android\'s tailnet settings with defaults', () => {
+    expect(normSettings({ schema: 3 }).tailnet).toEqual({ enabled: false, hostname: '', controlUrl: '', acceptInbound: true, loopbackPorts: [] })
+    const t = normSettings({ schema: 3, tailnet: { enabled: true, hostname: 'phone', controlUrl: 'https://hs.example', acceptInbound: false, loopbackPorts: [8022, 22, 8022, 0, 'x', 70000] } }).tailnet
+    expect(t).toEqual({ enabled: true, hostname: 'phone', controlUrl: 'https://hs.example', acceptInbound: false, loopbackPorts: [22, 8022] })
   })
 
   it('remembers sticky sessions per provider + location', () => {
@@ -211,7 +217,7 @@ describe('locations', () => {
   it('falls back to built-in countries and uses proxy login for Geonode', () => {
     const b = builtInCatalog()
     expect(b.countries.find((c) => c.code === 'us')?.states?.length).toBe(51)
-    expect(geonodeAuth({ provider: 'GEONODE', username: 'geonode_abc-type-residential', password: 'p', apiToken: '', apiLogin: '', apiPassword: '' })).toEqual(['geonode_abc', 'p'])
+    expect(geonodeAuth({ ...emptyAccount('GEONODE'), username: 'geonode_abc-type-residential', password: 'p' })).toEqual(['geonode_abc', 'p'])
   })
 })
 

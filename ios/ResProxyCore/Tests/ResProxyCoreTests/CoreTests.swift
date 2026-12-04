@@ -69,6 +69,12 @@ final class PresetTests: XCTestCase {
         struct P: Decodable {
             var provider: Provider; var `protocol`: ProxyProtocol; var host: String; var port: Int; var username: String; var password: String
             var country: String; var state: String; var city: String; var sticky: Bool; var lifetimeMinutes: Int; var sessionId: String
+            var proxyType: ProxyType?
+            var staticProxy: StaticProxy?
+            enum CodingKeys: String, CodingKey {
+                case provider, `protocol`, host, port, username, password, country, state, city, sticky, lifetimeMinutes, sessionId, proxyType
+                case staticProxy = "static"
+            }
         }
         var name: String
         var profile: P
@@ -86,7 +92,13 @@ final class PresetTests: XCTestCase {
             s.connection.lifetimeMinutes = c.profile.lifetimeMinutes
             s.connection.gateways = [c.profile.provider.rawValue: Gateway(host: c.profile.host, port: c.profile.port)]
             s.location = Location(country: c.profile.country, state: c.profile.state, city: c.profile.city)
-            let a = Account(provider: c.profile.provider, username: c.profile.username, password: c.profile.password)
+            var a = Account(provider: c.profile.provider, username: c.profile.username, password: c.profile.password)
+            if let st = c.profile.staticProxy {
+                // A decoy first, so the selection by id is exercised.
+                a.proxies = [StaticProxy(type: st.type, host: "decoy.example", httpPort: 1, username: "x", password: "y"), st]
+                s.proxyId = st.id
+            }
+            s.proxyType = c.profile.proxyType ?? .RESIDENTIAL
             XCTAssertEqual(Presets.build(Profile(account: a, settings: s, sessionId: c.profile.sessionId)), c.endpoint, c.name)
         }
     }
@@ -111,6 +123,35 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(s.connection.lifetimeMinutes, MAX_LIFETIME_MINUTES)
         XCTAssertEqual(s.schema, 3)
         XCTAssertEqual(try decode(#"{"schema":3,"connection":{"lifetimeMinutes":1440}}"#).connection.lifetimeMinutes, 1440)
+    }
+
+    func testKeepsAndroidTailnetSettings() throws {
+        XCTAssertEqual(try decode(#"{"schema":3}"#).tailnet, TailnetSettings())
+        let t = try decode(#"{"tailnet":{"enabled":true,"hostname":"phone","controlUrl":"https://hs.example","acceptInbound":false,"loopbackPorts":[8022,22,8022,0]}}"#).tailnet
+        XCTAssertTrue(t.enabled)
+        XCTAssertEqual(t.hostname, "phone")
+        XCTAssertEqual(t.controlUrl, "https://hs.example")
+        XCTAssertFalse(t.acceptInbound)
+        XCTAssertEqual(t.loopbackPorts, [22, 8022])
+    }
+
+    func testProxyTypeFields() throws {
+        let d = try decode("{}")
+        XCTAssertEqual(d.keepIp, [.ISP])
+        XCTAssertEqual(d.proxyType, .RESIDENTIAL)
+        XCTAssertEqual(d.lowTrafficMb, 1024)
+        XCTAssertEqual(try decode(#"{"keepIp":[]}"#).keepIp, [])
+        XCTAssertEqual(try decode(#"{"keepIp":["MOBILE","FUTURE","ISP","ISP"]}"#).keepIp, [.ISP, .MOBILE])
+        var s = AppSettings()
+        s.proxyType = .ISP
+        XCTAssertTrue(s.ipLocked)
+        let a = Account(provider: .IPROYAL, proxies: [StaticProxy(id: "a", type: .ISP, host: "1.1.1.1"), StaticProxy(id: "b", type: .ISP, host: "2.2.2.2")])
+        XCTAssertEqual(s.selectedProxy(a)?.id, "a")
+        s.proxyId = "b"
+        XCTAssertEqual(s.selectedProxy(a)?.id, "b")
+        XCTAssertTrue(a.ready(.ISP))
+        XCTAssertFalse(a.ready(.RESIDENTIAL))
+        XCTAssertEqual(s.switchingProvider(to: .MOBILEPROXY).proxyType, .MOBILE)
     }
 
     func testStickySessionsPerProviderAndLocation() {

@@ -115,9 +115,20 @@ final class TunnelController {
 
     private func describe(_ e: Error) -> String {
         if let b = e as? BridgeError, b.code == "auth" {
-            return "\(profile?.provider.label ?? "Proxy") rejected the proxy username/password (Settings → Accounts)"
+            return "\(profile?.provider.label ?? "Proxy") rejected the proxy username/password (Settings → Providers)"
         }
         return e.localizedDescription
+    }
+
+    /// "IPRoyal · Paris, France" (residential) or "IPRoyal · ISP · My proxy".
+    private func displayName(_ p: Profile, _ s: AppSettings) -> String {
+        p.isStatic ? p.name : "\(p.provider.label) · \(s.location.label)"
+    }
+
+    /// Status profile id: the provider, plus the selected proxy for ISP / mobile (the app reloads settings when it
+    /// changes, e.g. after the tunnel switched to another ISP proxy).
+    private func profileKey(_ p: Profile) -> String {
+        p.staticProxy.map { "\(p.provider.rawValue):\($0.id)" } ?? p.provider.rawValue
     }
 
     // MARK: lifecycle
@@ -134,11 +145,13 @@ final class TunnelController {
             case nil: vpn = ""
             }
         }
+        // Only what reaches the upstream: a proxy's new name or expiry (saved accounts) must not rebuild.
+        let st = s.selectedProxy(acc).map { [$0.id, $0.host, "\($0.httpPort)", "\($0.socksPort)", $0.username, $0.password].joined(separator: "\u{2}") } ?? ""
         return Keys(
             tun: "\(s.bypassLan)",
             upstream: [s.provider.rawValue, cs.protocol.rawValue, "\(cs.sticky)", "\(cs.lifetimeMinutes)",
                        cs.gateway(s.provider).map { "\($0.host):\($0.port)" } ?? "", acc?.username ?? "", acc?.password ?? "",
-                       "\(s.chainEnabled)", s.vpnExit, vpn].joined(separator: "\u{1}"))
+                       "\(s.chainEnabled)", s.vpnExit, vpn, s.proxyType.rawValue, st].joined(separator: "\u{1}"))
     }
 
     /// Settings saved by the app (debounced, so typing in a field rebuilds once).
@@ -188,24 +201,26 @@ final class TunnelController {
         await lock.run {
             // Network settings stay applied (same utun) across a reconnect, so nothing leaks meanwhile.
             await teardown(keepTun: true)
-            if store.settings().connection.sticky {
+            let s0 = store.settings()
+            if s0.connection.sticky && s0.proxyType == .RESIDENTIAL {
                 // Remember the session for this provider + location (new one if none), so switching back reuses it.
                 store.updateSettings(notify: false) { $0 = $0.withSession($0.sessionId.isEmpty ? Presets.newSessionId() : $0.sessionId) }
             }
             let s = store.settings()
             killSwitch = s.killSwitch
             bypassLan = s.bypassLan
-            guard let acc = store.account(s.provider), !acc.username.trimmingCharacters(in: .whitespaces).isEmpty else {
-                return fail("Add your \(s.provider.label) account first", started)
+            guard let acc = store.account(s.provider), acc.ready(s.proxyType) else {
+                return fail(s.proxyType == .RESIDENTIAL ? "Add your \(s.provider.label) account first"
+                                : "Add your \(s.provider.label) \(s.proxyType.shortLabel) proxies first (Settings → Providers)", started)
             }
             let p = Profile(account: acc, settings: s)
             profile = p
-            log.info("connect: \(s.provider.label) · \(s.location.label), VPN \(s.chainEnabled ? s.vpnExit : "off"), kill switch \(s.killSwitch ? "on" : "off")")
+            log.info("connect: \(displayName(p, s)), VPN \(s.chainEnabled ? s.vpnExit : "off"), kill switch \(s.killSwitch ? "on" : "off")\(s.ipLocked ? ", IP kept" : "")")
             builtWith = keys()
             status = TunnelStatus(phase: .CONNECTING)
             update {
-                $0.profileId = p.provider.rawValue
-                $0.profileName = "\(p.provider.label) · \(s.location.label)"
+                $0.profileId = profileKey(p)
+                $0.profileName = displayName(p, s)
                 $0.sessionId = p.sessionId
             }
             store.updateSettings(notify: false) { $0.wasConnected = true }
@@ -216,7 +231,7 @@ final class TunnelController {
                 return fail("Couldn't set up the VPN interface: \(error.localizedDescription)", started)
             }
             started?(nil)
-            workers = [Task { await self.statsLoop(p.provider.rawValue) }, Task { await self.healthLoop() }]
+            workers = [Task { await self.statsLoop(p.provider.rawValue) }, Task { await self.healthLoop() }, Task { await self.balanceLoop() }]
             startPathMonitor()
             guard await reloadChain() else { return }
             do {
@@ -374,18 +389,20 @@ final class TunnelController {
     private static let keyClashWindow: TimeInterval = 130
     private static let keyClashReason = "VPN server was shared with another phone"
 
-    /// New sticky session while keeping the TUN up.
+    /// New sticky session (and/or new location / selected proxy from settings) while keeping the TUN up. ISP and
+    /// mobile proxies have no session: the selected proxy is (re)applied.
     private func switchSession(_ sessionId: String) async {
         await lock.run {
             guard profile != nil else { return }
             await blockTraffic()
-            let s = store.updateSettings(notify: false) { $0 = $0.withSession(sessionId) }
-            guard let acc = store.account(s.provider) else { return }
+            let s = store.updateSettings(notify: false) { if $0.proxyType == .RESIDENTIAL { $0 = $0.withSession(sessionId) } }
+            guard let acc = store.account(s.provider), acc.ready(s.proxyType) else { return }
             let p = Profile(account: acc, settings: s, sessionId: sessionId)
             profile = p
             update {
-                $0.phase = .ROTATING; $0.sessionId = sessionId; $0.exitIp = nil; $0.report = nil
-                $0.profileName = "\(p.provider.label) · \(s.location.label)"
+                $0.phase = .ROTATING; $0.sessionId = p.sessionId; $0.exitIp = nil; $0.report = nil
+                $0.profileId = profileKey(p)
+                $0.profileName = displayName(p, s)
             }
             builtWith = keys()
             do {
@@ -405,11 +422,15 @@ final class TunnelController {
     /// Re-reads the profile (credentials, gateway, protocol) and restarts the upstream. False if it couldn't.
     /// hev keeps running unless `restartEngine` (see `startUpstream`).
     private func rebuild(restartEngine: Bool = false) async -> Bool {
-        let s = store.settings()
-        guard let acc = store.account(s.provider), !acc.username.isEmpty else { return false }
+        var s = store.settings()
+        guard let acc = store.account(s.provider), acc.ready(s.proxyType) else { return false }
+        if s.proxyType == .RESIDENTIAL && s.connection.sticky && s.sessionId.isEmpty {
+            // E.g. back from ISP / mobile: never run a sticky profile without a session (every connection a new IP).
+            s = store.updateSettings(notify: false) { $0 = $0.withSession(Presets.newSessionId()) }
+        }
         let p = Profile(account: acc, settings: s)
         profile = p
-        update { $0.profileName = "\(p.provider.label) · \(s.location.label)" }
+        update { $0.profileId = profileKey(p); $0.profileName = displayName(p, s) }
         do {
             try await startUpstream(p, restartEngine: restartEngine)
             return true
@@ -489,7 +510,9 @@ final class TunnelController {
     private func endpoint(_ p: Profile) throws -> Endpoint {
         let e = Presets.build(p)
         if e.host.trimmingCharacters(in: .whitespaces).isEmpty { throw UserError("Proxy host is empty") }
-        if e.username.trimmingCharacters(in: .whitespaces).isEmpty { throw UserError("Username is empty") }
+        if e.port <= 0 { throw UserError("The proxy has no port (Settings → Providers)") }
+        // ISP / mobile proxies may authorize by IP (no login); residential pools always need one.
+        if !p.isStatic && e.username.trimmingCharacters(in: .whitespaces).isEmpty { throw UserError("Username is empty") }
         return e
     }
 
@@ -643,6 +666,34 @@ final class TunnelController {
             if tick % 60 == 1 { log.info("memory \(memoryFootprintMB()) MB, session ↓\(formatBytes(status.sessionDown)) ↑\(formatBytes(status.sessionUp))") }
         }
         store.addUsage(key, down: status.sessionDown - saved.0, up: status.sessionUp - saved.1)
+    }
+
+    /// About hourly: providers' balances (traffic / time / money left) into the App Group, and low-balance alerts
+    /// (once per crossing; the app shares the record). The app also refreshes them when opened.
+    private func balanceLoop() async {
+        try? await Task.sleep(nanoseconds: 60_000_000_000)
+        while !Task.isCancelled {
+            await refreshBalances()
+            try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+        }
+    }
+
+    private func refreshBalances() async {
+        let client = ProviderClient { try await Bridge.fetch($0) }
+        let saved = store.balances()
+        for a in store.accounts() where a.hasBalanceApi {
+            if Task.isCancelled { return }
+            // Fetched recently (by the app): don't ask again.
+            if let b = saved[a.provider.rawValue], nowMs() - b.fetchedAt < Providers.balanceMaxAgeMs - 120_000 { continue }
+            if let b = await client.balance(a) {
+                store.saveBalance(b)
+                if !b.errors.isEmpty { log.info("balance \(a.provider.label): \(b.errors.joined(separator: "; "))") }
+            }
+        }
+        for alert in store.takeBalanceAlerts() {
+            log.info("balance alert: \(alert.title)")
+            notify(alert.body, title: alert.title, id: "balance-\(alert.key)")
+        }
     }
 
     /// Every few seconds: are apps' connections through the relay getting answers, is the VPN handshake fresh,
@@ -814,16 +865,89 @@ final class TunnelController {
 
     // MARK: reputation check + auto-rotate
 
+    /// "New IP" by the user (the app asks twice first when the IP is kept): residential gets a new sticky session, ISP
+    /// the account's next ISP proxy, mobile a new IP from its change-IP link (or the next proxy without one).
     func rotate() {
-        guard status.isActive else { return }
+        guard status.isActive, let p = profile else { return }
+        waitingForUser = false
+        guard let st = p.staticProxy else {
+            Task {
+                await switchSession(Presets.newSessionId())
+                launchCheck(force: true)
+            }
+            return
+        }
+        if st.type == .MOBILE && Providers.rotateRequest(st) != nil {
+            // The link call and the modem's wait run in the check task, so a newer check or a repair cancels them.
+            launchCheck(force: true, rotateFirst: st)
+            return
+        }
         Task {
-            await switchSession(Presets.newSessionId())
-            launchCheck(force: true)
+            if await nextStatic(st, skip: []) {
+                launchCheck(force: true)
+            } else {
+                update {
+                    $0.message = st.type == .MOBILE ? "This mobile proxy has no change-IP link (Settings → Providers)"
+                        : "This is your only \(st.type.shortLabel) proxy — add more in Settings → Providers"
+                }
+            }
         }
     }
 
+    /// Switches to the next proxy of the same type that isn't in `skip` (wrapping around); false when there is none.
+    private func nextStatic(_ cur: StaticProxy, skip: Set<String>) async -> Bool {
+        let s = store.settings()
+        let list = store.account(s.provider)?.proxies(cur.type) ?? []
+        guard !list.isEmpty else { return false }
+        let i = list.firstIndex { $0.id == cur.id } ?? -1
+        let n = list.count
+        guard let next = (1...n).map({ list[(i + $0 + n) % n] }).first(where: { $0.id != cur.id && !skip.contains($0.id) }) else { return false }
+        log.info("switching to \(cur.type.rawValue) proxy \(next.label)")
+        store.updateSettings(notify: false) { $0.proxyId = next.id }
+        await switchSession("")
+        return true
+    }
+
+    /// Asks the modem for a new IP through the proxy's change-IP link (direct, outside the tunnel); traffic stays
+    /// blocked until it's checked. Returns an error message, or nil.
+    private func requestMobileIp(_ st: StaticProxy) async -> String? {
+        await blockTraffic()
+        update { $0.phase = .ROTATING; $0.exitIp = nil; $0.report = nil; $0.message = "Asking the modem for a new IP…" }
+        guard let req = Providers.rotateRequest(st) else { return "no change-IP link" }
+        do {
+            let r = try await Bridge.fetch(req)
+            if let e = Providers.mobileProxyError(r.body) { throw UserError(e) }
+            guard r.ok else { throw UserError("HTTP \(r.status)") }
+            log.info("mobile IP change requested")
+            return nil
+        } catch {
+            log.warning("mobile IP change failed: \(error.localizedDescription)")
+            return error.localizedDescription
+        }
+    }
+
+    /// After the link: the modem reconnects to the carrier, give it time before checking. False if cancelled.
+    private func waitForModem(_ err: String?) async -> Bool {
+        try? await Task.sleep(nanoseconds: Self.mobileRotateWaitNs)
+        if Task.isCancelled {
+            // A newer check or a repair took over: don't leave "Getting a new IP…" behind.
+            update { st in if st.phase == .ROTATING { st.phase = .CONNECTED; st.message = nil } }
+            return false
+        }
+        let msg = err.map { e in "Couldn't change the mobile IP: \(e)" }
+        update { st in
+            if st.phase == .ROTATING { st.phase = .CONNECTED }
+            st.message = msg
+        }
+        return true
+    }
+
+    private static let mobileRotateWaitNs: UInt64 = 15_000_000_000
+
     func applyLocation() {
         guard status.isActive else { return }
+        // ISP / mobile have no location or session: a changed selection arrives as a settings change (rebuild).
+        guard store.settings().proxyType == .RESIDENTIAL else { return }
         Task {
             let s = store.settings()
             await switchSession(s.sessionId.isEmpty ? Presets.newSessionId() : s.sessionId)
@@ -838,11 +962,16 @@ final class TunnelController {
 
     /// Verifies the proxy works, then exit IP + reputation. Apps' traffic stays blocked until an IP passes
     /// (verdict below the rotate threshold). With auto-rotate on, keeps switching sticky sessions until one does.
-    private func launchCheck(force: Bool) {
+    /// `rotateFirst`: a mobile proxy whose change-IP link is called (and the modem waited for) before checking.
+    private func launchCheck(force: Bool, rotateFirst: StaticProxy? = nil) {
         checkTask?.cancel()
         lastCheckKick = Date()
         checkTask = Task { [weak self] in
             guard let self else { return }
+            if let st = rotateFirst {
+                let err = await self.requestMobileIp(st)
+                guard await self.waitForModem(err) else { return }
+            }
             await self.runCheck(force: force)
             if !Task.isCancelled { self.checkTask = nil }
         }
@@ -850,8 +979,11 @@ final class TunnelController {
 
     private func runCheck(force: Bool) async {
         var attempt = 0
+        // ISP proxies auto-rotate already tried in this check: each is tried once.
+        var tried = Set<String>()
         while !Task.isCancelled {
             guard upstreamUp, let p = profile else { return }
+            if let st = p.staticProxy { tried.insert(st.id) }
             update { $0.checking = true; $0.rotationAttempt = attempt }
             let latency: Int
             do {
@@ -900,9 +1032,35 @@ final class TunnelController {
                 return
             }
             await blockTraffic()
-            if !s.autoRotate || !p.sticky {
+            let st = p.staticProxy
+            let word = report.verdict.word
+            // ISP IPs are often listed as hosting, which counts as suspicious.
+            let hint = st?.type == .ISP && report.verdict == .SUSPICIOUS
+                ? " ISP IPs are often listed as hosting: to use it anyway, set “Accept an IP only if it is” to Not bad in Settings → IP reputation."
+                : ""
+            let mobileLink = st.map { $0.type == .MOBILE && Providers.rotateRequest($0) != nil } ?? false
+            // What the user can do: New IP needs a session, a change-IP link or another proxy of the type.
+            let others = st.map { x in (store.account(s.provider)?.proxies(x.type).count ?? 0) > 1 } ?? true
+            let todo = mobileLink || others ? "Tap New IP." : "Add another \(st?.type.shortLabel ?? "") proxy in Settings → Providers."
+            if s.ipLocked {
                 waitingForUser = true
-                update { $0.message = "IP is \(report.verdict.word) — traffic blocked. Tap New IP." }
+                log.info("exit IP \(report.ip) is \(word), IP is kept: blocked until the user acts")
+                update { $0.message = "IP is \(word) — traffic blocked. This IP is kept (no automatic change). \(todo)\(hint)" }
+                return
+            }
+            let canRotate: Bool
+            if let st {
+                canRotate = mobileLink || (store.account(s.provider)?.proxies(st.type) ?? []).contains { !tried.contains($0.id) }
+            } else {
+                canRotate = p.sticky
+            }
+            if !s.autoRotate || !canRotate {
+                waitingForUser = true
+                if let st, s.autoRotate, attempt > 0 {
+                    update { $0.message = "None of your \(st.type.shortLabel) proxies passed — traffic blocked.\(hint)" }
+                } else {
+                    update { $0.message = "IP is \(word) — traffic blocked. \(todo)\(hint)" }
+                }
                 return
             }
             // No limit: keep rotating until an IP passes. After the first quick tries, pace them (20 s).
@@ -913,7 +1071,18 @@ final class TunnelController {
                 if Task.isCancelled { return }
             }
             attempt += 1
-            await switchSession(Presets.newSessionId())
+            if let st {
+                if mobileLink {
+                    let err = await requestMobileIp(st)
+                    guard await waitForModem(err) else { return }
+                } else if !(await nextStatic(st, skip: tried)) {
+                    waitingForUser = true
+                    update { $0.message = "None of your \(st.type.shortLabel) proxies passed — traffic blocked.\(hint)" }
+                    return
+                }
+            } else {
+                await switchSession(Presets.newSessionId())
+            }
         }
     }
 
@@ -975,11 +1144,11 @@ final class TunnelController {
         }
     }
 
-    private func notify(_ text: String) {
+    private func notify(_ text: String, title: String = "IP reputation", id: String = "rotation") {
         let c = UNMutableNotificationContent()
-        c.title = "IP reputation"
+        c.title = title
         c.body = text
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "rotation", content: c, trigger: nil))
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
     }
 
     // MARK: app messages

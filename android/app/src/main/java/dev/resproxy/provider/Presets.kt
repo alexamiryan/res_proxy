@@ -3,6 +3,7 @@ package dev.resproxy.provider
 import dev.resproxy.data.Profile
 import dev.resproxy.data.Protocol
 import dev.resproxy.data.Provider
+import dev.resproxy.data.StaticProxy
 import java.security.SecureRandom
 
 /** Concrete upstream credentials after the provider's targeting/session syntax has been applied. */
@@ -100,14 +101,30 @@ object GenericPreset : ProviderPreset {
         Endpoint(hostOf(p), portOf(p), p.protocol, p.username.trim(), p.password)
 }
 
+/**
+ * ISP and mobile proxies: a fixed endpoint with its own login, used verbatim (no targeting, no sessions). The chosen
+ * protocol is used when the proxy offers it, otherwise the one it has.
+ */
+object StaticPreset {
+    fun build(st: StaticProxy, protocol: Protocol): Endpoint {
+        val (proto, port) = when {
+            protocol == Protocol.SOCKS5 && st.socksPort > 0 -> Protocol.SOCKS5 to st.socksPort
+            protocol == Protocol.HTTP && st.httpPort > 0 -> Protocol.HTTP to st.httpPort
+            st.socksPort > 0 -> Protocol.SOCKS5 to st.socksPort
+            else -> Protocol.HTTP to st.httpPort
+        }
+        return Endpoint(st.host.trim(), port, proto, st.username.trim(), st.password.trim())
+    }
+}
+
 object Presets {
     fun of(provider: Provider): ProviderPreset = when (provider) {
         Provider.IPROYAL -> IpRoyalPreset
         Provider.GEONODE -> GeonodePreset
-        Provider.GENERIC -> GenericPreset
+        Provider.GENERIC, Provider.MOBILEPROXY -> GenericPreset
     }
 
-    fun build(p: Profile): Endpoint = of(p.provider).build(p)
+    fun build(p: Profile): Endpoint = p.static?.let { StaticPreset.build(it, p.protocol) } ?: of(p.provider).build(p)
 
     private val rng = SecureRandom()
     private const val ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
