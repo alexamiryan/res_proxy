@@ -9,7 +9,7 @@ same commit (a commit hook checks for this, see the end of this file).
 ResProxy sends traffic through residential, static ISP and mobile proxies (IPRoyal, Geonode, mobileproxy.space, custom),
 optionally reaching the proxy through
 a WireGuard VPN first (imported `.conf` profiles or a Mullvad account). It checks the exit IP's reputation
-(Clean / Suspicious / Bad) and can rotate the IP until the result is acceptable. On Android it can also join the user's
+(Clean / Suspicious / Bad) and can rotate the IP until the result is acceptable. On Android and iOS it can also join the user's
 tailnet itself (Tailscale's tsnet), with the proxy on or off, so the Tailscale app isn't needed next to it. One repo, several platforms:
 
 | Folder | Platform |
@@ -23,7 +23,7 @@ tailnet itself (Tailscale's tsnet), with the proxy on or off, so the Tailscale a
 **Cross-platform rule:** anything in `shared/FORMAT.md` (backup format, settings fields and defaults, preset
 syntax, verdict rules) changes on every platform in the same commit, with the vectors regenerated. New settings
 fields get defaults and are added to Android's `Models.kt` even when only one platform uses them, so backups
-round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` and `tailnet` Android-only).
+round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-only).
 
 ## Providers and proxy types
 
@@ -120,6 +120,10 @@ tabs → Chrome proxy (PAC) → resproxy-helper 127.0.0.1 (token auth) → [Wire
 
 ```
 apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5 127.0.0.1 (gate) → [WireGuard netstack →] proxy
+                                                                   └ tailnet targets (before the gate) → tsnet Node.Dial → peer
+
+proxy off, tailnet on (tailnet-only tunnel): utun routes 100.64/10 + 198.18/15 + fd7a:115c:a1e0::/48 only,
+DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]; apps → utun → hev → relay (no upstream) → tsnet
 ```
 
 - The tunnel extension links `cmd/resproxy-helper` built with `GOOS=ios -buildmode=c-archive` (`bridge_ios.go`
@@ -132,7 +136,8 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 - Network settings are applied (traffic captured) before any upstream I/O; reapplying them keeps the same utun, so
   reconnects/repairs don't leak. Kill switch on also sets `includeAllNetworks` on the VPN configuration; LAN bypass
   sets `excludeLocalNetworks` plus excluded routes, and the relay connects private IPs / local names directly.
-- No UDP: the relay refuses UDP ASSOCIATE (apps fall back to TCP); DNS is hev's fake-IP (100.64/10) mapdns.
+- No UDP: the relay refuses UDP ASSOCIATE (apps fall back to TCP); DNS is hev's fake-IP mapdns (198.19/16, one /18
+  slice per hev start, see the gotcha).
 - hev keeps running across repairs, network switches, rotations and upstream settings changes, as on Android: the
   bridge's `start` replaces only the upstream (and WireGuard); the SOCKS front keeps its port, and `socks` with the
   same user/pass returns it (`startUpstream` reuses them while hev runs). While the upstream is down the front refuses
@@ -146,7 +151,27 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
   go direct (not through the VPN chain). No dead exit-node session switch on iOS.
 - The ISP / mobile / balances code (Dec 2026) was written on Windows without a Swift compiler: build it on the Mac and
   regenerate `backup-ios.txt` (`WRITE_VECTORS=1 swift test`) before relying on it.
-- Not on iOS: per-app split (needs MDM), proxy-only mode, site split. Their fields stay in settings for round trips.
+- Not on iOS: per-app split (needs MDM), proxy-only mode, site split, tailnet inbound (`acceptInbound`,
+  `loopbackPorts`: iOS apps rarely listen and are suspended in the background; peers' connections are refused, ping
+  answers). Their fields stay in settings for round trips.
+- **Tailnet** (`Tunnel/TailnetNode.swift`, `ResProxyCore/Tailnet.swift`, Go `cmd/resproxy-helper/tailnet_ios.go` +
+  `tailnet.go`, `internal/tailnet` with `NoSocks`): tsnet runs inside the packet tunnel (only the iOS build links
+  tailscale; the Chrome helper doesn't). The relay asks the tailnet router first (`tailnetRoute` in `serveSocks`),
+  before the fake-IP check, the gate, LAN and the upstream: 100.64/10, fd7a:115c:a1e0::/48, MagicDNS and bare peer
+  names go to `Node.Dial` (known peers only). Those connections live in `tailnetConns`: never closed by `closeConns`,
+  rotations, gate changes or `setUpstream`, counted apart (`tailnetUp/Down` in `status`, subtracted from usage).
+  Starting / enabled but not running: `tailnetDown` answers reply 4 (never the proxy). `TailnetNode` has its own lock,
+  debounced restarts on settings (1.5 s), the crash marker `tailnet_starting` in the App Group (cleared after 60 s or by
+  a node that ran; present at the next start = tailnet left off with a message), and publishes `tailnet.json`.
+  Proxy and tailnet are independent: `PacketTunnelProvider` starts `connectTailnetOnly` (phase `TAILNET_ONLY`, not
+  `isActive`) when the app passes `mode: tailnet` or the proxy is off with the tailnet on; Disconnect with the tailnet
+  on sends `proxyOff`, Connect from tailnet-only `proxyOn` (same tunnel, hev keeps running). **Deviation from
+  Android:** with the kill switch on, `includeAllNetworks` would send everything into a tunnel that routes only the
+  tailnet, so it is set only while the proxy is on (`saveManager(proxy:)`) and switching proxy on/off then restarts
+  the whole tunnel (the node restarts too). Secrets: auth key and node-state key (hex AES-256) in the shared Keychain,
+  node state encrypted in the App Group's `tailnet/`; `tailnet_joined` holds the name once it ran logged in (setup UI
+  until then); `clearTailnet()` on "Remove this phone". None of it in backups. App: `TailnetView.swift` (setup with auth
+  key or browser, joined view, Advanced) and the Home card; status comes with every `TunnelReply` (`tailnet`).
 
 ## Invariants (don't break these)
 
@@ -245,10 +270,11 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 
 | Path | What |
 |---|---|
-| `ResProxyCore/` | Swift package shared by app and tunnel: ports of `chrome/src/core` (Models, Presets, Backup, Reputation, Vpn = wg-quick + Mullvad, Locations) plus `Store` (App Group + Keychain; `balances.json` / `balance-alerts.json`, not in backups), `Providers` (capabilities, pasted lists, provider API parsing, balances, alerts, `ProviderClient`) and `Status` (TunnelStatus, app ↔ tunnel messages). `swift test` runs on macOS against `shared/test-vectors` |
+| `ResProxyCore/` | Swift package shared by app and tunnel: ports of `chrome/src/core` (Models, Presets, Backup, Reputation, Vpn = wg-quick + Mullvad, Locations) plus `Store` (App Group + Keychain; `balances.json` / `balance-alerts.json`, not in backups), `Providers` (capabilities, pasted lists, provider API parsing, balances, alerts, `ProviderClient`), `Status` (TunnelStatus, app ↔ tunnel messages) and `Tailnet` (status model, ranges, hostname, MagicDNS match domains, storage, `FakeIp` slices). `swift test` runs on macOS against `shared/test-vectors` |
 | `App/` | SwiftUI app: `AppModel` (NETunnelProviderManager, polling, actions, backup import, balances), Home, Settings pages, pickers (`ProxyPicker`, `IpPicker`, `ConfirmTwice` in `Pickers.swift`), `ProvidersView` (Providers page, per-provider page, proxy editor, paste sheet), `Pinger` (ICMP for the VPN list while disconnected). Screens follow Android's arrangement (power button home, location/VPN cards, settings hub with icon rows) in iOS style; `Theme.swift` has the shared colours (Android's status/verdict colours, brand green `#1E6B45`) and building blocks (`Card`, `PickerRow`, `SettingLabel`, `SwitchRow`, `NumberField`) |
 | `App/Assets.xcassets` | App icon (Android's launcher shield, rendered by `scripts/make-icon.swift`) and `AccentColor` |
-| `Tunnel/` | Packet tunnel: `PacketTunnelProvider`, `TunnelController`, `Native.swift` (Go bridge + hev wrappers), `TunFd.c` |
+| `Tunnel/` | Packet tunnel: `PacketTunnelProvider`, `TunnelController`, `TailnetNode` (tailnet node lifecycle, status poll, crash guard), `Native.swift` (Go bridge + hev wrappers), `TunFd.c` |
+| `App/TailnetView.swift` | Tailnet page (setup: auth key or browser sign-in, then "Add this iPhone"; joined: on/off, finish sign-in, expiry, devices, Advanced = name / coordination server, remove) and `TailnetHomeCard` |
 | `scripts/gen-project.py` | Writes `ResProxy.xcodeproj` (no XcodeGen). Re-run after adding/removing files; don't hand-edit the pbxproj. On Windows it writes CRLF (convert to LF) and stamps the version with the commit count |
 | `scripts/build-native.sh` | Builds `build/native/<sdk>/libhev.a` + `libresproxy.a` (Go) and headers; the tunnel target runs it as a build phase |
 
@@ -262,7 +288,7 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 - Install/launch on the phone: `xcrun devicectl device install app --device <udid> build/dd/Build/Products/Debug-iphoneos/ResProxy.app`.
   Logs: `xcrun devicectl device …` or Console.app, subsystem `dev.resproxy.tunnel`.
 - Packet tunnels don't run in the Simulator; test the VPN on a device. The UI does: Debug builds take launch env
-  `RP_DEMO=1` (sample account + connected status in memory, nothing saved), `RP_SCREEN=settings|vpn|protection|reputation|advanced|backup|account|vpnpicker|providers|proxypicker`
+  `RP_DEMO=1` (sample account + connected status in memory, nothing saved), `RP_SCREEN=settings|vpn|protection|reputation|advanced|backup|account|vpnpicker|providers|proxypicker|tailnet|tailnetsetup`
   and `RP_SCROLL=1` (Home scrolled to the bottom), e.g. `SIMCTL_CHILD_RP_DEMO=1 xcrun simctl launch <sim> dev.resproxy`,
   then `xcrun simctl io <sim> screenshot x.png`.
 - Tunnel log: Settings → Diagnostics (`diag.log` in the App Group, written by `TunnelController`'s `log`, also to the
@@ -387,7 +413,7 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
   relay failures. Auto-repair needs failures across ≥2 distinct hosts with no successes for 20 s. A relay connection
   where the app sent data and got nothing back counts as failed after 20 s (`NO_RESPONSE_MS`), not only when the app
   finally closes it (apps keep dead connections open for minutes).
-- **Restarting hev breaks apps while showing all green.** hev's fake-IP DNS table (Android 198.19/16, iOS 100.64/10, TTL 1 s) lives inside
+- **Restarting hev breaks apps while showing all green.** hev's fake-IP DNS table (198.19/16 on both, TTL 1 s) lives inside
   hev and starts over on every restart, handing out the same addresses again in a new order. Browsers cache answers
   for about a minute, so after a restart their cached addresses point nowhere or at a different site, while our probe
   and IP check (which don't use the TUN) pass. Repairs used to restart hev every time (network switches, VPN handshake,
@@ -396,6 +422,11 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 - **Android's fake-IP range is 198.19.0.0/16, not 100.64/10**: 100.64/10 is Tailscale's address range, and the relay
   used to refuse all of it as stale fake IPs. `HevConfig.FAKE_NET` and `LocalSocksServer.isFakeDnsIp` must agree.
   With LAN bypass, `Routes.v6` adds Tailscale's fd7a:115c:a1e0::/48 back (it sits inside the excluded fd00::/8).
+  iOS moved too (`fakeIPRange` in `socks.go`, `FakeIp` in `Tailnet.swift`; LAN bypass includes the fd7a route), and
+  goes further: hev only answers within its own net/mask, so each hev start takes the next /18 slice of 198.19/16
+  (`SharedStore.nextFakeIpSlice`, remembered across extension restarts). Addresses browsers cached before a restart
+  then fall outside the new slice and fail fast (reply 4) instead of hitting a different site: with one shared pool,
+  Safari showed TLS warnings on every site after reconnecting.
 - **tsnet in an app process**: tailscale's log setup panics without HOME/TMPDIR/`/var/lib` ("no safe place found to store
   log state"), so `tailnet.Start` sets `TS_LOGS_DIR` (and `TMPDIR` if unset) into the node's directory. Log upload is
   off (`envknob.SetNoLogsNoSupport`, `logtail.Disable`). Go's `net.Interfaces` fails for apps on Android 11+, so the app
@@ -456,7 +487,11 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
 ### iOS
 
 - Network extensions are killed above ~50 MB. `bridge_ios.go` caps the Go heap (`SetMemoryLimit` 24 MB); WireGuard
-  chaining runs a gVisor netstack in that budget.
+  chaining runs a gVisor netstack in that budget. With the tailnet too (proxy + Mullvad chain + tsnet, Dec 2026, iPhone
+  17 Pro Max) the extension sat at 16–17 MB idle, peak 26 MB under load. `TunnelController.memoryLoop` samples
+  `phys_footprint` every second and logs the peak with Go's `mem` stats every minute.
+- tsnet in the extension: `netns.SetDisableBindConnToInterface(true)` (`tailnet_ios.go`). Otherwise tailscale binds its
+  sockets to the "default route" interface, which is our own utun while the proxy runs, and loops into the tunnel.
 - `sys/kern_control.h` isn't in the iOS SDK: `TunFd.c` declares `ctl_info` / `sockaddr_ctl` / `CTLIOCGINFO` itself.
 - Turning on-demand off before `stopVPNTunnel()`, otherwise iOS reconnects right away (Connect automatically).
 - The tunnel and the app share no memory: every settings change goes through `SharedStore` + `Notify.post`.

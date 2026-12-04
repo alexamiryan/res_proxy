@@ -3,7 +3,8 @@
 
 import Foundation
 
-public enum Phase: String, Codable, Sendable { case DISCONNECTED, CONNECTING, CONNECTED, ROTATING, PROXY_DOWN, ERROR }
+/// TAILNET_ONLY: the proxy is off and the tunnel runs for the tailnet alone (only Tailscale's ranges are routed).
+public enum Phase: String, Codable, Sendable { case DISCONNECTED, CONNECTING, CONNECTED, ROTATING, PROXY_DOWN, ERROR, TAILNET_ONLY }
 
 public struct TunnelStatus: Codable, Equatable, Sendable {
     public var phase: Phase = .DISCONNECTED
@@ -34,7 +35,8 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
 
     public init(phase: Phase = .DISCONNECTED, message: String? = nil) { self.phase = phase; self.message = message }
 
-    public var isActive: Bool { phase != .DISCONNECTED && phase != .ERROR }
+    /// The proxy tunnel runs (connecting, up, down and retrying). Not in tailnet-only mode.
+    public var isActive: Bool { phase != .DISCONNECTED && phase != .ERROR && phase != .TAILNET_ONLY }
 }
 
 /// Messages from the app to the running tunnel (NETunnelProviderSession.sendProviderMessage), JSON-encoded.
@@ -50,6 +52,14 @@ public enum TunnelCommand: String, Codable, Sendable {
     case ping
     /// Settings were saved (also signalled with a Darwin notification).
     case settingsChanged
+    /// Remove this device from the tailnet (the node must run so the coordination server hears it) and forget it.
+    case tailnetLogout
+    /// The tailnet node's recent log (Diagnostics).
+    case tailnetLog
+    /// Turn the proxy off; the tunnel keeps running for the tailnet (tailnet-only) if that is on.
+    case proxyOff
+    /// Turn the proxy on in a tunnel that runs for the tailnet alone.
+    case proxyOn
 }
 
 public struct TunnelMessage: Codable, Sendable {
@@ -61,7 +71,12 @@ public struct TunnelMessage: Codable, Sendable {
 public struct TunnelReply: Codable, Sendable {
     public var status: TunnelStatus?
     public var pings: [String: Int]?
-    public init(status: TunnelStatus? = nil, pings: [String: Int]? = nil) { self.status = status; self.pings = pings }
+    public var tailnet: TailnetInfo?
+    /// tailnetLog's text, or tailnetLogout's error.
+    public var text: String?
+    public init(status: TunnelStatus? = nil, pings: [String: Int]? = nil, tailnet: TailnetInfo? = nil, text: String? = nil) {
+        self.status = status; self.pings = pings; self.tailnet = tailnet; self.text = text
+    }
 }
 
 /// Darwin notification names (no payload) between app and tunnel.

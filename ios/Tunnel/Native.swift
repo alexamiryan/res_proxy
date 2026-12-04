@@ -65,8 +65,11 @@ enum Bridge {
 }
 
 /// hev-socks5-tunnel running on the utun descriptor, sending every TCP connection to the relay's SOCKS5 port.
-/// Keep it running across upstream rebuilds: its fake-IP DNS table (100.64/10) lives inside it and starts over on
-/// every restart, so addresses apps still have cached would point nowhere or at a different site.
+/// Keep it running across upstream rebuilds: its fake-IP DNS table lives inside it and starts over on every restart.
+/// Each start takes the next slice of the fake-IP range (`FakeIp.slices`), so addresses apps still have cached from
+/// the previous run aren't in the new table: hev hands them to the relay as plain IPs, which refuses them at once
+/// (the app looks the name up again), instead of the new table sending them to whichever site now has that address
+/// (a TLS warning on every site for a minute after each reconnect).
 final class Hev {
     static let tunV4 = "198.18.0.1"
     static let tunV6 = "fc00::1"
@@ -84,7 +87,7 @@ final class Hev {
     /// YAML single-quoted scalar.
     static func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "''") + "'" }
 
-    static func config(port: Int, user: String, pass: String) -> String {
+    static func config(port: Int, user: String, pass: String, fakeNet: (String, String)) -> String {
         """
         tunnel:
           mtu: \(mtu)
@@ -99,9 +102,9 @@ final class Hev {
         mapdns:
           address: \(mapDns)
           port: 53
-          network: 100.64.0.0
-          netmask: 255.192.0.0
-          cache-size: 10000
+          network: \(fakeNet.0)
+          netmask: \(fakeNet.1)
+          cache-size: \(FakeIp.cacheSize)
         misc:
           task-stack-size: 81920
           connect-timeout: 10000
@@ -112,7 +115,8 @@ final class Hev {
 
     func start(fd: Int32, socksPort: Int, user: String, pass: String) {
         stop()
-        let cfg = Array(Hev.config(port: socksPort, user: user, pass: pass).utf8)
+        let slice = FakeIp.slices[SharedStore.shared.nextFakeIpSlice()]
+        let cfg = Array(Hev.config(port: socksPort, user: user, pass: pass, fakeNet: slice).utf8)
         running = true
         self.socksPort = socksPort
         let t = Thread { [weak self] in

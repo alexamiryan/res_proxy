@@ -86,7 +86,6 @@ type socksServer struct {
 // the same credentials it keeps its port (hev, configured with them, keeps running): only lanDirect is updated.
 func (s *state) startSocks(user, pass string, lanDirect bool) (int, error) {
 	s.mu.Lock()
-	running := s.ln != nil
 	old := s.socks
 	if old != nil && old.user == user && old.pass == pass {
 		old.lanDirect.Store(lanDirect)
@@ -95,9 +94,7 @@ func (s *state) startSocks(user, pass string, lanDirect bool) (int, error) {
 	}
 	s.socks = nil
 	s.mu.Unlock()
-	if !running {
-		return 0, errors.New("relay is not running")
-	}
+	// No upstream is fine (tailnet-only tunnel, or the proxy is being rebuilt): route() refuses proxy targets then.
 	if old != nil {
 		old.stop()
 	}
@@ -153,14 +150,7 @@ func socksReply(c net.Conn, code byte) {
 }
 
 func (s *state) serveSocks(ss *socksServer, c net.Conn) {
-	ss.conns.Store(c, struct{}{})
-	ss.accepted.Add(1)
-	ss.open.Add(1)
-	defer func() {
-		ss.open.Add(-1)
-		ss.conns.Delete(c)
-		c.Close()
-	}()
+	defer c.Close()
 	c.SetDeadline(time.Now().Add(20 * time.Second))
 	br := bufio.NewReader(c)
 	var hdr [2]byte
@@ -243,6 +233,19 @@ func (s *state) serveSocks(ss *socksServer, c net.Conn) {
 		socksReply(c, 7)
 		return
 	}
+	// Tailnet first: not internet (no gate, no exit IP, not proxy health or usage), and a bare MagicDNS name like
+	// `nas` would otherwise be a "local name".
+	if r := s.tailnetRoute(host); r != nil {
+		s.serveTailnet(c, br, r, host, int(port))
+		return
+	}
+	ss.conns.Store(c, struct{}{})
+	ss.accepted.Add(1)
+	ss.open.Add(1)
+	defer func() {
+		ss.open.Add(-1)
+		ss.conns.Delete(c)
+	}()
 	if isFakeIP(host) {
 		// Only hev hands these out; one it couldn't map back to a name (its table was reset, or the app cached the
 		// address past its TTL) is useless to any proxy.
@@ -294,7 +297,7 @@ func (s *state) serveSocks(ss *socksServer, c net.Conn) {
 
 var privatePrefixes = func() []netip.Prefix {
 	var out []netip.Prefix
-	for _, p := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10"} {
+	for _, p := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"} {
 		out = append(out, netip.MustParsePrefix(p))
 	}
 	return out
@@ -330,9 +333,11 @@ func isLocalName(h string) bool {
 	return false
 }
 
-var fakeIPRange = netip.MustParsePrefix("100.64.0.0/10")
+// fakeIPRange is hev's mapdns network (Hev.fakeNet in ios/Tunnel/Native.swift; they must agree). Not 100.64/10: that's
+// Tailscale's range.
+var fakeIPRange = netip.MustParsePrefix("198.19.0.0/16")
 
-// isFakeIP: an address from hev's fake-IP DNS range (100.64/10). hev normally sends the hostname instead.
+// isFakeIP: an address from hev's fake-IP DNS range. hev normally sends the hostname instead.
 func isFakeIP(host string) bool {
 	a, err := netip.ParseAddr(host)
 	return err == nil && fakeIPRange.Contains(a.Unmap())
@@ -340,7 +345,7 @@ func isFakeIP(host string) bool {
 
 func isLanTarget(host string) bool {
 	if a, err := netip.ParseAddr(host); err == nil {
-		// 100.64/10 is hev's fake-IP range; it only arrives as an address when mapping failed: not LAN.
+		// hev's fake-IP range only arrives as an address when mapping failed: not LAN.
 		if fakeIPRange.Contains(a.Unmap()) {
 			return false
 		}

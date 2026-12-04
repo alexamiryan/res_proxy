@@ -14,8 +14,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         Task { @MainActor in
             var done = false
-            await controller.connect { err in
+            let finish: (Error?) -> Void = { err in
                 if !done { done = true; completionHandler(err) }
+            }
+            // Proxy, or the tailnet alone (the app's choice, or what was on when iOS restarts the tunnel).
+            if controller.startMode(options) {
+                await controller.connectTailnetOnly(started: finish)
+            } else {
+                await controller.connect(started: finish)
             }
             if !done { done = true; completionHandler(nil) }
         }

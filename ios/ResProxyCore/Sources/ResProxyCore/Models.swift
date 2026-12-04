@@ -306,7 +306,8 @@ public struct SavedSession: Codable, Equatable, Sendable {
     public func expired(_ now: Int64) -> Bool { now >= createdAt + Int64(lifetimeMinutes - 1) * 60_000 }
 }
 
-/// Android's tailnet membership. Not used on iOS; kept so backups round-trip.
+/// Tailnet membership (Android and iOS). `acceptInbound` and `loopbackPorts` are Android-only (iOS has no inbound);
+/// they stay for backups to round-trip.
 public struct TailnetSettings: Codable, Equatable, Sendable {
     public var enabled = false
     public var hostname = ""

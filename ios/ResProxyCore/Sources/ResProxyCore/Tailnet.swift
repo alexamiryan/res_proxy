@@ -1,0 +1,247 @@
+// Tailnet membership: ResProxy's own Tailscale node runs in the packet tunnel (tsnet in the Go bridge, see
+// native/wgbridge/cmd/resproxy-helper/tailnet_ios.go), with the proxy on or off. Mirrors android/.../net/Tailnet.kt and
+// vpn/TailnetController.kt. This file is the platform-neutral part: status model, routing and DNS rules, storage.
+
+import Foundation
+
+/// The node's status as the Go bridge reports it (`tailnetStatus`).
+public struct TailnetStatus: Codable, Equatable, Sendable {
+    /// ipn.State: NoState, NeedsLogin, NeedsMachineAuth, Stopped, Starting, Running.
+    public var state = ""
+    public var authUrl = ""
+    public var ips: [String] = []
+    public var dnsName = ""
+    public var magicDnsSuffix = ""
+    /// Unix ms; 0 = never / unknown.
+    public var keyExpiry: Int64 = 0
+    public var peers: [TailnetPeer] = []
+    public var error = ""
+    public var inboundConns: Int64 = 0
+    public var outboundConns: Int64 = 0
+
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        state = c.v("state", "")
+        authUrl = c.v("authUrl", "")
+        ips = c.v("ips", [String]())
+        dnsName = c.v("dnsName", "")
+        magicDnsSuffix = c.v("magicDnsSuffix", "")
+        keyExpiry = c.v("keyExpiry", Int64(0))
+        peers = c.v("peers", [TailnetPeer]())
+        error = c.v("error", "")
+        inboundConns = c.v("inboundConns", Int64(0))
+        outboundConns = c.v("outboundConns", Int64(0))
+    }
+
+    public var running: Bool { state == "Running" }
+    public var needsLogin: Bool { state == "NeedsLogin" || state == "NeedsMachineAuth" }
+    /// This device's name to show: the first label of its MagicDNS name.
+    public var shortName: String { dnsName.split(separator: ".").first.map(String.init) ?? "" }
+    public var ipv4: String? { ips.first { !$0.contains(":") } ?? ips.first }
+}
+
+public struct TailnetPeer: Codable, Equatable, Sendable, Identifiable {
+    public var hostname = ""
+    public var dnsName = ""
+    public var ips: [String] = []
+    public var online = false
+    public var os = ""
+
+    public init(hostname: String = "", dnsName: String = "", ips: [String] = [], online: Bool = false, os: String = "") {
+        self.hostname = hostname; self.dnsName = dnsName; self.ips = ips; self.online = online; self.os = os
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        hostname = c.v("hostname", "")
+        dnsName = c.v("dnsName", "")
+        ips = c.v("ips", [String]())
+        online = c.v("online", false)
+        os = c.v("os", "")
+    }
+
+    public var id: String { dnsName.isEmpty ? hostname : dnsName }
+    /// The name to type on the phone: the first label of the MagicDNS name.
+    public var shortName: String {
+        let s = dnsName.split(separator: ".").first.map(String.init) ?? ""
+        return s.isEmpty ? hostname : s
+    }
+    public var ipv4: String? { ips.first { !$0.contains(":") } ?? ips.first }
+}
+
+/// What the app shows about the tailnet (from the tunnel's reply, or local state while the tunnel isn't running).
+public struct TailnetInfo: Codable, Equatable, Sendable {
+    public var enabled = false
+    /// The node runs (it may still need a login).
+    public var running = false
+    public var status: TailnetStatus?
+    public var error: String?
+
+    public init(enabled: Bool = false, running: Bool = false, status: TailnetStatus? = nil, error: String? = nil) {
+        self.enabled = enabled; self.running = running; self.status = status; self.error = error
+    }
+}
+
+public enum Tailnet {
+    /// Tailscale's DNS server address (inside 100.64/10).
+    public static let dnsServer = "100.100.100.100"
+    public static let v4Range = ("100.64.0.0", "255.192.0.0")
+    public static let v6Range = ("fd7a:115c:a1e0::", 48)
+    /// Tailscale's admin page for auth keys.
+    public static let keysUrl = "https://login.tailscale.com/admin/settings/keys"
+
+    /// An IP literal in Tailscale's ranges: 100.64.0.0/10 or fd7a:115c:a1e0::/48. Names need the node.
+    public static func inRange(_ host: String) -> Bool {
+        let h = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if let v4 = IPv4(h) { return v4.0 == 100 && (v4.1 & 0xc0) == 64 }
+        if let v6 = IPv6(h) { return v6.prefix(6).elementsEqual([0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0]) }
+        return false
+    }
+
+    /// `resproxy-iphone` / `resproxy-ipad`. Tailscale appends a number when the name is taken.
+    public static func defaultHostname(model: String) -> String {
+        let m = model.lowercased().replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return String(("resproxy-" + (m.isEmpty ? "iphone" : m)).prefix(63))
+    }
+
+    /// The hostname the node gets: the user's (cleaned up like Tailscale does) or the default.
+    public static func hostname(_ setting: String, model: String) -> String {
+        let h = setting.trimmingCharacters(in: .whitespaces).lowercased()
+            .replacingOccurrences(of: "[^a-z0-9-]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return h.isEmpty ? defaultHostname(model: model) : String(h.prefix(63))
+    }
+
+    /// Auth keys start with `tskey-` (`tskey-auth-…`). Empty = sign in with a browser.
+    public static func validAuthKey(_ key: String) -> Bool {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        return k.hasPrefix("tskey-") && k.count > 12 && !k.contains(" ")
+    }
+
+    /// DNS domains the tailnet-only tunnel answers (proxy off): the MagicDNS suffix and every device's short name,
+    /// so `nas` and `nas.tail1234.ts.net` resolve while everything else stays with the network's DNS.
+    public static func matchDomains(_ st: TailnetStatus?) -> [String] {
+        guard let st else { return [] }
+        var out: [String] = []
+        let suffix = st.magicDnsSuffix.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if !suffix.isEmpty { out.append(suffix) }
+        for name in st.peers.map(\.shortName) + [st.shortName] {
+            let n = name.lowercased()
+            if !n.isEmpty && !n.contains(".") && !out.contains(n) { out.append(n) }
+        }
+        return out
+    }
+
+    /// Sign-in expiry in days (nil: never / unknown); negative when expired.
+    public static func expiryDays(_ st: TailnetStatus, now: Int64 = nowMs()) -> Int? {
+        guard st.keyExpiry > 0 else { return nil }
+        return Int((Double(st.keyExpiry - now) / 86_400_000).rounded(.down))
+    }
+
+    // MARK: address parsing (no Network.framework: ResProxyCore also builds for macOS tests)
+
+    static func IPv4(_ s: String) -> (UInt8, UInt8, UInt8, UInt8)? {
+        let p = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard p.count == 4 else { return nil }
+        var b: [UInt8] = []
+        for x in p {
+            guard !x.isEmpty, x.count <= 3, x.allSatisfy(\.isNumber), let v = UInt8(x) else { return nil }
+            b.append(v)
+        }
+        return (b[0], b[1], b[2], b[3])
+    }
+
+    static func IPv6(_ s: String) -> [UInt8]? {
+        var addr = in6_addr()
+        let h = s.split(separator: "%").first.map(String.init) ?? s
+        guard h.contains(":"), inet_pton(AF_INET6, h, &addr) == 1 else { return nil }
+        let mapped = withUnsafeBytes(of: &addr) { Array($0) }
+        // ::ffff:a.b.c.d is IPv4.
+        if mapped.prefix(10).allSatisfy({ $0 == 0 }) && mapped[10] == 0xff && mapped[11] == 0xff { return nil }
+        return mapped
+    }
+}
+
+// MARK: storage (App Group + Keychain)
+
+extension SharedStore {
+    /// Auth key (`tskey-…`): used to log in without a browser; kept for re-login after expiry. Never in backups.
+    public func tailnetAuthKey() -> String { secret("tailnetAuthKey", String.self) ?? "" }
+    public func saveTailnetAuthKey(_ k: String) {
+        let t = k.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { deleteSecret("tailnetAuthKey") } else { setSecret("tailnetAuthKey", t) }
+        Notify.post(Notify.settingsChanged)
+    }
+
+    /// AES-256 key (hex) of the node state file; created on first use. Per install, never in backups.
+    public func tailnetStateKey() -> String {
+        if let k = secret("tailnetStateKey", String.self), k.count == 64 { return k }
+        var b = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, b.count, &b)
+        let k = b.map { String(format: "%02x", $0) }.joined()
+        setSecret("tailnetStateKey", k)
+        return k
+    }
+
+    /// tsnet's directory (encrypted node state `state.enc`, caches).
+    public var tailnetDir: URL { file("tailnet") }
+
+    /// This device's name in the tailnet once it has joined (ran logged in at least once), else nil: the Tailnet page
+    /// shows the setup until then. Local only, cleared on logout.
+    public func tailnetJoined() -> String? {
+        let s = (try? String(contentsOf: file("tailnet_joined"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s?.isEmpty == false ? s : nil
+    }
+    public func setTailnetJoined(_ name: String?) {
+        if let name {
+            try? Data(name.utf8).write(to: file("tailnet_joined"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } else {
+            try? FileManager.default.removeItem(at: file("tailnet_joined"))
+        }
+    }
+
+    /// Last tailnet state the tunnel wrote (the app reads it when the tunnel isn't answering).
+    public func lastTailnet() -> TailnetInfo? { readJSON("tailnet.json", TailnetInfo.self) }
+    public func saveTailnet(_ t: TailnetInfo) { writeJSON("tailnet.json", t) }
+
+    /// Forgets this device: node state, auth key, joined name. The tailnet is turned off.
+    public func clearTailnet() {
+        try? FileManager.default.removeItem(at: tailnetDir)
+        deleteSecret("tailnetAuthKey")
+        deleteSecret("tailnetStateKey")
+        setTailnetJoined(nil)
+        saveTailnet(TailnetInfo())
+        updateSettings { $0.tailnet.enabled = false }
+    }
+}
+
+// MARK: hev's fake-IP DNS
+
+/// hev's fake-IP pool: 198.19.0.0/16, never 100.64/10 (Tailscale's range). The relay's fakeIPRange (socks.go) covers
+/// all of it. hev takes one /18 slice per start, a different one each time (see `Hev` in Tunnel/Native.swift).
+public enum FakeIp {
+    public static let slices: [(String, String)] = (0..<4).map { ("198.19.\($0 * 64).0", "255.255.192.0") }
+    /// Names hev keeps mapped; must fit a slice (16 382 addresses).
+    public static let cacheSize = 10_000
+
+    public static func next(after last: Int?) -> Int { ((last ?? -1) + 1 + slices.count) % slices.count }
+
+    /// Whether `ip` is in `slice` (a.b.c.d inside network/netmask).
+    public static func contains(_ slice: Int, _ ip: String) -> Bool {
+        guard let a = Tailnet.IPv4(ip), let n = Tailnet.IPv4(slices[slice].0), let m = Tailnet.IPv4(slices[slice].1) else { return false }
+        return a.0 & m.0 == n.0 && a.1 & m.1 == n.1 && a.2 & m.2 == n.2 && a.3 & m.3 == n.3
+    }
+}
+
+extension SharedStore {
+    /// The slice for hev's next start (remembered in the App Group, so it changes across extension restarts too).
+    public func nextFakeIpSlice() -> Int {
+        let last = (try? String(contentsOf: file("hev_slice"), encoding: .utf8)).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let n = FakeIp.next(after: last.map { min(max($0, 0), FakeIp.slices.count - 1) })
+        try? Data("\(n)".utf8).write(to: file("hev_slice"), options: .atomic)
+        return n
+    }
+}

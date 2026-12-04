@@ -132,6 +132,9 @@ func errorCode(err error) string {
 	return ""
 }
 
+// extraCmds are commands only some builds have (the iOS tailnet, tailnet_ios.go).
+var extraCmds = map[string]func(*state, request) (map[string]any, error){}
+
 type server struct {
 	out   io.Writer
 	outMu sync.Mutex
@@ -297,6 +300,15 @@ func (s *server) dispatch(req request) (map[string]any, error) {
 	case "stop":
 		st.stopAll()
 		return nil, nil
+	case "mem":
+		// Go's side of the iOS extension's memory (killed above ~50 MB): heap in use, total from the OS.
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return map[string]any{"heapInuse": m.HeapInuse, "heapSys": m.HeapSys, "stackInuse": m.StackInuse,
+			"sys": m.Sys, "goroutines": runtime.NumGoroutine(), "numGC": m.NumGC}, nil
+	}
+	if h, ok := extraCmds[req.Cmd]; ok {
+		return h(st, req)
 	}
 	return nil, fmt.Errorf("unknown command %q", req.Cmd)
 }

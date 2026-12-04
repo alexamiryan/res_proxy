@@ -114,7 +114,7 @@ func TestSocksFrontAndGate(t *testing.T) {
 func TestLanTargets(t *testing.T) {
 	for host, want := range map[string]bool{
 		"192.168.1.10": true, "10.0.0.1": true, "fe80::1": true, "printer.local": true, "nas": true,
-		"8.8.8.8": false, "example.com": false, "127.0.0.1": false, "100.64.0.5": false,
+		"8.8.8.8": false, "example.com": false, "127.0.0.1": false, "100.64.0.5": false, "198.19.0.5": false,
 	} {
 		if got := isLanTarget(host); got != want {
 			t.Errorf("isLanTarget(%q) = %v, want %v", host, got, want)
@@ -197,8 +197,8 @@ func TestSocksFrontSurvivesUpstreamRestart(t *testing.T) {
 		t.Fatalf("after restart: code %d body %q", code, body)
 	}
 
-	// Fake IPs (hev's 100.64/10) are refused with "host unreachable" and counted.
-	if code := socksConnectIP(t, sp, "hev", "secret", [4]byte{100, 64, 0, 9}, 443); code != 4 {
+	// Fake IPs (hev's 198.19/16) are refused with "host unreachable" and counted.
+	if code := socksConnectIP(t, sp, "hev", "secret", [4]byte{198, 19, 0, 9}, 443); code != 4 {
 		t.Fatalf("fake IP: code %d, want 4", code)
 	}
 	st := s.status()

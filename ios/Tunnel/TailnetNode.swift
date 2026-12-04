@@ -1,0 +1,197 @@
+// This install's tailnet node, port of android/.../vpn/TailnetController.kt. It runs inside the packet tunnel while the
+// tailnet is turned on, whether the proxy is on or off. Its lifecycle is separate from the proxy's: repairs,
+// reconnects, rotations, switching the proxy on or off and the kill switch never touch it, and a tailnet problem never
+// fails the tunnel. The node itself is tsnet in the Go bridge (tailnet_ios.go); the relay asks it first for every app
+// connection.
+
+import Foundation
+import ResProxyCore
+import UIKit
+
+@MainActor
+final class TailnetNode {
+    let store = SharedStore.shared
+    private let lock = AsyncLock()
+    private(set) var info = TailnetInfo()
+    /// Called when what the tunnel depends on changed: enabled, running, MagicDNS suffix or device names (DNS settings).
+    var onChange: (() -> Void)?
+
+    /// What the node is (re)started from: a change restarts it.
+    private struct Spec: Equatable { var enabled: Bool; var hostname: String; var controlUrl: String; var authKey: String }
+    private var spec: Spec?
+    private var debounce: Task<Void, Never>?
+    private var pollTask: Task<Void, Never>?
+    private var settleTask: Task<Void, Never>?
+    private var crashChecked = false
+    private var lastLogged: String?
+    private var summaryAt = Date()
+
+    /// Exists while a node starts (and its first minute). A Go panic inside tsnet kills the whole extension, VPN
+    /// included; if the extension died with this file present, the next start leaves the tailnet off instead of
+    /// crashing again and again.
+    private var startingMarker: URL { store.dir.appendingPathComponent("tailnet_starting") }
+
+    var enabled: Bool { info.enabled }
+    var running: Bool { info.running }
+
+    /// Reads the settings now (the tunnel starts) and on every change.
+    func bind() {
+        Task { await apply(currentSpec()) }
+        if pollTask == nil { pollTask = Task { [weak self] in await self?.pollLoop() } }
+    }
+
+    /// Settings saved by the app: debounced (text fields save as you type; every spec change restarts the node).
+    func settingsChanged() {
+        let next = currentSpec()
+        guard next != spec else { return }
+        debounce?.cancel()
+        debounce = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            await self.apply(self.currentSpec())
+        }
+    }
+
+    /// The tunnel is stopping.
+    func unbind() async {
+        debounce?.cancel(); debounce = nil
+        pollTask?.cancel(); pollTask = nil
+        await lock.run { await stopLocked() }
+        spec = nil
+        info.running = false
+        info.status = nil
+        publish()
+    }
+
+    private func currentSpec() -> Spec {
+        let t = store.settings().tailnet
+        return Spec(enabled: t.enabled, hostname: Tailnet.hostname(t.hostname, model: UIDevice.current.model),
+                    controlUrl: t.controlUrl.trimmingCharacters(in: .whitespaces), authKey: store.tailnetAuthKey())
+    }
+
+    private func apply(_ next: Spec) async {
+        await lock.run {
+            guard next != spec else { return }
+            spec = next
+            await stopLocked()
+            info = TailnetInfo(enabled: next.enabled)
+            defer { publish(); onChange?() }
+            if !next.enabled {
+                // Turned off: a marker left from earlier is stale, and turning it on again should just try.
+                try? FileManager.default.removeItem(at: startingMarker)
+                crashChecked = true
+                return
+            }
+            if !crashChecked {
+                crashChecked = true
+                if FileManager.default.fileExists(atPath: startingMarker.path) {
+                    try? FileManager.default.removeItem(at: startingMarker)
+                    log.warning("tailnet: the tunnel ended while the tailnet was starting last time; leaving it off")
+                    info.error = "The VPN stopped unexpectedly while the tailnet was starting last time (out of memory or a crash), so the tailnet stays off. Turn it off and on to try again."
+                    return
+                }
+            }
+            try? FileManager.default.createDirectory(at: store.tailnetDir, withIntermediateDirectories: true)
+            try? Data("\(nowMs())".utf8).write(to: startingMarker)
+            do {
+                _ = try await Bridge.call("tailnetStart", [
+                    "dir": store.tailnetDir.path, "hostname": next.hostname, "authKey": next.authKey,
+                    "controlUrl": next.controlUrl, "stateKey": store.tailnetStateKey(),
+                ])
+                info.running = true
+                log.info("tailnet: started as \(next.hostname) (\(next.controlUrl.isEmpty ? "Tailscale" : next.controlUrl))")
+                settleTask?.cancel()
+                settleTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 60_000_000_000)
+                    guard let self, !Task.isCancelled else { return }
+                    try? FileManager.default.removeItem(at: self.startingMarker)
+                }
+                await refresh()
+            } catch {
+                try? FileManager.default.removeItem(at: startingMarker)
+                log.warning("tailnet: start failed: \(error.localizedDescription)")
+                info.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func stopLocked() async {
+        settleTask?.cancel(); settleTask = nil
+        if info.running {
+            // Only a node that ran clears the marker: one left by a crashed extension must survive until the check.
+            try? FileManager.default.removeItem(at: startingMarker)
+            // keepRoute: while the tailnet stays on, tailnet addresses keep failing fast instead of reaching the proxy.
+            _ = try? await Bridge.call("tailnetStop", ["keepRoute": spec?.enabled == true])
+            log.info("tailnet: stopped")
+        } else if spec?.enabled != true {
+            _ = try? await Bridge.call("tailnetStop", ["keepRoute": false])
+        }
+        info.running = false
+    }
+
+    /// Removes this device from the tailnet (the coordination server hears it while the node runs), turns the tailnet
+    /// off and forgets the node and the auth key. Returns an error message, or nil.
+    func logout() async -> String? {
+        let err: String? = await lock.run {
+            var e: String?
+            if info.running {
+                do { _ = try await Bridge.call("tailnetLogout") } catch { e = error.localizedDescription }
+                info.running = false
+                settleTask?.cancel(); settleTask = nil
+                try? FileManager.default.removeItem(at: startingMarker)
+            }
+            spec = Spec(enabled: false, hostname: "", controlUrl: "", authKey: "")
+            store.clearTailnet() // turns the tailnet off (the settings change then finds nothing to do)
+            info = TailnetInfo()
+            return e
+        }
+        log.info("tailnet: removed from the tailnet" + (err.map { " (\($0))" } ?? ""))
+        publish()
+        onChange?()
+        return err
+    }
+
+    /// Network switch: tell the node to re-check paths now.
+    func networkChanged() {
+        guard info.running else { return }
+        Task { _ = try? await Bridge.call("tailnetNetworkChanged") }
+    }
+
+    func recentLog() async -> String {
+        (try? await Bridge.call("tailnetLog"))?["text"] as? String ?? ""
+    }
+
+    private func pollLoop() async {
+        while !Task.isCancelled {
+            await refresh()
+            let fast = info.running && info.status?.running != true
+            try? await Task.sleep(nanoseconds: fast ? 1_500_000_000 : 5_000_000_000)
+        }
+    }
+
+    private func refresh() async {
+        guard info.running, let out = try? await Bridge.call("tailnetStatus"), out["running"] as? Bool == true,
+              let data = try? JSONSerialization.data(withJSONObject: out),
+              let st = try? JSONDecoder().decode(TailnetStatus.self, from: data) else { return }
+        let before = info.status
+        info.status = st
+        if st.running {
+            let name = st.shortName.isEmpty ? (st.ipv4 ?? "this iPhone") : st.shortName
+            if store.tailnetJoined() != name { store.setTailnetJoined(name) }
+        }
+        let word = st.state + (st.ipv4.map { " " + $0 } ?? "")
+        if word != lastLogged {
+            lastLogged = word
+            log.info("tailnet: \(word), \(st.peers.count) device(s)" + (st.error.isEmpty ? "" : "; \(st.error)"))
+        }
+        if Date().timeIntervalSince(summaryAt) > 15 * 60 {
+            summaryAt = Date()
+            log.info("tailnet: \(st.state), \(st.peers.filter(\.online).count)/\(st.peers.count) devices online, connections out \(st.outboundConns)")
+        }
+        if st != before { publish() }
+        // DNS of the tailnet-only tunnel follows the suffix and device names.
+        if before?.running != st.running || Tailnet.matchDomains(before) != Tailnet.matchDomains(st) { onChange?() }
+    }
+
+    private func publish() { store.saveTailnet(info) }
+}

@@ -46,6 +46,8 @@ final class TunnelController {
     let store = SharedStore.shared
     private let lock = AsyncLock()
     private let hev = Hev()
+    /// This install's tailnet node: its own lifecycle, never touched by repairs, rotations or the proxy turning off.
+    let tailnet = TailnetNode()
     /// Repair reasons starting with this restart hev; no other repair does.
     private static let engineReason = "tunnel engine"
 
@@ -91,8 +93,136 @@ final class TunnelController {
         let s = store.settings()
         killSwitch = s.killSwitch
         bypassLan = s.bypassLan
-        Notify.observe(Notify.settingsChanged) { [weak self] in self?.settingsChanged() }
+        Notify.observe(Notify.settingsChanged) { [weak self] in self?.settingsChanged(); self?.tailnet.settingsChanged() }
         Notify.observe(Notify.apiKeysChanged) { [weak self] in self?.apiKeysChanged() }
+        tailnet.onChange = { [weak self] in self?.tailnetChanged() }
+        tailnet.bind()
+        memoryTask = Task { [weak self] in await self?.memoryLoop() }
+    }
+
+    // MARK: tailnet-only mode (proxy off, tailnet on)
+
+    /// The tunnel runs for the tailnet alone: only Tailscale's ranges (and hev's fake-IP range, for tailnet names) are
+    /// routed into it, everything else goes direct, without the proxy. No upstream, gate, check or health loop.
+    private(set) var tailnetOnly = false
+    private var tailnetDnsKey: String?
+    private var memoryTask: Task<Void, Never>?
+
+    /// Which mode a start without an explicit choice (on-demand, iOS restarting the tunnel) brings back: the proxy if
+    /// the user had it on, else the tailnet alone if that is on, else the proxy (the user's VPN is on, so they want it).
+    func startMode(_ options: [String: NSObject]?) -> Bool {
+        if let m = options?["mode"] as? String { return m == "tailnet" }
+        let s = store.settings()
+        return !s.wasConnected && s.tailnet.enabled
+    }
+
+    /// Proxy off, tailnet on. Hev and the relay's SOCKS front run with no upstream; the relay sends tailnet targets to
+    /// the node and refuses everything else (nothing else is routed here).
+    func connectTailnetOnly(started: ((Error?) -> Void)? = nil) async {
+        await lock.run {
+            await teardown(keepTun: true)
+            store.updateSettings(notify: false) { $0.wasConnected = false }
+            guard store.settings().tailnet.enabled else {
+                return fail("The tailnet is off", started)
+            }
+            tailnetOnly = true
+            status = TunnelStatus(phase: .TAILNET_ONLY)
+            status.trafficBlocked = false
+            store.saveStatus(status)
+            log.info("connect: tailnet only (proxy off)")
+            do {
+                try await applyTailnetOnlySettings()
+            } catch {
+                tailnetOnly = false
+                return fail("Couldn't set up the VPN interface: \(error.localizedDescription)", started)
+            }
+            started?(nil)
+            startPathMonitor()
+            do {
+                if !hev.running { socksUser = randomId(16); socksPass = randomId(24) }
+                let socks = try await Bridge.call("socks", ["user": socksUser, "pass": socksPass, "lanDirect": false])
+                guard let port = socks["port"] as? Int else { throw UserError("Relay didn't start") }
+                if !(hev.running && hev.socksPort == port) {
+                    guard tunFd >= 0 else { throw UserError("Couldn't find the tunnel interface") }
+                    hev.start(fd: tunFd, socksPort: port, user: socksUser, pass: socksPass)
+                }
+            } catch {
+                log.warning("tailnet-only: \(error.localizedDescription)")
+                update { $0.message = "Tailnet: \(error.localizedDescription)" }
+            }
+        }
+    }
+
+    /// Routes and DNS of the tailnet-only tunnel. DNS: only the tailnet's MagicDNS suffix (and short names, through the
+    /// search domain) goes to hev's fake-IP DNS; the answer is a fake IP that hev maps back to the name, and the relay
+    /// sends it to the node. Every other name stays with the network's DNS.
+    private func applyTailnetOnlySettings() async throws {
+        let ns = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+        ns.mtu = NSNumber(value: Hev.mtu)
+        let v4 = NEIPv4Settings(addresses: [Hev.tunV4], subnetMasks: ["255.255.255.255"])
+        v4.includedRoutes = [NEIPv4Route(destinationAddress: Tailnet.v4Range.0, subnetMask: Tailnet.v4Range.1),
+                             NEIPv4Route(destinationAddress: "198.18.0.0", subnetMask: "255.254.0.0")]
+        let v6 = NEIPv6Settings(addresses: [Hev.tunV6], networkPrefixLengths: [128])
+        v6.includedRoutes = [Self.tailnetV6Route]
+        ns.ipv4Settings = v4
+        ns.ipv6Settings = v6
+        let domains = tailnetDnsDomains()
+        if !domains.isEmpty {
+            let dns = NEDNSSettings(servers: [Hev.mapDns])
+            dns.matchDomains = domains
+            dns.searchDomains = Array(domains.prefix(1))
+            ns.dnsSettings = dns
+        }
+        tailnetDnsKey = domains.joined(separator: ",")
+        try await provider.setTunnelNetworkSettings(ns)
+        settingsApplied = true
+        tunFd = rp_find_tun_fd()
+        if tunFd < 0 { throw UserError("Couldn't find the tunnel interface") }
+    }
+
+    /// The MagicDNS suffix (search domain too, so `nas` becomes `nas.<suffix>`), plus each device's short name so it
+    /// also resolves where search domains aren't applied.
+    private func tailnetDnsDomains() -> [String] { Tailnet.matchDomains(tailnet.info.status) }
+
+    /// The node started, stopped or its names changed.
+    private func tailnetChanged() {
+        guard tailnetOnly else { return }
+        if !tailnet.enabled {
+            // Proxy off and now the tailnet too: nothing left to run.
+            log.info("tailnet turned off with the proxy off: stopping")
+            Task { await self.lock.run { await self.teardown(keepTun: false) }; self.provider.cancelTunnelWithError(nil) }
+            return
+        }
+        guard tailnetDnsDomains().joined(separator: ",") != tailnetDnsKey else { return }
+        Task {
+            await lock.run {
+                guard tailnetOnly else { return }
+                // Same utun and fd: hev keeps running.
+                do { try await applyTailnetOnlySettings() } catch { log.warning("tailnet DNS: \(error.localizedDescription)") }
+            }
+        }
+    }
+
+    /// The user turned the proxy off: the tailnet keeps the tunnel up on its own, or the tunnel stops.
+    func proxyOff() async {
+        retryTask?.cancel(); retryTask = nil; retries = 0
+        store.updateSettings(notify: false) { $0.wasConnected = false }
+        if store.settings().tailnet.enabled {
+            await connectTailnetOnly()
+        } else {
+            await lock.run { await teardown(keepTun: false) }
+            provider.cancelTunnelWithError(nil)
+        }
+    }
+
+    /// Footprint every second (peak kept), a line every minute, in both modes.
+    private func memoryLoop() async {
+        var tick = 0
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            memoryPeak = max(memoryPeak, memoryFootprintMB())
+            tick += 1
+        }
     }
 
     // MARK: status
@@ -215,6 +345,7 @@ final class TunnelController {
             }
             let p = Profile(account: acc, settings: s)
             profile = p
+            tailnetOnly = false
             log.info("connect: \(displayName(p, s)), VPN \(s.chainEnabled ? s.vpnExit : "off"), kill switch \(s.killSwitch ? "on" : "off")\(s.ipLocked ? ", IP kept" : "")")
             builtWith = keys()
             status = TunnelStatus(phase: .CONNECTING)
@@ -252,9 +383,11 @@ final class TunnelController {
         launchCheck(force: false)
     }
 
+    /// The tunnel stops (the user, iOS): proxy and tailnet node both.
     func disconnect() async {
         retryTask?.cancel(); retryTask = nil; retries = 0
         await lock.run { await teardown(keepTun: false) }
+        await tailnet.unbind()
     }
 
     /// `capture: false` keeps the utun but routes nothing into it (no routes, no DNS): traffic goes direct. Only used
@@ -275,17 +408,19 @@ final class TunnelController {
         v4.includedRoutes = [NEIPv4Route.default()]
         v6.includedRoutes = [NEIPv6Route.default()]
         if bypassLan {
-            // LAN bypass: private, link-local and multicast ranges stay off the VPN. 100.64.0.0/10 stays routed:
-            // hev's fake-IP DNS uses it.
+            // LAN bypass: private, link-local and multicast ranges stay off the VPN. 198.18.0.0/15 (TUN, hev's fake-IP
+            // DNS) and 100.64.0.0/10 (tailnet devices) stay routed; Tailscale's IPv6 range sits inside the excluded
+            // fd00::/8, so it is routed explicitly.
             v4.excludedRoutes = [("10.0.0.0", "255.0.0.0"), ("172.16.0.0", "255.240.0.0"), ("192.168.0.0", "255.255.0.0"),
                                  ("169.254.0.0", "255.255.0.0"), ("224.0.0.0", "240.0.0.0"), ("255.255.255.255", "255.255.255.255")]
                 .map { NEIPv4Route(destinationAddress: $0.0, subnetMask: $0.1) }
             v6.excludedRoutes = [("fe80::", 10), ("fd00::", 8), ("ff00::", 8)]
                 .map { NEIPv6Route(destinationAddress: $0.0, networkPrefixLength: NSNumber(value: $0.1)) }
+            v6.includedRoutes = [NEIPv6Route.default(), Self.tailnetV6Route]
         }
         ns.ipv4Settings = v4
         ns.ipv6Settings = v6
-        // Fake-IP DNS: apps get 100.64/10 addresses, hev sends the hostname to the proxy. DNS can't leak.
+        // Fake-IP DNS: apps get 198.19/16 addresses, hev sends the hostname to the proxy. DNS can't leak.
         let dns = NEDNSSettings(servers: [Hev.mapDns])
         dns.matchDomains = [""]
         ns.dnsSettings = dns
@@ -293,6 +428,10 @@ final class TunnelController {
         settingsApplied = true
         tunFd = rp_find_tun_fd()
         if tunFd < 0 { throw UserError("Couldn't find the tunnel interface") }
+    }
+
+    static var tailnetV6Route: NEIPv6Route {
+        NEIPv6Route(destinationAddress: Tailnet.v6Range.0, networkPrefixLength: NSNumber(value: Tailnet.v6Range.1))
     }
 
     /// (Re)resolves the VPN to chain through (imported profile or a Mullvad server). Returns false if torn down.
@@ -470,6 +609,7 @@ final class TunnelController {
         builtWith = nil
         failedRepairs = 0
         hevBase = (0, 0); hevLast = (0, 0)
+        tailnetOnly = false
         if status.phase != .ERROR { status = TunnelStatus() }
         if !keepTun { store.saveStatus(status) }
     }
@@ -575,6 +715,8 @@ final class TunnelController {
                 // The first update just lists what's there; a different network after one, or after a loss, is a switch.
                 if !lastIfaces.isEmpty && (lost || ifaces.first != lastIfaces.first) {
                     log.info("network switched to \(ifaces.first ?? "?")")
+                    self.tailnet.networkChanged()
+                    if self.tailnetOnly { lost = false; lastIfaces = ifaces; return }
                     pending?.cancel()
                     pending = Task { try? await Task.sleep(nanoseconds: 2_000_000_000); if !Task.isCancelled { await self.repair("network changed", force: true) } }
                 }
@@ -646,15 +788,26 @@ final class TunnelController {
         return hevLast
     }
 
+    /// Bytes of tailnet connections relayed so far (down, up); (0, 0) without a tailnet.
+    private func tailnetBytes() async -> (Int64, Int64) {
+        guard tailnet.enabled, let st = try? await Bridge.call("status") else { return (0, 0) }
+        return (Int64(st["tailnetDown"] as? Int ?? 0), Int64(st["tailnetUp"] as? Int ?? 0))
+    }
+
     private func statsLoop(_ key: String) async {
         var last: (Int64, Int64) = (0, 0)
+        var lastTs: (Int64, Int64)?
         var saved: (Int64, Int64) = (0, 0)
         var tick = 0
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             if Task.isCancelled { break }
             let (down, up) = counters()
-            let dDown = max(0, down - last.0), dUp = max(0, up - last.1)
+            // hev counts tailnet connections too; they aren't proxy usage (the relay counts them apart).
+            let ts = await tailnetBytes()
+            let tsDown = lastTs.map { max(0, ts.0 - $0.0) } ?? 0, tsUp = lastTs.map { max(0, ts.1 - $0.1) } ?? 0
+            lastTs = ts
+            let dDown = max(0, down - last.0 - tsDown), dUp = max(0, up - last.1 - tsUp)
             last = (down, up)
             update { $0.downBps = dDown; $0.upBps = dUp; $0.sessionDown += dDown; $0.sessionUp += dUp }
             tick += 1
@@ -663,7 +816,6 @@ final class TunnelController {
                 saved = (status.sessionDown, status.sessionUp)
                 store.saveStatus(status)
             }
-            if tick % 60 == 1 { log.info("memory \(memoryFootprintMB()) MB, session ↓\(formatBytes(status.sessionDown)) ↑\(formatBytes(status.sessionUp))") }
         }
         store.addUsage(key, down: status.sessionDown - saved.0, up: status.sessionUp - saved.1)
     }
@@ -861,6 +1013,21 @@ final class TunnelController {
                 }
             }
         }
+    }
+
+    /// Highest footprint since the last memory line (sampled every second).
+    private var memoryPeak = 0
+
+    /// Footprint (jetsam's number, ~50 MB limit, with the peak since the last line) and Go's share of it.
+    private func logMemory() async {
+        var go = ""
+        if let m = try? await Bridge.call("mem") {
+            let mb = { (k: String) in String(format: "%.1f", Double(m[k] as? Int ?? 0) / 1_048_576) }
+            go = ", Go heap \(mb("heapInuse")) of \(mb("heapSys")) MB, stacks \(mb("stackInuse")) MB, sys \(mb("sys")) MB, \(m["goroutines"] as? Int ?? 0) goroutines"
+        }
+        let peak = memoryPeak
+        memoryPeak = 0
+        log.info("memory \(memoryFootprintMB()) MB (peak \(peak))\(go)\(tailnet.running ? ", tailnet on" : ""), session ↓\(formatBytes(status.sessionDown)) ↑\(formatBytes(status.sessionUp))")
     }
 
     // MARK: reputation check + auto-rotate
@@ -1161,8 +1328,14 @@ final class TunnelController {
         case .recheck: recheck()
         case .settingsChanged: settingsChanged()
         case .ping: return TunnelReply(status: status, pings: await Bridge.ping(msg.targets ?? []))
+        case .tailnetLogout: return TunnelReply(status: status, tailnet: tailnet.info, text: await tailnet.logout())
+        case .tailnetLog: return TunnelReply(status: status, tailnet: tailnet.info, text: await tailnet.recentLog())
+        case .proxyOff: await proxyOff()
+        case .proxyOn:
+            store.updateSettings(notify: false) { $0.wasConnected = true }
+            await connect()
         }
-        return TunnelReply(status: status)
+        return TunnelReply(status: status, tailnet: tailnet.info)
     }
 }
 

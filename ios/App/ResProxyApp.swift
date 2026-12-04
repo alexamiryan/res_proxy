@@ -44,6 +44,7 @@ struct RootView: View {
         case "providers": ProvidersView()
         case "proxypicker": ProxyPicker { _ in }
         case "vpnpicker": VpnPicker()
+        case "tailnet", "tailnetsetup": TailnetView()
         default: HomeView()
         }
         #else

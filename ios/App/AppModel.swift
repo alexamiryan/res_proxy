@@ -49,6 +49,10 @@ final class AppModel: ObservableObject {
     @Published var catalogs: [Provider: LocationCatalog] = [:]
     /// Providers' balances, keyed by provider name (App Group, shared with the tunnel; never in backups).
     @Published var balances: [String: Balance] = [:]
+    /// The tailnet node as the tunnel reports it (local state while the tunnel isn't running).
+    @Published var tailnet = TailnetInfo()
+    /// This iPhone's name in the tailnet once it has joined; nil shows the setup.
+    @Published var tailnetJoined: String?
 
     private var manager: NETunnelProviderManager?
     private var poller: Task<Void, Never>?
@@ -63,9 +67,19 @@ final class AppModel: ObservableObject {
         mullvad = store.mullvad()
         relays = store.cachedRelays()
         balances = store.balances()
+        tailnetJoined = store.tailnetJoined()
+        tailnet = TailnetInfo(enabled: settings.tailnet.enabled)
         for p in [Provider.IPROYAL, .GEONODE] { catalogs[p] = store.cachedCatalog(p) ?? Locations.builtIn() }
         #if DEBUG
         if ProcessInfo.processInfo.environment["RP_DEMO"] != nil { loadDemo(); return }
+        // Device tests: RP_TAILNET_CONTROL=http://<mac>:9911 turns the tailnet on with that coordination server
+        // (a throwaway tailnet, native/wgbridge/cmd/tailnettest), "tailscale" with Tailscale's, "off" turns it off.
+        if let ctl = ProcessInfo.processInfo.environment["RP_TAILNET_CONTROL"] {
+            settings = store.updateSettings {
+                $0.tailnet.enabled = ctl != "off"
+                if ctl != "off" { $0.tailnet.controlUrl = ctl == "tailscale" ? "" : ctl }
+            }
+        }
         #endif
         Task { await loadManager() }
     }
@@ -93,6 +107,23 @@ final class AppModel: ObservableObject {
         var bad = SourceResult(source: .IPQS, ok: false); bad.error = "insufficient credits"
         st.report = Reputation.aggregate(ip: "78.242.143.169", results: [geo, pc, bad, SourceResult(source: .DNSBL_SPAMCOP, ok: true)])
         status = st
+        // Tailnet: joined and connected, unless the setup screen is being shown.
+        if ProcessInfo.processInfo.environment["RP_SCREEN"] != "tailnetsetup" {
+            settings.tailnet.enabled = true
+            tailnetJoined = "resproxy-iphone"
+            var ts = TailnetStatus()
+            ts.state = "Running"; ts.ips = ["100.107.33.73", "fd7a:115c:a1e0::6231:214a"]
+            ts.dnsName = "resproxy-iphone.tail1234.ts.net"; ts.magicDnsSuffix = "tail1234.ts.net"
+            ts.keyExpiry = nowMs() + 172 * 86_400_000
+            ts.peers = [
+                TailnetPeer(hostname: "laptop", dnsName: "laptop.tail1234.ts.net", ips: ["100.64.25.74"], online: true, os: "macOS"),
+                TailnetPeer(hostname: "nas", dnsName: "nas.tail1234.ts.net", ips: ["100.72.199.11"], online: true, os: "linux"),
+                TailnetPeer(hostname: "pi", dnsName: "pi.tail1234.ts.net", ips: ["100.115.207.50"], online: true, os: "linux"),
+                TailnetPeer(hostname: "old-phone", dnsName: "old-phone.tail1234.ts.net", ips: ["100.110.85.60"], online: false, os: "android"),
+                TailnetPeer(hostname: "thinkpad", dnsName: "thinkpad.tail1234.ts.net", ips: ["100.65.96.45"], online: false, os: "windows"),
+            ]
+            tailnet = TailnetInfo(enabled: true, running: true, status: ts)
+        }
     }
     #endif
 
@@ -125,13 +156,14 @@ final class AppModel: ObservableObject {
 
     /// Creates or updates the VPN configuration from the current settings.
     @discardableResult
-    func saveManager(onDemand: Bool? = nil) async throws -> NETunnelProviderManager {
+    func saveManager(onDemand: Bool? = nil, proxy: Bool = true) async throws -> NETunnelProviderManager {
         let m = manager ?? NETunnelProviderManager()
         let proto = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         proto.providerBundleIdentifier = tunnelBundleId
         proto.serverAddress = "ResProxy"
-        // Kill switch: with includeAllNetworks iOS sends nothing outside the tunnel, even while it (re)connects.
-        proto.includeAllNetworks = settings.killSwitch
+        // Kill switch: with includeAllNetworks iOS sends nothing outside the tunnel, even while it (re)connects. Not for
+        // the tailnet alone (proxy off): everything but the tailnet goes direct there.
+        proto.includeAllNetworks = settings.killSwitch && proxy
         proto.excludeLocalNetworks = settings.bypassLan
         proto.disconnectOnSleep = false
         m.protocolConfiguration = proto
@@ -151,6 +183,13 @@ final class AppModel: ObservableObject {
 
     var isActive: Bool { [.connected, .connecting, .reasserting].contains(vpnState) }
 
+    /// The proxy (the home power button) is on: the tunnel runs in proxy mode.
+    var proxyActive: Bool { isActive && status.phase != .TAILNET_ONLY }
+    /// The tunnel runs for the tailnet alone.
+    var tailnetOnly: Bool { isActive && status.phase == .TAILNET_ONLY }
+
+    /// Turns the proxy on. In a tailnet-only tunnel: in place, or (kill switch, which lives on the VPN configuration) by
+    /// restarting it in proxy mode.
     func connect() async {
         error = nil
         guard account(settings.provider).ready(settings.proxyType) else {
@@ -160,8 +199,13 @@ final class AppModel: ObservableObject {
             return
         }
         do {
-            let m = try await saveManager(onDemand: settings.autoConnect)
-            try m.connection.startVPNTunnel()
+            if tailnetOnly && !settings.killSwitch {
+                _ = await send(TunnelMessage(.proxyOn))
+            } else {
+                if tailnetOnly { await stopAndWait() }
+                let m = try await saveManager(onDemand: settings.autoConnect, proxy: true)
+                try m.connection.startVPNTunnel(options: ["mode": "proxy" as NSString])
+            }
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
             startPolling()
         } catch {
@@ -169,15 +213,89 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Turns the proxy off. With the tailnet on, the tunnel keeps running for it alone.
     func disconnect() async {
         updateSettings { $0.wasConnected = false }
         guard let m = manager else { return }
+        if settings.tailnet.enabled && isActive {
+            if settings.killSwitch {
+                // includeAllNetworks would keep sending everything into a tunnel that routes only the tailnet.
+                await stopAndWait()
+                await startTailnetOnly()
+            } else {
+                _ = await send(TunnelMessage(.proxyOff))
+            }
+            return
+        }
         // On-demand would bring it right back.
         if m.isOnDemandEnabled {
             m.isOnDemandEnabled = false
             try? await m.saveToPreferences()
         }
         m.connection.stopVPNTunnel()
+    }
+
+    /// Stops the tunnel and waits (up to 5 s) until iOS reports it down, keeping on-demand from restarting it meanwhile.
+    private func stopAndWait() async {
+        guard let m = manager else { return }
+        if m.isOnDemandEnabled {
+            m.isOnDemandEnabled = false
+            try? await m.saveToPreferences()
+        }
+        m.connection.stopVPNTunnel()
+        for _ in 0..<50 where m.connection.status != .disconnected && m.connection.status != .invalid {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    private func startTailnetOnly() async {
+        do {
+            let m = try await saveManager(onDemand: settings.autoConnect, proxy: false)
+            try m.connection.startVPNTunnel(options: ["mode": "tailnet" as NSString])
+            startPolling()
+        } catch {
+            self.error = "Couldn't start the VPN: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: tailnet
+
+    /// The tailnet switch. With the proxy off this starts / stops the tunnel; with the proxy on the running tunnel
+    /// starts / stops its node and the proxy is untouched.
+    func setTailnetEnabled(_ on: Bool) async {
+        updateSettings { $0.tailnet.enabled = on }
+        tailnet.enabled = on
+        if on && !isActive {
+            await startTailnetOnly()
+        } else if !on && tailnetOnly {
+            await stopAndWait()
+        }
+    }
+
+    /// Joins with an auth key (saved for re-login after expiry) or, with an empty key, by signing in in a browser.
+    func joinTailnet(authKey: String) async {
+        store.saveTailnetAuthKey(authKey)
+        await setTailnetEnabled(true)
+    }
+
+    /// Removes this iPhone from the tailnet and forgets it. Returns an error message, or nil.
+    func leaveTailnet() async -> String? {
+        var err: String?
+        if isActive, let r = await send(TunnelMessage(.tailnetLogout)) {
+            err = r.text
+        } else {
+            // No running node: only the local state goes; the device stays listed in the admin console until removed there.
+            store.clearTailnet()
+        }
+        settings = store.settings()
+        tailnetJoined = nil
+        tailnet = TailnetInfo()
+        if tailnetOnly { await stopAndWait() }
+        return err
+    }
+
+    func tailnetLog() async -> String {
+        await send(TunnelMessage(.tailnetLog))?.text ?? ""
     }
 
     // MARK: tunnel messages
@@ -209,7 +327,7 @@ final class AppModel: ObservableObject {
         let fm = FileManager.default
         let dst = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("diag")
         try? fm.createDirectory(at: dst, withIntermediateDirectories: true)
-        for name in ["diag.log", "status.json", "settings.json"] {
+        for name in ["diag.log", "status.json", "settings.json", "tailnet.json"] {
             let to = dst.appendingPathComponent(name)
             try? fm.removeItem(at: to)
             try? fm.copyItem(at: store.dir.appendingPathComponent(name), to: to)
@@ -227,7 +345,12 @@ final class AppModel: ObservableObject {
                 // The tunnel switched proxy on its own (ISP auto-rotate, New IP): pick up its settings.
                 if s.profileId != status.profileId && status.profileId != nil { settings = store.settings() }
                 status = s
+                if let t = r.tailnet, t != tailnet { tailnet = t }
+                let joined = store.tailnetJoined()
+                if joined != tailnetJoined { tailnetJoined = joined }
             } else if !isActive {
+                let t = TailnetInfo(enabled: settings.tailnet.enabled, error: store.lastTailnet()?.error)
+                if t != tailnet { tailnet = t }
                 // Show why it stopped (e.g. an error the tunnel saved), otherwise disconnected.
                 let last = store.lastStatus()
                 status = last?.phase == .ERROR ? last! : TunnelStatus()
@@ -259,7 +382,8 @@ final class AppModel: ObservableObject {
         // tunnel, so only when one of those changed.
         if manager != nil && (before.killSwitch != settings.killSwitch || before.bypassLan != settings.bypassLan || before.autoConnect != settings.autoConnect) {
             let onDemand = settings.autoConnect && isActive
-            Task { try? await saveManager(onDemand: onDemand) }
+            let proxy = !tailnetOnly
+            Task { try? await saveManager(onDemand: onDemand, proxy: proxy) }
         }
     }
 
@@ -476,6 +600,7 @@ final class AppModel: ObservableObject {
         vpnProfiles = store.vpnProfiles()
         mullvad = store.mullvad()
         balances = store.balances()
+        tailnetJoined = store.tailnetJoined()
     }
 
     // MARK: latency (VPN list sorting)

@@ -26,6 +26,8 @@ type state struct {
 	wg       *wgTunnel
 	socks    *socksServer // iOS: the relay hev talks to
 	gate     *gate        // iOS: closed until the exit IP passed the check; the Chrome helper keeps it open
+	tailnet  tailnetRouter // iOS: asked first for every SOCKS connection; nil = no tailnet
+	ts       tailnetConns
 
 	conns   sync.Map // net.Conn → struct{}
 	down    atomic.Int64
@@ -142,6 +144,7 @@ func (s *state) stopAll() {
 	if ss != nil {
 		ss.stop()
 	}
+	s.ts.closeAll()
 	s.stopUpstream()
 }
 
@@ -217,6 +220,9 @@ func (s *state) status() map[string]any {
 	s.failMu.Unlock()
 	out["failedHosts"] = len(hosts)
 	out["gateOpen"] = s.gate.isOpen()
+	// Tailnet bytes are in hev's totals but aren't proxy usage: the tunnel subtracts them.
+	out["tailnetUp"] = s.ts.up.Load()
+	out["tailnetDown"] = s.ts.down.Load()
 	s.mu.Lock()
 	wg, ss := s.wg, s.socks
 	s.mu.Unlock()
@@ -375,16 +381,19 @@ func (s *state) forward(c net.Conn, req *http.Request) {
 	io.Copy(&countWriter{w: c, n: &s.down}, up)
 }
 
-func (s *state) pipe(c net.Conn, br *bufio.Reader, up net.Conn) {
+func (s *state) pipe(c net.Conn, br *bufio.Reader, up net.Conn) { pipeCounted(c, br, up, &s.up, &s.down) }
+
+// pipeCounted copies both ways, counting the client's upload in upN and its download in downN as the bytes flow
+// (tunnels stay open for minutes), not when they close.
+func pipeCounted(c net.Conn, br *bufio.Reader, up net.Conn, upN, downN *atomic.Int64) {
 	done := make(chan struct{}, 2)
-	// Counted as the bytes flow (tunnels stay open for minutes), not when they close.
 	go func() {
-		io.Copy(&countWriter{w: up, n: &s.up}, br)
+		io.Copy(&countWriter{w: up, n: upN}, br)
 		closeWrite(up)
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(&countWriter{w: c, n: &s.down}, up)
+		io.Copy(&countWriter{w: c, n: downN}, up)
 		closeWrite(c)
 		done <- struct{}{}
 	}()

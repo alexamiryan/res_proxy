@@ -19,6 +19,9 @@ struct SettingsView: View {
             }
             Section {
                 NavigationLink { VpnSettingsView() } label: { SettingLabel(title: "VPN", subtitle: vpnSummary, icon: "lock.shield.fill") }
+                NavigationLink { TailnetView() } label: {
+                    SettingLabel(title: "Tailnet", subtitle: tailnetSummary(model), icon: "point.3.connected.trianglepath.dotted")
+                }
                 NavigationLink { ProtectionView() } label: {
                     SettingLabel(title: "Protection", subtitle: (s.killSwitch ? "Kill switch on" : "Kill switch off") + (s.bypassLan ? " · LAN bypassed" : ""), icon: "shield.fill")
                 }

@@ -54,6 +54,8 @@ type Config struct {
 	LoopbackPorts []int
 	// Logf receives tsnet's backend log (verbose). Nil = discard.
 	Logf func(format string, args ...any)
+	// NoSocks skips the outbound SOCKS5 front: the caller is in the same process and uses [Node.Dial] (iOS).
+	NoSocks bool
 	// ephemeral registers an ephemeral node (tests).
 	ephemeral bool
 }
@@ -170,6 +172,10 @@ func Start(cfg Config) (*Node, error) {
 		srv.Close()
 		return nil, err
 	}
+	if cfg.NoSocks {
+		go n.poll()
+		return n, nil
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		n.Close()
@@ -191,9 +197,18 @@ func Start(cfg Config) (*Node, error) {
 // SocksUser is the SOCKS5 username of the outbound front.
 const SocksUser = "tailnet"
 
-// Socks returns the outbound SOCKS5 front's port and password.
+// Socks returns the outbound SOCKS5 front's port and password (0 with [Config.NoSocks]).
 func (n *Node) Socks() (int, string) {
+	if n.socks == nil {
+		return 0, ""
+	}
 	return n.socks.Addr().(*net.TCPAddr).Port, n.socksPass
+}
+
+// Dial connects to a tailnet device (peer or this node) by tailnet IP, MagicDNS name or short name; anything else is
+// refused. Used in-process instead of the SOCKS5 front.
+func (n *Node) Dial(ctx context.Context, host string, port int) (net.Conn, error) {
+	return n.dialPeer(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 }
 
 // Close stops the node (it stays registered in the tailnet).

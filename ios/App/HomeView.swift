@@ -28,7 +28,8 @@ struct HomeView: View {
         default: return st.phase
         }
     }
-    private var active: Bool { phase != .DISCONNECTED && phase != .ERROR }
+    /// The proxy is on (the tunnel may also run for the tailnet alone: TAILNET_ONLY, power button off).
+    private var active: Bool { phase != .DISCONNECTED && phase != .ERROR && phase != .TAILNET_ONLY }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -47,11 +48,13 @@ struct HomeView: View {
 
                 if !model.hasAccount {
                     WelcomeCard { open(account: $0) }
+                    TailnetHomeCard().padding(.top, 12)
                 } else {
                     VStack(spacing: 12) {
                         proxyCard
                         if s.proxyType == .RESIDENTIAL { locationCard } else { ipCard }
                         vpnCard
+                        TailnetHomeCard()
                         if active {
                             ConnectionCard(status: st)
                             ReputationCard(status: st)
@@ -113,13 +116,14 @@ struct HomeView: View {
         case .CONNECTED: return st.trafficBlocked ? Brand.pending : Brand.connected
         case .CONNECTING, .ROTATING: return Brand.pending
         case .PROXY_DOWN, .ERROR: return Brand.down
-        case .DISCONNECTED: return Brand.idle
+        case .DISCONNECTED, .TAILNET_ONLY: return Brand.idle
         }
     }
 
     private var phaseLabel: String {
         switch phase {
         case .DISCONNECTED: return "Not connected"
+        case .TAILNET_ONLY: return "Proxy off · tailnet on"
         case .CONNECTING: return "Connecting…"
         case .CONNECTED: return !st.trafficBlocked ? "Connected" : st.checking ? "Checking IP · traffic blocked" : "Traffic blocked"
         case .ROTATING: return "Getting a new IP…"

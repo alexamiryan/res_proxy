@@ -1,0 +1,211 @@
+//go:build ios
+
+package main
+
+// The iOS tunnel's tailnet node (tsnet via internal/tailnet), the counterpart of Android's tailnet.go JNI surface.
+// Only the iOS build links tailscale; the Chrome helper stays small. Commands (ResProxyCall):
+//
+//	tailnetStart {dir, hostname, authKey, controlUrl, stateKey}  start (or restart) the node
+//	tailnetStop {keepRoute}  stop it; keepRoute: the tailnet stays on, so tailnet addresses keep failing fast
+//	tailnetLogout            remove this device from the tailnet and stop
+//	tailnetStatus            {running, state, authUrl, ips, dnsName, magicDnsSuffix, keyExpiry, peers, error, …}
+//	tailnetLookup {name}     DNS for the tailnet-only tunnel: {match, ips}
+//	tailnetIsHost {host}     {match}
+//	tailnetNetworkChanged    re-check interfaces and paths now (network switch)
+//	tailnetLog               the node's last log lines (diagnostics)
+//
+// No inbound: iOS apps rarely listen and are suspended in the background, so peers' connections to this device are
+// refused (the node still answers ping).
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"resproxy/wgbridge/internal/tailnet"
+	"tailscale.com/net/netns"
+)
+
+// tsLife serialises start / stop / logout; tsMu only guards the pointer, so the relay's per-connection lookups never
+// wait for a node starting or logging out.
+var (
+	tsLife sync.Mutex
+	tsMu   sync.Mutex
+	tsNode *tailnet.Node
+)
+
+func currentNode() *tailnet.Node {
+	tsMu.Lock()
+	defer tsMu.Unlock()
+	return tsNode
+}
+
+func takeNode() *tailnet.Node {
+	tsMu.Lock()
+	defer tsMu.Unlock()
+	n := tsNode
+	tsNode = nil
+	return n
+}
+
+type nodeRouter struct{ n *tailnet.Node }
+
+func (r nodeRouter) matches(host string) bool { return r.n.IsTailnetHost(host) }
+
+func (r nodeRouter) dial(ctx context.Context, host string, port int) (net.Conn, error) {
+	c, err := r.n.Dial(ctx, host, port)
+	if err != nil {
+		return nil, &refusedError{err.Error()}
+	}
+	return c, nil
+}
+
+// tsLog keeps the node's last lines for Settings → Diagnostics (tsnet is chatty; nothing leaves the device).
+var tsLog = &ringLog{max: 300}
+
+type ringLog struct {
+	mu    sync.Mutex
+	lines []string
+	max   int
+}
+
+func (r *ringLog) logf(format string, args ...any) {
+	line := time.Now().Format("15:04:05 ") + strings.TrimRight(fmt.Sprintf(format, args...), "\n")
+	if len(line) > 400 {
+		line = line[:400]
+	}
+	r.mu.Lock()
+	r.lines = append(r.lines, line)
+	if len(r.lines) > r.max {
+		r.lines = append([]string(nil), r.lines[len(r.lines)-r.max/2:]...)
+	}
+	r.mu.Unlock()
+}
+
+func (r *ringLog) text() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.Join(r.lines, "\n")
+}
+
+func init() {
+	// The extension's own sockets never go through its tunnel. Binding them to the "default route" interface could
+	// pick the tunnel's own utun (it is the default route while the proxy runs) and loop tailnet traffic into it.
+	netns.SetDisableBindConnToInterface(tsLog.logf, true)
+
+	extraCmds["tailnetStart"] = func(st *state, req request) (map[string]any, error) {
+		var a struct {
+			Dir        string `json:"dir"`
+			Hostname   string `json:"hostname"`
+			AuthKey    string `json:"authKey"`
+			ControlURL string `json:"controlUrl"`
+			StateKey   string `json:"stateKey"`
+		}
+		if err := json.Unmarshal(req.Raw, &a); err != nil {
+			return nil, err
+		}
+		key, err := hex.DecodeString(a.StateKey)
+		if err != nil || len(key) != 32 {
+			return nil, errors.New("invalid state key")
+		}
+		tsLife.Lock()
+		defer tsLife.Unlock()
+		if old := takeNode(); old != nil {
+			old.Close()
+		}
+		// Until the new node runs, tailnet addresses fail fast instead of reaching the proxy.
+		st.setTailnet(tailnetDown{})
+		n, err := tailnet.Start(tailnet.Config{
+			Dir: a.Dir, Hostname: a.Hostname, AuthKey: a.AuthKey, ControlURL: a.ControlURL, StateKey: key,
+			NoSocks: true, Logf: tsLog.logf,
+		})
+		if err != nil {
+			return nil, err
+		}
+		tsMu.Lock()
+		tsNode = n
+		tsMu.Unlock()
+		st.setTailnet(nodeRouter{n})
+		return nil, nil
+	}
+	extraCmds["tailnetStop"] = func(st *state, req request) (map[string]any, error) {
+		var a struct {
+			KeepRoute bool `json:"keepRoute"`
+		}
+		json.Unmarshal(req.Raw, &a)
+		tsLife.Lock()
+		defer tsLife.Unlock()
+		if a.KeepRoute {
+			st.setTailnet(tailnetDown{})
+		} else {
+			st.setTailnet(nil)
+		}
+		st.ts.closeAll()
+		if n := takeNode(); n != nil {
+			n.Close()
+		}
+		return nil, nil
+	}
+	extraCmds["tailnetLogout"] = func(st *state, req request) (map[string]any, error) {
+		tsLife.Lock()
+		defer tsLife.Unlock()
+		st.setTailnet(nil)
+		st.ts.closeAll()
+		n := takeNode()
+		if n == nil {
+			return nil, errors.New("tailnet is not running")
+		}
+		return nil, n.Logout()
+	}
+	extraCmds["tailnetStatus"] = func(st *state, req request) (map[string]any, error) {
+		n := currentNode()
+		if n == nil {
+			return map[string]any{"running": false}, nil
+		}
+		b, _ := json.Marshal(n.Status())
+		out := map[string]any{}
+		json.Unmarshal(b, &out)
+		out["running"] = true
+		out["up"] = st.ts.up.Load()
+		out["down"] = st.ts.down.Load()
+		return out, nil
+	}
+	extraCmds["tailnetLookup"] = func(st *state, req request) (map[string]any, error) {
+		var a struct {
+			Name string `json:"name"`
+		}
+		json.Unmarshal(req.Raw, &a)
+		n := currentNode()
+		if n == nil {
+			return map[string]any{"match": false}, nil
+		}
+		ips, ok := n.Lookup(a.Name)
+		out := []string{}
+		for _, ip := range ips {
+			out = append(out, ip.String())
+		}
+		return map[string]any{"match": ok, "ips": out}, nil
+	}
+	extraCmds["tailnetIsHost"] = func(st *state, req request) (map[string]any, error) {
+		var a struct {
+			Host string `json:"host"`
+		}
+		json.Unmarshal(req.Raw, &a)
+		return map[string]any{"match": st.tailnetRoute(a.Host) != nil}, nil
+	}
+	extraCmds["tailnetNetworkChanged"] = func(st *state, req request) (map[string]any, error) {
+		if n := currentNode(); n != nil {
+			n.NetworkChanged()
+		}
+		return nil, nil
+	}
+	extraCmds["tailnetLog"] = func(st *state, req request) (map[string]any, error) {
+		return map[string]any{"text": tsLog.text()}, nil
+	}
+}
