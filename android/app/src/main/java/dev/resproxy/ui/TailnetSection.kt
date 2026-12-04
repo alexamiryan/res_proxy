@@ -14,11 +14,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -29,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,7 +53,6 @@ import dev.resproxy.vpn.Phase
 import dev.resproxy.vpn.TailnetController
 import dev.resproxy.vpn.TunnelController
 import dev.resproxy.vpn.TunnelState
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
@@ -57,17 +62,21 @@ fun tailnetSummary(s: TailnetSettings, st: TailnetStatus?): String = when {
     !s.enabled -> "Off"
     st == null -> "On · not running"
     st.running -> listOfNotNull(st.dnsName.substringBefore('.').ifEmpty { null }, st.ips.firstOrNull()).joinToString(" · ").ifEmpty { "Connected" }
-    st.needsLogin -> "Needs login"
+    st.needsLogin -> "Waiting for sign-in"
     else -> "Connecting…"
 }
 
-/** Home screen card: the tailnet's state, an on/off switch and, when needed, Log in. Tapping it opens Settings → Tailnet. */
+/**
+ * Home screen card: the tailnet's state, an on/off switch and, when needed, "Finish signing in". Tapping it opens
+ * Settings → Tailnet; so does the switch until the phone has been added (the setup is there).
+ */
 @Composable
 fun TailnetCard(s: TailnetSettings, onOpen: () -> Unit) {
     val ctx = LocalContext.current
     val c = ctx.container
     val scope = rememberCoroutineScope()
     val ui by c.tailnet.ui.collectAsState()
+    val joinedAs by c.tailnet.joined.collectAsState()
     val start = rememberTailnetStart()
     val st = ui.status
     Card(Modifier.fillMaxWidth()) {
@@ -77,19 +86,26 @@ fun TailnetCard(s: TailnetSettings, onOpen: () -> Unit) {
                     Text("Tailnet", style = MaterialTheme.typography.labelMedium)
                     val running = s.enabled && st != null && st.running
                     val title = when {
+                        joinedAs == null && !s.enabled -> "Not set up"
                         ui.error != null && s.enabled -> "Couldn't start"
                         running -> st!!.dnsName.substringBefore('.').ifEmpty { "Connected" }
+                        s.enabled && st != null && st.needsLogin -> "Waiting for sign-in"
                         else -> tailnetSummary(s, st)
                     }
                     Text(title, style = MaterialTheme.typography.titleMedium)
-                    if (running && st!!.ips.isNotEmpty()) {
-                        Text(st.ips.first(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val line = when {
+                        joinedAs == null && !s.enabled -> "Tap to add this phone to your Tailscale network"
+                        running && st!!.ips.isNotEmpty() -> st.ips.first()
+                        else -> null
                     }
+                    line?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
-                Switch(s.enabled, { v -> scope.launch { setTailnetEnabled(c, v, start) } })
+                Switch(s.enabled, { v ->
+                    if (v && joinedAs == null) onOpen() else scope.launch { setTailnetEnabled(c, v, start) }
+                })
             }
             if (s.enabled && st != null && st.needsLogin && st.authUrl.isNotEmpty()) {
-                Button(onClick = { openLogin(ctx, st.authUrl) }, modifier = Modifier.padding(bottom = 8.dp)) { Text("Log in") }
+                Button(onClick = { openLogin(ctx, st.authUrl) }, modifier = Modifier.padding(bottom = 8.dp)) { Text("Finish signing in") }
             }
         }
     }
@@ -114,9 +130,100 @@ private fun openLogin(ctx: Context, url: String) {
     runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 }
 
-/** Settings → Tailnet: this phone as a device in the user's tailnet, without the Tailscale app. */
+/** Settings → Tailnet: setup (auth key or browser sign-in) until this phone has joined, then its state and options. */
 @Composable
 fun TailnetSettingsPage(s: AppSettings, update: ((AppSettings) -> AppSettings) -> Unit) {
+    val c = LocalContext.current.container
+    val joinedAs by c.tailnet.joined.collectAsState()
+    if (joinedAs == null && !s.tailnet.enabled) TailnetSetup(s, update) else TailnetJoined(s, joinedAs, update)
+}
+
+private enum class SignIn { KEY, BROWSER }
+
+/** Not in a tailnet yet: pick how to add the phone, then "Add this phone". */
+@Composable
+private fun TailnetSetup(s: AppSettings, update: ((AppSettings) -> AppSettings) -> Unit) {
+    val c = LocalContext.current.container
+    val scope = rememberCoroutineScope()
+    val start = rememberTailnetStart()
+    var method by rememberSaveable { mutableStateOf(SignIn.KEY) }
+    var key by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) { if (key == null) key = c.tailnetSecrets.get().authKey }
+    val k = key.orEmpty().trim()
+    val keyLooksRight = k.startsWith("tskey-") && k.length > 12
+    val canAdd = method == SignIn.BROWSER || keyLooksRight
+
+    Hint(
+        "Add this phone to your Tailscale network. Apps on it then reach your other devices by name, whether the proxy " +
+            "is on or off. The Tailscale app isn't needed.",
+        Modifier.padding(horizontal = 16.dp),
+    )
+
+    SettingsGroup("How to add this phone") {
+        MethodRow(
+            "With an auth key", "Recommended. Nothing to sign in to on this phone.",
+            selected = method == SignIn.KEY,
+        ) { method = SignIn.KEY }
+        if (method == SignIn.KEY) {
+            Column(Modifier.padding(start = 56.dp, end = 16.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    key.orEmpty(), { key = it }, label = { Text("Auth key") }, placeholder = { Text("tskey-auth-…") },
+                    singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
+                    isError = k.isNotEmpty() && !keyLooksRight,
+                    supportingText = if (k.isNotEmpty() && !keyLooksRight) ({ Text("An auth key starts with tskey-") }) else null,
+                )
+                Hint(
+                    "Make one on a computer: Tailscale admin console → Settings → Keys → Generate auth key. Leave " +
+                        "\"Ephemeral\" off; turn \"Pre-approved\" on if your tailnet asks to approve new devices. The key " +
+                        "stays on this phone only and is used once.",
+                    Modifier,
+                )
+            }
+        }
+        GroupDivider()
+        MethodRow(
+            "Sign in with a browser", "Opens Tailscale's sign-in page (Google, Microsoft, GitHub, …) to approve this phone.",
+            selected = method == SignIn.BROWSER,
+        ) { method = SignIn.BROWSER }
+    }
+
+    Button(
+        onClick = {
+            scope.launch {
+                // The node uses a saved key whenever it needs to log in: the browser way must not leave one behind.
+                c.tailnetSecrets.setAuthKey(if (method == SignIn.KEY) k else "")
+                setTailnetEnabled(c, true, start)
+            }
+        },
+        enabled = canAdd,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+    ) { Text("Add this phone") }
+
+    AdvancedTailnet(s.tailnet, joined = false) { f -> update { it.copy(tailnet = f(it.tailnet)) } }
+
+    Hint(
+        "Android runs one VPN at a time: if the Tailscale app is on this phone, turn its VPN off.",
+        Modifier.padding(horizontal = 16.dp),
+    )
+}
+
+@Composable
+private fun MethodRow(title: String, subtitle: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 4.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected, onClick)
+        Column(Modifier.weight(1f).padding(end = 16.dp, top = 6.dp, bottom = 6.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/** Joined (or being added): on/off, state, devices, sharing, advanced, log out. */
+@Composable
+private fun TailnetJoined(s: AppSettings, joinedAs: String?, update: ((AppSettings) -> AppSettings) -> Unit) {
     val ctx = LocalContext.current
     val c = ctx.container
     val scope = rememberCoroutineScope()
@@ -127,134 +234,145 @@ fun TailnetSettingsPage(s: AppSettings, update: ((AppSettings) -> AppSettings) -
     var confirmLogout by remember { mutableStateOf(false) }
     var logoutError by remember { mutableStateOf<String?>(null) }
     val start = rememberTailnetStart()
+    val st = ui.status.takeIf { t.enabled }
+    val adding = joinedAs == null
 
     SettingsGroup {
-        SwitchRow("Join my tailnet", "This phone becomes a device in your Tailscale network, with the proxy on or off. No Tailscale app needed", t.enabled) { v ->
-            scope.launch { setTailnetEnabled(c, v, start) }
+        val (title, subtitle) = when {
+            !t.enabled -> "Off" to "In your tailnet as $joinedAs. Turn on to reach your devices."
+            ui.error != null -> "Couldn't start" to ui.error
+            st == null && (tunnel.phase == Phase.DISCONNECTED || tunnel.phase == Phase.ERROR) -> "Not running" to "Tap Start to connect."
+            st == null -> "Starting…" to null
+            st.running -> "Connected" to listOfNotNull(st.dnsName.substringBefore('.').ifEmpty { null }, st.ips.firstOrNull()).joinToString(" · ")
+            st.needsLogin && st.authUrl.isNotEmpty() -> "Waiting for sign-in" to "Finish signing in to Tailscale to add this phone."
+            st.needsLogin -> "Waiting for Tailscale" to (st.error.ifEmpty { null } ?: "Checking the auth key…")
+            else -> "Connecting…" to st.error.ifEmpty { null }
         }
-    }
-    Hint(
-        "Tailnet devices are reached directly. Everything else goes through the proxy while it's on, and directly while " +
-            "it's off. Android runs one VPN at a time, so turn off the Tailscale app's VPN on this phone.",
-        Modifier.padding(horizontal = 16.dp),
-    )
-
-    if (t.enabled) {
-        val st = ui.status
-        SettingsGroup("Status") {
-            when {
-                ui.error != null -> SettingRow("Couldn't start", ui.error)
-                (tunnel.phase == Phase.DISCONNECTED || tunnel.phase == Phase.ERROR) && st == null -> {
-                    SettingRow("Not running", "Start it to connect this phone to the tailnet")
-                    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { Button(onClick = start) { Text("Start") } }
-                }
-                st == null -> SettingRow("Starting…")
-                st.needsLogin -> {
-                    SettingRow("Log in to add this phone", "Approve it in your browser, or paste an auth key below")
-                    if (st.authUrl.isNotEmpty()) {
-                        Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                            Button(onClick = { openLogin(ctx, st.authUrl) }) { Text("Log in") }
-                        }
-                    }
-                }
-                st.running -> {
-                    SettingRow(st.dnsName.ifEmpty { "Connected" }, st.ips.joinToString(" · "))
-                    if (st.keyExpiry > 0) {
-                        GroupDivider()
-                        SettingRow("Key expires", DateFormat.getDateInstance().format(Date(st.keyExpiry)) + " · then log in again (or disable key expiry in the admin console)")
-                    }
-                }
-                else -> SettingRow("Connecting…", st.state)
-            }
-            if (st != null && st.error.isNotEmpty() && !st.running) Hint(st.error)
-            if (tunnel.phase == Phase.TAILNET_ONLY && tunnel.message != null) Hint(tunnel.message!!)
+        if (adding) {
+            SettingRow("Adding this phone…", listOfNotNull(title.takeIf { it != "Starting…" }, subtitle).joinToString(" · ").ifEmpty { null })
+        } else {
+            SwitchRow(title, subtitle, t.enabled) { v -> scope.launch { setTailnetEnabled(c, v, start) } }
         }
-
-        if (st != null && st.running) {
-            SettingsGroup("Devices") {
-                if (st.peers.isEmpty()) Hint("No other devices in this tailnet yet.")
-                st.peers.forEachIndexed { i, p ->
-                    if (i > 0) GroupDivider()
-                    SettingRow(
-                        p.shortName + if (p.online) "" else " · offline",
-                        listOfNotNull(p.ips.firstOrNull(), p.os.ifEmpty { null }).joinToString(" · "),
-                    )
-                }
-            }
-            Hint("Apps reach devices by name (${st.peers.firstOrNull()?.shortName ?: "laptop"}, or the full name) or by their 100.x address.", Modifier.padding(horizontal = 16.dp))
+        if (st == null && t.enabled && ui.error == null && (tunnel.phase == Phase.DISCONNECTED || tunnel.phase == Phase.ERROR)) {
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { Button(onClick = start) { Text("Start") } }
         }
-
-        SettingsGroup("This device") {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextSetting("Device name", t.hostname, TailnetController.defaultHostname()) { v -> edit { it.copy(hostname = v.trim()) } }
-                AuthKeyField()
-                TextSetting("Coordination server", t.controlUrl, "Tailscale (default)") { v -> edit { it.copy(controlUrl = v.trim()) } }
-                Text(
-                    "Set the server only for Headscale. A new name or server restarts the tailnet connection.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        if (st != null && st.needsLogin && st.authUrl.isNotEmpty()) {
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                Button(onClick = { openLogin(ctx, st.authUrl) }) { Text("Finish signing in") }
             }
         }
-
-        SettingsGroup("Reachable from the tailnet") {
-            SwitchRow("Accept connections", "Devices can open services on this phone that listen on all interfaces (SSH in Termux, Syncthing, …)", t.acceptInbound) { v ->
-                edit { it.copy(acceptInbound = v) }
-            }
+        if (st != null && st.error.isNotEmpty() && !st.running && !st.needsLogin) Hint(st.error)
+        if (tunnel.phase == Phase.TAILNET_ONLY && tunnel.message != null) Hint(tunnel.message!!)
+        if (st != null && st.running && st.keyExpiry > 0) {
             GroupDivider()
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                PortsField(t.loopbackPorts) { ports -> edit { it.copy(loopbackPorts = ports) } }
-                Text(
-                    "Services that listen only on 127.0.0.1 are private to the phone. List a port here only to share it with your tailnet.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            SettingRow(
+                "Sign-in expires " + DateFormat.getDateInstance().format(Date(st.keyExpiry)),
+                "Then add the phone again, or turn off key expiry for it in the Tailscale admin console.",
+            )
+        }
+        if (adding) {
+            // Still being added: back to the setup (e.g. to use the other sign-in or fix the key).
+            Row(Modifier.padding(horizontal = 8.dp)) {
+                TextButton(onClick = { scope.launch { setTailnetEnabled(c, false, start) } }) { Text("Cancel") }
+            }
+        }
+    }
+
+    if (st != null && st.running) {
+        SettingsGroup("Your devices") {
+            if (st.peers.isEmpty()) Hint("No other devices in this tailnet yet.")
+            val (online, offline) = st.peers.partition { it.online }
+            var showOffline by rememberSaveable { mutableStateOf(false) }
+            val shown = online + if (showOffline) offline else emptyList()
+            shown.forEachIndexed { i, p ->
+                if (i > 0) GroupDivider()
+                SettingRow(
+                    p.shortName + if (p.online) "" else " · offline",
+                    listOfNotNull(p.ips.firstOrNull(), p.os.ifEmpty { null }).joinToString(" · "),
+                )
+            }
+            if (offline.isNotEmpty()) {
+                if (shown.isNotEmpty()) GroupDivider()
+                SettingRow(
+                    if (showOffline) "Hide offline devices" else "Show ${offline.size} offline device" + if (offline.size == 1) "" else "s",
+                    onClick = { showOffline = !showOffline },
+                    trailing = { Icon(if (showOffline) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null) },
                 )
             }
         }
-
-        val notes = buildList {
-            if (s.connection.splitMode != SplitMode.ALL) add("While the proxy is on, only apps that use the tunnel (Split tunnelling) can reach tailnet devices.")
-            if (s.connection.tunnelMode == TunnelMode.PROXY_ONLY) add("While the proxy is on in proxy-only mode, only apps that use the system proxy reach tailnet devices.")
-            add("To stay reachable while the phone sleeps, allow Protection → Run in the background.")
-        }
-        notes.forEach { Hint(it, Modifier.padding(horizontal = 16.dp)) }
-
-        SettingsGroup {
-            SettingRow("Log out of the tailnet", "Removes this phone from the tailnet and forgets its key", onClick = { confirmLogout = true })
-        }
-        logoutError?.let { Hint("Logged out here, but the server didn't confirm ($it). Remove the device in the admin console if it's still listed.", Modifier.padding(horizontal = 16.dp)) }
+        Hint("Apps reach them by name (${st.peers.firstOrNull()?.shortName ?: "laptop"}, or the full name) or by their 100.x address.", Modifier.padding(horizontal = 16.dp))
     }
+
+    if (adding) return
+
+    SettingsGroup("Reachable from your tailnet") {
+        SwitchRow("Accept connections", "Your devices can open services on this phone that listen on all interfaces (SSH in Termux, Syncthing, …)", t.acceptInbound) { v ->
+            edit { it.copy(acceptInbound = v) }
+        }
+    }
+
+    val notes = buildList {
+        add("Your devices are reached directly. Everything else goes through the proxy while it's on, and directly while it's off.")
+        if (s.connection.splitMode != SplitMode.ALL) add("While the proxy is on, only apps that use the tunnel (Split tunnelling) can reach tailnet devices.")
+        if (s.connection.tunnelMode == TunnelMode.PROXY_ONLY) add("While the proxy is on in proxy-only mode, only apps that use the system proxy reach tailnet devices.")
+        add("To stay reachable while the phone sleeps, allow Protection → Run in the background.")
+    }
+    notes.forEach { Hint(it, Modifier.padding(horizontal = 16.dp)) }
+
+    AdvancedTailnet(t, joined = true, ::edit)
+
+    SettingsGroup {
+        SettingRow("Remove this phone from the tailnet", "Logs out and forgets its key. Adding it again makes a new device.", onClick = { confirmLogout = true })
+    }
+    logoutError?.let { Hint("Removed here, but Tailscale didn't confirm ($it). Delete the device in the admin console if it's still listed.", Modifier.padding(horizontal = 16.dp)) }
 
     if (confirmLogout) {
         AlertDialog(
             onDismissRequest = { confirmLogout = false },
-            title = { Text("Log out of the tailnet?") },
-            text = { Text("This phone leaves the tailnet. Turning it on again adds it as a new device.") },
+            title = { Text("Remove this phone from the tailnet?") },
+            text = { Text("It logs out and forgets its key. To use the tailnet again, add it again (auth key or sign-in).") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmLogout = false
                     c.appScope.launch { logoutError = c.tailnet.logout() }
-                }) { Text("Log out") }
+                }) { Text("Remove") }
             },
             dismissButton = { TextButton(onClick = { confirmLogout = false }) { Text("Cancel") } },
         )
     }
 }
 
-/** Auth key (secret, saved as you type, never shown again in full). */
+/** Device name and coordination server: defaults suit almost everyone, so folded away. */
 @Composable
-private fun AuthKeyField() {
-    val c = LocalContext.current.container
-    var key by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) { key = c.tailnetSecrets.get().authKey }
-    LaunchedEffect(key) {
-        val k = key ?: return@LaunchedEffect
-        delay(800)
-        if (k.trim() != c.tailnetSecrets.get().authKey) c.tailnetSecrets.setAuthKey(k)
-    }
-    key?.let { k ->
-        OutlinedTextField(
-            k, { key = it }, label = { Text("Auth key (optional)") }, placeholder = { Text("tskey-auth-…") }, singleLine = true,
-            visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
+private fun AdvancedTailnet(t: TailnetSettings, joined: Boolean, edit: ((TailnetSettings) -> TailnetSettings) -> Unit) {
+    var open by rememberSaveable { mutableStateOf(t.hostname.isNotEmpty() || t.controlUrl.isNotEmpty() || t.loopbackPorts.isNotEmpty()) }
+    SettingsGroup {
+        SettingRow(
+            "Advanced",
+            if (open) null else "Device name, server" + (if (joined) ", private ports" else "") + ". The defaults are fine for most people.",
+            onClick = { open = !open },
+            trailing = { Icon(if (open) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null) },
         )
+        if (open) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextSetting("Device name", t.hostname, TailnetController.defaultHostname()) { v -> edit { it.copy(hostname = v.trim()) } }
+                Hint("How this phone is listed in your tailnet and the name other devices use for it. Empty: ${TailnetController.defaultHostname()}.", Modifier)
+                TextSetting("Coordination server", t.controlUrl, "Tailscale") { v -> edit { it.copy(controlUrl = v.trim()) } }
+                Hint(
+                    "Leave empty for Tailscale. Only for a self-hosted Headscale server (https://…)." +
+                        if (joined) " Changing it moves this phone to a different tailnet." else "",
+                    Modifier,
+                )
+                if (joined) {
+                    PortsField(t.loopbackPorts) { ports -> edit { it.copy(loopbackPorts = ports) } }
+                    Hint(
+                        "Services that listen only on 127.0.0.1 are private to the phone. List a port here only to share it " +
+                            "with your tailnet.",
+                        Modifier,
+                    )
+                }
+            }
+        }
     }
 }
 

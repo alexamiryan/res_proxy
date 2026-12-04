@@ -568,7 +568,7 @@ class ProxyVpnService : VpnService() {
         return when {
             st == null -> "Starting…"
             st.running -> listOfNotNull(st.dnsName.substringBefore('.').ifEmpty { null }, st.ips.firstOrNull()).joinToString(" · ")
-            st.needsLogin -> "Log in to add this phone (Settings → Tailnet)"
+            st.needsLogin -> "Waiting for sign-in (Settings → Tailnet)"
             else -> "Connecting…"
         }
     }

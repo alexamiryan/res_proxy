@@ -54,6 +54,21 @@ class TailnetController(
     private val _ui = MutableStateFlow(TailnetUi())
     val ui: StateFlow<TailnetUi> = _ui.asStateFlow()
 
+    /**
+     * This phone's name in the tailnet once it has joined (it ran logged in at least once), else null: the Tailnet page
+     * shows the setup (auth key or browser sign-in) until then. Kept in a local file, cleared by [logout]; not a setting,
+     * so not in backups (another install has its own node).
+     */
+    private val joinedFile: File get() = File(context.filesDir, "tailnet_joined")
+    private val _joined = MutableStateFlow(runCatching { joinedFile.readText().trim().ifEmpty { null } }.getOrNull())
+    val joined: StateFlow<String?> = _joined.asStateFlow()
+
+    private fun markJoined(name: String) {
+        if (_joined.value == name) return
+        runCatching { joinedFile.writeText(name) }
+        _joined.value = name
+    }
+
     private val lock = Mutex()
     private var job: Job? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
@@ -186,6 +201,8 @@ class TailnetController(
         lock.withLock {
             dir.deleteRecursively()
             secrets.clear()
+            joinedFile.delete()
+            _joined.value = null
             _ui.update { TailnetUi() }
         }
         DiagLog.log("tailnet: logged out" + (err?.let { " ($it)" } ?: ""))
@@ -207,6 +224,7 @@ class TailnetController(
         while (kotlinx.coroutines.currentCoroutineContext().isActive) {
             val st = if (Tailnet.running) runCatching { Tailnet.status() }.getOrNull() else null
             if (st != null) _ui.update { it.copy(status = st, running = true) }
+            if (st != null && st.running) markJoined(st.dnsName.substringBefore('.').ifEmpty { st.ips.firstOrNull() ?: "this phone" })
             val word = st?.let { s -> s.state + (s.ips.firstOrNull()?.let { " $it" } ?: "") }
             if (word != null && word != last) {
                 DiagLog.log("tailnet: $word, ${st.peers.size} device(s)" + (st.error.takeIf { it.isNotEmpty() }?.let { "; $it" } ?: ""))
