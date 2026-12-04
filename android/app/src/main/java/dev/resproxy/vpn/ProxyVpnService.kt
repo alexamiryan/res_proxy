@@ -114,6 +114,8 @@ class ProxyVpnService : VpnService() {
     @Volatile private var wantConnected = false
     /** The tailnet is on: with the proxy off the service still runs, as the tailnet-only VPN. */
     @Volatile private var tailnetWanted = false
+    /** The next connect is the user turning the proxy on (it was off): with no account it goes back off. */
+    @Volatile private var proxyJustTurnedOn = false
     /** What runs is the tailnet-only VPN (proxy off): only tailnet addresses in the TUN, no proxy. */
     private var tailnetOnly = false
     private val tailnetDns by lazy { TailnetDns(Tailnet::lookup) { SystemDns.query(this, it) } }
@@ -183,7 +185,10 @@ class ProxyVpnService : VpnService() {
         scope.launch {
             TunnelState.status.map { it.phase to it.message }.distinctUntilChanged().collect { (phase, msg) ->
                 DiagLog.log("status: $phase" + (msg?.let { " — $it" } ?: ""))
-                getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification())
+                // Not once stopping: posted after stopForeground, it would stay behind with nothing running.
+                if (!userStopped && phase != Phase.DISCONNECTED && phase != Phase.ERROR) {
+                    getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification())
+                }
             }
         }
         // Unlocking the phone: retry right away instead of waiting for the next backoff step.
@@ -243,6 +248,7 @@ class ProxyVpnService : VpnService() {
         scope.launch {
             val s = container.settings.current()
             if (connectProxy || (intent?.action == SERVICE_INTERFACE && !s.wasConnected && !s.tailnet.enabled)) {
+                proxyJustTurnedOn = !s.wasConnected
                 wantConnected = true
                 container.settings.update { it.copy(wasConnected = true) }
             }
@@ -449,8 +455,14 @@ class ProxyVpnService : VpnService() {
                 s = container.settings.current()
             }
             val p = container.connectionProfile()
+            val justTurnedOn = proxyJustTurnedOn
+            proxyJustTurnedOn = false
+            // The proxy was already on (restart, repair, keep-alive) and its account or static proxy is gone: keep it on,
+            // traffic blocked and retrying, as before the tailnet. Turning it off here would send traffic direct.
+            if (p == null && !justTurnedOn) return fail("Add your ${s.provider.label} account first")
             if (p == null) {
-                // Nothing to retry until the user adds an account: the proxy goes back off (the tailnet stays, if on).
+                // Just turned on without an account: nothing to retry until the user adds one, so the proxy goes back off
+                // (the tailnet stays, if on).
                 wantConnected = false
                 container.settings.update { it.copy(wasConnected = false) }
                 log("no ${s.provider.label} account: the proxy stays off")

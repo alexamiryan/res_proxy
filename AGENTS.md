@@ -400,6 +400,15 @@ apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5
   that ran clears the marker in `stopLocked()`; clearing it unconditionally made the guard never fire. Panics after
   the first minute still take the process down (`DeadManAlarm` restarts it). The status JSON must not contain `null` lists (Kotlin decodes
   lists).
+- **JNI strings are modified UTF-8.** `jStr` (`main.go`) passes every Go string through `internal/jniutf`: standard
+  UTF-8 with 4-byte characters (a tailnet peer named with an emoji) or NUL makes `NewStringUTF` abort the process under
+  CheckJNI, which is on in the debug APK we ship.
+- tsnet calls fallback TCP handlers (`inboundHandler`) with its own lock held: never block there (the local dial runs in
+  the returned handler). The Go `tsMu` only guards the node pointer (`tsLife` serialises start / stop / logout), so the
+  relay's per-connection `nativeIsTailnetHost` never waits for a node restart or logout.
+- A connect with no usable account / static proxy only turns the proxy back off when it is the user turning it on
+  (`proxyJustTurnedOn`). When the proxy was already on (restart, keep-alive), it stays `PROXY_DOWN`, traffic blocked
+  and retrying, as before: turning it off there would send traffic direct.
 - **Tailnet-only VPN**: switching the proxy on/off rebuilds the TUN and hev (different routes and DNS), so open tailnet
   connections drop at the switch (the node itself keeps running). hev's config is the same in both modes; its mapdns
   (198.18.0.2) is simply unused there because the TUN's DNS server is 100.100.100.100. With Always-on + "Block connections

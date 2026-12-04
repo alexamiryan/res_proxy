@@ -93,9 +93,9 @@ type Node struct {
 
 	mu      sync.Mutex
 	status  Status
-	names   map[string]netip.Addr // lowercase MagicDNS name / short name → IP
+	names   map[string]netip.Addr   // lowercase MagicDNS name / short name → IP
 	dns     map[string][]netip.Addr // the same names (and our own) → all their IPs, for DNS answers
-	addrs   map[netip.Addr]bool   // tailnet IPs of peers and self
+	addrs   map[netip.Addr]bool     // tailnet IPs of peers and self
 	self    []netip.Addr
 	updated time.Time
 
@@ -459,14 +459,18 @@ func (n *Node) inboundHandler(src, dst netip.AddrPort) (func(net.Conn), bool) {
 	if target == "" {
 		return nil, true
 	}
-	// Dial before accepting, so a closed port answers with a reset instead of accept-then-close. Local connects are
-	// immediate (refused or accepted).
-	local, err := net.DialTimeout("tcp", target, 2*time.Second)
-	if err != nil {
-		return nil, true
-	}
+	// tsnet calls this with its own lock held: dial in the handler, not here. A local address that isn't up (the TUN
+	// between reconnects) would otherwise stall every tailnet flow for the dial timeout. A closed port is then
+	// accept-then-close instead of a reset.
 	n.inbound.add()
-	return func(c net.Conn) { pipe(c, local) }, true
+	return func(c net.Conn) {
+		local, err := net.DialTimeout("tcp", target, 2*time.Second)
+		if err != nil {
+			c.Close()
+			return
+		}
+		pipe(c, local)
+	}, true
 }
 
 // localTarget is where an inbound connection to port goes, or "" to refuse it.

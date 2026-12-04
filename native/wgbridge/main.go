@@ -32,6 +32,8 @@ import (
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun/netstack"
+
+	"resproxy/wgbridge/internal/jniutf"
 )
 
 type forwarder struct {
@@ -53,7 +55,7 @@ func goStr(env *C.JNIEnv, s C.jstring) string {
 }
 
 func jStr(env *C.JNIEnv, s string) C.jstring {
-	c := C.CString(s)
+	c := C.CString(jniutf.Modified(s))
 	defer C.free(unsafe.Pointer(c))
 	return C.rp_new(env, c)
 }

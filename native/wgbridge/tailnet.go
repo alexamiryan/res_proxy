@@ -23,10 +23,22 @@ import (
 
 // Tailnet node (JNI surface of dev.resproxy.net.Tailnet). Its own state and lock: the WireGuard chain's start/stop
 // (repairs, rebuilds) never touches it.
+// tsMu only guards the pointer, so the relay's per-connection lookups never wait for a node starting or logging out;
+// tsLife serialises start / stop / logout.
 var (
+	tsLife sync.Mutex
 	tsMu   sync.Mutex
 	tsNode *tailnet.Node
 )
+
+// takeNode removes the current node (if any) from use and returns it.
+func takeNode() *tailnet.Node {
+	tsMu.Lock()
+	defer tsMu.Unlock()
+	n := tsNode
+	tsNode = nil
+	return n
+}
 
 func tsLog(format string, args ...any) {
 	c := C.CString(fmt.Sprintf(format, args...))
@@ -60,39 +72,39 @@ func Java_dev_resproxy_net_Tailnet_nativeStart(env *C.JNIEnv, cls C.jclass, dir,
 		return jStr(env, "invalid state key")
 	}
 	cfg.StateKey = key
-	tsMu.Lock()
-	defer tsMu.Unlock()
-	if tsNode != nil {
-		tsNode.Close()
-		tsNode = nil
+	tsLife.Lock()
+	defer tsLife.Unlock()
+	if old := takeNode(); old != nil {
+		old.Close()
 	}
 	n, err := tailnet.Start(cfg)
 	if err != nil {
 		return jStr(env, err.Error())
 	}
+	tsMu.Lock()
 	tsNode = n
+	tsMu.Unlock()
 	return jStr(env, "")
 }
 
 //export Java_dev_resproxy_net_Tailnet_nativeStop
 func Java_dev_resproxy_net_Tailnet_nativeStop(env *C.JNIEnv, cls C.jclass) {
-	tsMu.Lock()
-	defer tsMu.Unlock()
-	if tsNode != nil {
-		tsNode.Close()
-		tsNode = nil
+	tsLife.Lock()
+	defer tsLife.Unlock()
+	if n := takeNode(); n != nil {
+		n.Close()
 	}
 }
 
 //export Java_dev_resproxy_net_Tailnet_nativeLogout
 func Java_dev_resproxy_net_Tailnet_nativeLogout(env *C.JNIEnv, cls C.jclass) C.jstring {
-	tsMu.Lock()
-	defer tsMu.Unlock()
-	if tsNode == nil {
+	tsLife.Lock()
+	defer tsLife.Unlock()
+	n := takeNode()
+	if n == nil {
 		return jStr(env, "")
 	}
-	err := tsNode.Logout()
-	tsNode = nil
+	err := n.Logout()
 	if err != nil {
 		return jStr(env, err.Error())
 	}
