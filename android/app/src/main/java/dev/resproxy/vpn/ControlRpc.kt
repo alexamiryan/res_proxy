@@ -10,6 +10,7 @@ import dev.resproxy.net.Tailnet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.*
 
@@ -24,7 +25,10 @@ internal class ControlRpc(private val context: Context) {
         var result = ""
         while (currentCoroutineContext().isActive) {
             try {
-                if (Tailnet.running) {
+                val enabled = c.tailnetSecrets.rpcEnabled.first()
+                Tailnet.setControlEnabled(enabled)
+                if (!enabled) { acknowledged = ""; result = "" }
+                if (enabled && Tailnet.running) {
                     val s = c.settings.current()
                     val st = TunnelState.status.value
                     val snapshot = buildJsonObject {
@@ -75,6 +79,7 @@ internal class ControlRpc(private val context: Context) {
 
     private suspend fun execute(command: String, body: JsonObject): String {
         val c = context.container
+        if (!c.tailnetSecrets.rpcEnabled.first()) return "revoked"
         val s = c.settings.current()
         fun value(key: String) = body[key]?.jsonPrimitive?.content.orEmpty()
         when (command) {

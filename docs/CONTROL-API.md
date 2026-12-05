@@ -6,7 +6,10 @@ public Internet endpoint or backup-import endpoint is provided.
 
 ## Pairing and trust
 
-The API is opt-in, per Android user/install. It requires an enabled embedded tailnet.
+The API is opt-in, per Android user/install. It requires an enabled embedded tailnet and **Settings → Remote control → Enable RPC**.
+RPC defaults off. Its switch is saved per install, excluded from backups, and reset on tailnet logout.
+Turning RPC off closes existing management connections and discards queued commands/receipts.
+Turning it back on creates a new instanceId; neither action restarts the tailnet or VPN.
 An authorized ADB administrator provisions public client certificate fingerprints.
 The controller's private key must never be installed on the phone.
 
@@ -33,9 +36,9 @@ The controller's private key must never be installed on the phone.
    {"clients":[{"sha256":"lowercase SHA-256 of exact client certificate DER","role":"control"}]}
    ```
 
-3. Restart the embedded tailnet in ResProxy Settings after first pairing. Do this while
-   USB/recovery access is available: restarting the node interrupts tailnet ADB briefly.
-   A valid policy on node startup creates the listener. No policy means no listener.
+3. Turn on **Enable RPC** at the bottom of ResProxy Settings, with Tailnet enabled.
+   Pairing alone never enables RPC. A valid policy plus the enabled switch creates the
+   listener without restarting the node. No policy means no listener.
    The reserved port 8443 never falls back to generic inbound forwarding, even if disabled.
 
 4. Retrieve the device's public server certificate over the trusted ADB channel:

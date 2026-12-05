@@ -19,7 +19,33 @@ import (
 	"resproxy/wgbridge/internal/control"
 )
 
-// startControl is opt-in via a public client-pin policy in private app storage.
+// SetControlEnabled changes only the management listener, preserving the tailnet and proxy.
+// Disabling closes active connections and discards queued commands and receipts.
+func (n *Node) SetControlEnabled(enabled bool) error {
+	n.controlMu.Lock()
+	defer n.controlMu.Unlock()
+	if !enabled {
+		if n.controlListener != nil {
+			n.controlListener.Close()
+			n.controlListener = nil
+		}
+		if n.controlServer != nil {
+			n.controlServer.Close()
+			n.controlServer = nil
+		}
+		n.control = nil
+		return nil
+	}
+	if n.ctx.Err() != nil {
+		return n.ctx.Err()
+	}
+	if n.control != nil {
+		return nil
+	}
+	return n.startControl()
+}
+
+// startControl requires a public client-pin policy in private app storage and controlMu.
 // The server private key uses a separate encrypted store under the Keystore-backed node key.
 func (n *Node) startControl() error {
 	policy := filepath.Join(n.cfg.Dir, "control-clients.json")
@@ -76,6 +102,7 @@ func (n *Node) startControl() error {
 		return err
 	}
 	server := &http.Server{Handler: bridge, TLSConfig: bridge.TLS(cert), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 8192}
+	n.controlListener = ln
 	n.control = bridge
 	n.controlServer = server
 	go server.Serve(tls.NewListener(netutil.LimitListener(ln, 32), server.TLSConfig))

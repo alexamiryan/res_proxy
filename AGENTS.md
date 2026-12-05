@@ -573,7 +573,11 @@ reminder to review this file. If nothing here needs to change, the commit can go
 - `native/wgbridge/internal/control` is the bounded HTTP command/receipt bridge. `internal/tailnet/control.go`
   serves it directly on tsnet TCP 8443 with TLS 1.3 and exact pinned-client mTLS, never on a local/Wi-Fi socket.
   Port 8443 is reserved from fallback forwarding even when RPC is disabled. Tailnet startup failures in RPC
-  do not fail the VPN. No policy file means no listener.
+  do not fail the VPN. RPC defaults off and is manually toggled by “Enable RPC” at the bottom of Settings.
+  The consent flag lives in `TailnetRepository` preferences, outside portable settings/backups, and resets on tailnet
+  logout. `ControlRpc` applies it through JNI while the node runs; toggling closes/recreates only the RPC listener
+  (including active connections and volatile commands/receipts), never the tailnet or VPN. Pairing alone cannot
+  enable RPC. No policy file means no listener.
 - Pair via `scripts/pair-control.py` using authorized ADB/debug run-as, only for the foreground Android user.
   Public pin/role policy: `files/tailnet/control-clients.json`; exported public server certificate:
   `files/tailnet/control-server.pem`. Private TLS identity: `files/tailnet/control/state.enc`, encrypted under

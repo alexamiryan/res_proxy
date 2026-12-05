@@ -9,6 +9,8 @@ deployed or paired.
 
 ## Transport, pairing and storage
 
+- RPC defaults off: turn on **Enable RPC** at the bottom of phone Settings after pairing, with Tailnet enabled.
+  The switch is per install and excluded from backups; turning it off closes connections and discards receipts.
 - Backend connects directly to each phone's **embedded tailnet**, TCP **8443**.
   ADB remains for device automation/screens/recovery, not the ResProxy API.
 - HTTPS with **TLS 1.3 and mutual TLS**. No bearer tokens. Pair the controller's

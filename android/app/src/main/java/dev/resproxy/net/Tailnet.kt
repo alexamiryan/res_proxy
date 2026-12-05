@@ -181,6 +181,12 @@ object Tailnet : TailnetRoute {
         override fun open(host: String, port: Int): Socket = throw SocksRefusedException("Tailnet is not connected", 4)
     }
 
+    fun setControlEnabled(enabled: Boolean) {
+        if (available && running) nativeSetControlEnabled(enabled)
+    }
+
+    @JvmStatic private external fun nativeSetControlEnabled(enabled: Boolean)
+
     fun controlExchange(snapshot: String, id: String, result: String): String =
         if (available && running) nativeControlExchange(snapshot, id, result) else ""
 

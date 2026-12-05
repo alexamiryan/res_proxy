@@ -31,7 +31,7 @@ def run(*args, data=None, check=True):
 if a.action == 'export-server':
     raw = run('cat', 'files/tailnet/control-server.pem').stdout
     if b'BEGIN CERTIFICATE' not in raw:
-        raise SystemExit('No server certificate: enable the tailnet with a paired client first')
+        raise SystemExit('No server certificate: pair a client, enable Tailnet, then turn on Enable RPC at the bottom of Settings')
     a.destination.write_bytes(raw)
     print(f'Public device certificate written to {a.destination}')
 else:
@@ -52,4 +52,4 @@ else:
     payload = json.dumps({'clients': clients}).encode()
     run('sh', '-c', 'umask 077; mkdir -p files/tailnet && cat > files/tailnet/control-clients.json.tmp && mv files/tailnet/control-clients.json.tmp files/tailnet/control-clients.json', data=payload)
     print(f'{a.action}: {fingerprint} (Android user {user})')
-    print('First pairing: restart the embedded tailnet in Settings to start the listener. Existing listeners reload policy immediately.')
+    print('Turn on Enable RPC at the bottom of Settings with Tailnet enabled to start the listener. Pairing alone never enables RPC. Existing listeners reload policy immediately.')

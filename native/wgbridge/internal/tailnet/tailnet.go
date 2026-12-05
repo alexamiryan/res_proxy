@@ -97,14 +97,16 @@ type Status struct {
 
 // Node is a running tailnet node.
 type Node struct {
-	control       *control.Bridge
-	controlServer *http.Server
-	cfg           Config
-	srv           *tsnet.Server
-	socks         net.Listener
-	socksPass     string
-	ctx           context.Context
-	cancel        context.CancelFunc
+	controlMu       sync.Mutex
+	control         *control.Bridge
+	controlListener net.Listener
+	controlServer   *http.Server
+	cfg             Config
+	srv             *tsnet.Server
+	socks           net.Listener
+	socksPass       string
+	ctx             context.Context
+	cancel          context.CancelFunc
 
 	mu     sync.Mutex
 	status Status
@@ -207,10 +209,7 @@ func Start(cfg Config) (*Node, error) {
 	n.socks, n.socksPass = ln, hex.EncodeToString(pw[:])
 	s5 := &socks5.Server{Username: SocksUser, Password: n.socksPass, Dialer: n.dialPeer, Logf: func(string, ...any) {}}
 	go s5.Serve(ln)
-	// Control failure must not bring down the VPN or expose a fallback port.
-	if err := n.startControl(); err != nil {
-		logf("control API unavailable")
-	}
+	// RPC stays off until explicitly enabled by the app.
 	go n.poll()
 	return n, nil
 }
@@ -235,9 +234,7 @@ func (n *Node) Dial(ctx context.Context, host string, port int) (net.Conn, error
 // Close stops the node (it stays registered in the tailnet).
 func (n *Node) Close() {
 	n.cancel()
-	if n.controlServer != nil {
-		n.controlServer.Close()
-	}
+	n.SetControlEnabled(false)
 	if n.socks != nil {
 		n.socks.Close()
 	}
@@ -630,6 +627,8 @@ func closeWrite(c net.Conn) {
 
 // ControlExchange is called only by the in-process Android controller.
 func (n *Node) ControlExchange(snapshot, id, result string) string {
+	n.controlMu.Lock()
+	defer n.controlMu.Unlock()
 	if n.control == nil {
 		return ""
 	}
