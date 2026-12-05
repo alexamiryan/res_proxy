@@ -27,6 +27,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shuffle
@@ -150,9 +153,10 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
             Spacer(Modifier.height(16.dp))
             Text(phaseLabel(status), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             status.message?.let {
-                Text(it, style = MaterialTheme.typography.bodyMedium, color = if (status.phase == Phase.CONNECTED) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = if (status.phase == Phase.CONNECTED || status.phase == Phase.PAUSED) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                     textAlign = TextAlign.Center, modifier = Modifier.padding(top = 4.dp))
             }
+            PauseControls(status)
             Spacer(Modifier.height(20.dp))
 
             if (loadedAccounts?.isEmpty() == true && hasProxy) {
@@ -360,6 +364,7 @@ private fun PowerButton(status: TunnelStatus, onClick: () -> Unit) {
         Phase.CONNECTING, Phase.ROTATING -> StatusColors.pending
         Phase.PROXY_DOWN, Phase.ERROR -> StatusColors.down
         Phase.DISCONNECTED, Phase.TAILNET_ONLY -> StatusColors.idle
+        Phase.PAUSED -> StatusColors.pending
     }
     val color by animateColorAsState(target, label = "power")
     Box(contentAlignment = Alignment.Center) {
@@ -381,6 +386,27 @@ private fun PowerButton(status: TunnelStatus, onClick: () -> Unit) {
     }
 }
 
+/** Pause for a while (only while connected), or Resume while paused. The power button also ends a pause. */
+@Composable
+private fun PauseControls(status: TunnelStatus) {
+    val ctx = LocalContext.current
+    var menu by remember { mutableStateOf(false) }
+    when {
+        status.phase == Phase.PAUSED -> TextButton(onClick = { TunnelController.unpause(ctx) }) { Text("Resume now") }
+        status.isActive -> Box {
+            TextButton(onClick = { menu = true }) { Icon(Icons.Default.Pause, null); Spacer(Modifier.width(6.dp)); Text("Pause") }
+            DropdownMenu(menu, { menu = false }) {
+                dev.resproxy.vpn.Pause.CHOICES.forEach { m ->
+                    DropdownMenuItem(text = { Text(if (m < 60) "$m minutes" else "${m / 60} hour") }, onClick = {
+                        menu = false
+                        TunnelController.pause(ctx, m)
+                    })
+                }
+            }
+        }
+    }
+}
+
 private fun phaseLabel(s: TunnelStatus) = when (s.phase) {
     // The power button is the proxy's; the tailnet has its own card.
     Phase.DISCONNECTED, Phase.TAILNET_ONLY -> "Not connected"
@@ -389,6 +415,7 @@ private fun phaseLabel(s: TunnelStatus) = when (s.phase) {
     Phase.ROTATING -> "Getting a new IP…"
     Phase.PROXY_DOWN -> "Proxy down · traffic blocked"
     Phase.ERROR -> "Connection failed"
+    Phase.PAUSED -> "Paused" + (s.pausedUntil?.let { " until " + java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(it)) } ?: "")
 }
 
 @Composable

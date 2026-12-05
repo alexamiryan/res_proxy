@@ -88,6 +88,11 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   shared vector `chain-links.json`), `ui/ImportSection.kt` (Settings → Import, `ShareChainDialog` with a zxing QR, the
   chain chips' ⋮ → Share…). `resproxy://chain` links open MainActivity (intent filter) → `IncomingImport` → Import page.
   No in-app QR scanner (the camera app opens the link); no `.conf` file association (Choose a file).
+- Pause (Android, Dec 2026): Home → Pause (5 / 15 / 60 min) or the notification's Resume; `vpn/Pause.kt` keeps the end
+  in `files/paused_until` (not settings, not backups). `connectLocked` re-enters it while it lasts (keep-alive, Always-on,
+  restarts), as iOS: phase `PAUSED` (not `isActive`), `status.pausedUntil`, tailnet-only VPN when the tailnet is on, else
+  no TUN at all (`connect` doesn't keep the old TUN for the kill switch then: direct on purpose; with "Block connections
+  without VPN" nothing has internet). A worker reconnects when it ends; Connect / Resume / Disconnect clear it.
 - Plan (Dec 2026): iOS first in device-tested slices (one active chain + home redesign + warn-only; then exit nodes incl.
   Mullvad ones, DNS, per-hop latency; then rules, imports, widgets / Shortcuts / pause, copying chains over the tailnet;
   VPN → tailnet last, it needs a patched tailscale), then Android. Exit nodes: `internal/tailnet/exitnode_test.go`

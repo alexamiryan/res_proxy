@@ -76,6 +76,7 @@ class ProxyTileService : TileService() {
                 Phase.CONNECTED -> s.exitIp ?: s.profileName
                 Phase.CONNECTING, Phase.ROTATING -> "Connecting…"
                 Phase.PROXY_DOWN -> "Proxy down"
+                Phase.PAUSED -> "Paused"
                 else -> null
             }
         }

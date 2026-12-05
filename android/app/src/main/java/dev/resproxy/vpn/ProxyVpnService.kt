@@ -177,7 +177,8 @@ class ProxyVpnService : VpnService() {
         scope.launch {
             container.settings.settings.map { it.tailnet.enabled }.distinctUntilChanged().drop(1).collect { on ->
                 val s = container.settings.current()
-                if (s.wasConnected) return@collect
+                // Paused: the tailnet's routes come or go with the pause's VPN.
+                if (s.wasConnected) { if (paused) connect("tailnet changed while paused"); return@collect }
                 if (!on) {
                     log("tailnet turned off with the proxy off: stopping")
                     stopEverything()
@@ -231,6 +232,7 @@ class ProxyVpnService : VpnService() {
         when (intent?.action) {
             // The proxy goes off. With the tailnet on, the service stays as the tailnet-only VPN.
             ACTION_DISCONNECT -> scope.launch {
+                Pause.clear(this@ProxyVpnService)
                 wantConnected = false
                 container.settings.update { it.copy(wasConnected = false) }
                 log("disconnected by the user")
@@ -248,9 +250,19 @@ class ProxyVpnService : VpnService() {
                 launchCheck(force = false)
             }
             ACTION_RECHECK -> if (!active) idle() else launchCheck(force = true)
+            // Only a running proxy pauses; Connect, Resume (notification) and Disconnect end it.
+            ACTION_PAUSE -> if (!active) idle() else scope.launch {
+                val until = Pause.start(this@ProxyVpnService, intent.getIntExtra(EXTRA_MINUTES, 15))
+                log("paused until ${java.text.DateFormat.getTimeInstance().format(java.util.Date(until))}")
+                connect("paused")
+            }
+            ACTION_UNPAUSE -> scope.launch {
+                Pause.clear(this@ProxyVpnService)
+                if (paused) connect("pause ended by the user")
+            }
             // ACTION_RESUME (keep-alive, the Tailnet page): whatever the user has on, only if nothing runs yet. Toggling
             // the tailnet with the proxy up must not reconnect the proxy.
-            ACTION_RESUME -> if (active || tailnetOnly || lock.isLocked) log("resume: already running") else start(intent)
+            ACTION_RESUME -> if (active || tailnetOnly || paused || lock.isLocked) log("resume: already running") else start(intent)
             // ACTION_CONNECT turns the proxy on. Always-on starts (SERVICE_INTERFACE) and sticky restarts (null intent)
             // bring back whatever the user has on; Always-on turns the proxy on when nothing is.
             else -> start(intent)
@@ -261,10 +273,11 @@ class ProxyVpnService : VpnService() {
     private fun start(intent: Intent?) {
         userStopped = false
         val connectProxy = intent?.action == ACTION_CONNECT
+        if (connectProxy) Pause.clear(this)
         // Always-on, the update receiver and the watchdog can all start us at once: connect once. Turning the proxy on
         // while only the tailnet runs is never a duplicate.
         val now = System.currentTimeMillis()
-        if (now - lastStartAt < 5_000 && !(connectProxy && !wantConnected)) return log("duplicate start ignored")
+        if (now - lastStartAt < 5_000 && !(connectProxy && (!wantConnected || paused))) return log("duplicate start ignored")
         lastStartAt = now
         scope.launch {
             val s = container.settings.current()
@@ -344,7 +357,7 @@ class ProxyVpnService : VpnService() {
         while (scope.isActive) {
             delay(SUPERVISE_TICK_MS)
             if (wanted() && !userStopped) DeadManAlarm.arm(this) else DeadManAlarm.disarm(this)
-            val plumbingUp = (profile != null || tailnetOnly) && workers.isNotEmpty() && workers.all { it.isActive }
+            val plumbingUp = (profile != null || tailnetOnly || paused) && workers.isNotEmpty() && workers.all { it.isActive }
             if (plumbingUp) {
                 if (TunnelState.status.value.phase == Phase.CONNECTED) reconnectFailures = 0
                 continue
@@ -454,7 +467,8 @@ class ProxyVpnService : VpnService() {
                 // old one: nothing reads it any more, so traffic stays blocked instead of going direct.
                 when {
                     tun != null && tun !== oldTun -> runCatching { oldTun?.close() }
-                    tun == null && killSwitch -> tun = oldTun
+                    // Paused without the tailnet: no VPN at all, traffic goes direct on purpose.
+                    tun == null && killSwitch && !paused -> tun = oldTun
                     tun == null -> runCatching { oldTun?.close() }
                 }
             }
@@ -481,6 +495,7 @@ class ProxyVpnService : VpnService() {
                 userStopped = true
                 return stopService()
             }
+            Pause.until(this)?.let { until -> return enterPause(until, s.tailnet.enabled) }
             if (s.connection.sticky && s.proxyType == ProxyType.RESIDENTIAL && s.chain.hop(HopKind.PROXY) != null) {
                 // Remember the session for this provider + location (new one if none), so switching back reuses it.
                 container.settings.update { it.withSession(it.sessionId.ifEmpty { Presets.newSessionId() }) }
@@ -562,6 +577,32 @@ class ProxyVpnService : VpnService() {
         log("tailnet-only VPN up (proxy off)" + if (lockdown()) "; \"Block connections without VPN\" is on, so nothing else has internet" else "")
         TunnelState.update {
             TunnelStatus(phase = Phase.TAILNET_ONLY, trafficBlocked = false, connectedAt = System.currentTimeMillis(), message = if (lockdown()) LOCKDOWN_MESSAGE else null)
+        }
+    }
+
+    /**
+     * Paused: the proxy is off, traffic goes direct with the real IP. With the tailnet on, the tailnet-only VPN carries
+     * its routes; without it there is no TUN at all (with "Block connections without VPN" nothing has internet then).
+     * A worker connects when the pause ends (by the wall clock, checked at least every 30 s).
+     */
+    private suspend fun enterPause(until: Long, tailnet: Boolean) {
+        if (tailnet) connectTailnetOnly() else container.tailnet.useExit("")
+        paused = true
+        val loop = scope.launch {
+            while (true) {
+                val left = until - System.currentTimeMillis()
+                if (left <= 0) break
+                delay(minOf(left, 30_000L))
+            }
+            Pause.clear(this@ProxyVpnService)
+            log("pause over")
+            reconnectAsync("pause ended")
+        }
+        workers = workers + loop
+        val note = if (lockdown()) " \"Block connections without VPN\" is on, so apps have no internet until then." else ""
+        TunnelState.update {
+            TunnelStatus(phase = Phase.PAUSED, trafficBlocked = false, pausedUntil = until, connectedAt = System.currentTimeMillis(),
+                message = (if (tailnet) "Proxy paused, the tailnet keeps working." else "Proxy paused: apps use this phone's own IP.") + note)
         }
     }
 
@@ -661,6 +702,8 @@ class ProxyVpnService : VpnService() {
 
     /** The VPN couldn't be set up; the upstream must not start without it. */
     private var chainBroken = false
+    /** The proxy is paused ([Pause]); the tailnet-only VPN or nothing runs meanwhile. */
+    @Volatile private var paused = false
     /** The active chain's exit node ("" = none), DNS for the engine, and whether a bad IP only warns. */
     private var exitNode = ""
     private var chainDns: List<String> = emptyList()
@@ -821,6 +864,7 @@ class ProxyVpnService : VpnService() {
         failedRepairs = 0
         hevBase = 0L to 0L; hevLast = 0L to 0L
         tailnetOnly = false
+        paused = false
         TunnelState.update { if (it.phase == Phase.ERROR) it else TunnelStatus() }
     }
 
@@ -1439,6 +1483,20 @@ class ProxyVpnService : VpnService() {
 
     private fun buildNotification(): Notification {
         val s = TunnelState.status.value
+        if (s.phase == Phase.PAUSED) {
+            val until = s.pausedUntil?.let { java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(it)) }
+            return NotificationCompat.Builder(this, App.CHANNEL_VPN)
+                .setSmallIcon(R.drawable.ic_shield)
+                .setContentTitle("Proxy paused" + (until?.let { " until $it" } ?: ""))
+                .setContentText(if (lockdown()) "No internet: \"Block connections without VPN\" is on" else "Apps use this phone's own IP")
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
+                .addAction(0, "Resume", servicePending(ACTION_UNPAUSE, 5))
+                .addAction(0, "Disconnect", servicePending(ACTION_DISCONNECT, 2))
+                .build()
+        }
         if (s.phase == Phase.TAILNET_ONLY) {
             return NotificationCompat.Builder(this, App.CHANNEL_VPN)
                 .setSmallIcon(R.drawable.ic_shield)
@@ -1514,6 +1572,9 @@ class ProxyVpnService : VpnService() {
         /** Start whatever the user has on (proxy, or only the tailnet); never turns the proxy on by itself. */
         const val ACTION_RESUME = "dev.resproxy.RESUME"
         const val ACTION_TAILNET_OFF = "dev.resproxy.TAILNET_OFF"
+        const val ACTION_PAUSE = "dev.resproxy.PAUSE"
+        const val ACTION_UNPAUSE = "dev.resproxy.UNPAUSE"
+        const val EXTRA_MINUTES = "minutes"
         private const val LOCKDOWN_MESSAGE =
             "\"Block connections without VPN\" is on in Android settings, so with the proxy off only the tailnet works"
         private const val NOTIFICATION_ID = 1

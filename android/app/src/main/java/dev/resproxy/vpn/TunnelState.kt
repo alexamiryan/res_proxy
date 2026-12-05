@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 /** [TAILNET_ONLY]: the proxy is off, the service runs only the tailnet (a VPN carrying tailnet addresses only). */
-enum class Phase { DISCONNECTED, CONNECTING, CONNECTED, ROTATING, PROXY_DOWN, ERROR, TAILNET_ONLY }
+enum class Phase { DISCONNECTED, CONNECTING, CONNECTED, ROTATING, PROXY_DOWN, ERROR, TAILNET_ONLY, PAUSED }
 
 data class TunnelStatus(
     val phase: Phase = Phase.DISCONNECTED,
@@ -40,13 +40,15 @@ data class TunnelStatus(
     val exitName: String? = null,
     /** Warn only: traffic goes although the exit IP didn't pass (what's wrong with it). */
     val ipWarning: String? = null,
+    /** Paused (phase PAUSED): when the proxy comes back on by itself (epoch ms). */
+    val pausedUntil: Long? = null,
     /** Site rules' other chains (null = none). */
     val ruleChains: List<RuleChainStatus>? = null,
     /** Apps' traffic is held back: the exit IP hasn't passed the reputation check (yet). */
     val trafficBlocked: Boolean = true,
 ) {
     /** The proxy tunnel runs (connecting, up or retrying). Not while only the tailnet runs. */
-    val isActive get() = phase != Phase.DISCONNECTED && phase != Phase.ERROR && phase != Phase.TAILNET_ONLY
+    val isActive get() = phase != Phase.DISCONNECTED && phase != Phase.ERROR && phase != Phase.TAILNET_ONLY && phase != Phase.PAUSED
 }
 
 /** Process-wide tunnel status, written by [ProxyVpnService] and observed by UI / tile. */
@@ -65,7 +67,18 @@ object TunnelController {
     fun resume(ctx: Context) = send(ctx, ProxyVpnService.ACTION_RESUME)
 
     fun disconnect(ctx: Context) {
-        if (TunnelState.status.value.isActive) send(ctx, ProxyVpnService.ACTION_DISCONNECT)
+        val s = TunnelState.status.value
+        if (s.isActive || s.phase == Phase.PAUSED) send(ctx, ProxyVpnService.ACTION_DISCONNECT)
+    }
+
+    /** Proxy off for [minutes], traffic direct; only while it runs. */
+    fun pause(ctx: Context, minutes: Int) {
+        if (TunnelState.status.value.isActive) send(ctx, ProxyVpnService.ACTION_PAUSE) { putExtra(ProxyVpnService.EXTRA_MINUTES, minutes) }
+    }
+
+    /** Ends a pause now. */
+    fun unpause(ctx: Context) {
+        if (TunnelState.status.value.phase == Phase.PAUSED) send(ctx, ProxyVpnService.ACTION_UNPAUSE)
     }
 
     fun rotate(ctx: Context) = send(ctx, ProxyVpnService.ACTION_ROTATE)
