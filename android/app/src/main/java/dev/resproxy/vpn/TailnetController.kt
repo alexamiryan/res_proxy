@@ -120,6 +120,7 @@ class TailnetController(
         if (job?.isActive == true) return
         job = scope.launch {
             launch { pollStatus() }
+            launch { ControlRpc(context).run() }
             // Debounced: text fields save as you type, and every change of the spec restarts the node.
             combine(settings.settings, secrets.current) { s, k -> Spec(s.tailnet, k.authKey) }
                 .distinctUntilChanged()

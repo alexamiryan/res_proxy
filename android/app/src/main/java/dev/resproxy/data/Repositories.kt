@@ -2,6 +2,7 @@ package dev.resproxy.data
 
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.flow.Flow
@@ -199,6 +200,10 @@ data class TailnetSecrets(val authKey: String = "", val stateKey: String = "")
 
 /** Tailnet secrets, Keystore-encrypted. Never in backups: the node key belongs to this install. */
 class TailnetRepository(private val store: DataStore<Preferences>, private val secrets: SecretStore) {
+    /** Local consent, deliberately separate from portable AppSettings and backups. */
+    val rpcEnabled: Flow<Boolean> = store.data.map { it[RPC_ENABLED] ?: false }
+
+    suspend fun setRpcEnabled(enabled: Boolean) = store.edit { it[RPC_ENABLED] = enabled }
 
     val current: Flow<TailnetSecrets> = store.data.map { prefs ->
         prefs[TAILNET]?.let { runCatching { json.decodeFromString(TailnetSecrets.serializer(), secrets.decrypt(it)) }.getOrNull() }
@@ -217,8 +222,8 @@ class TailnetRepository(private val store: DataStore<Preferences>, private val s
         return get().stateKey
     }
 
-    /** Forgets the auth key and the state key (the node state can't be decrypted any more: a fresh device). */
-    suspend fun clear() = store.edit { it.remove(TAILNET) }
+    /** Forgets node secrets and RPC consent (the old node state can no longer be decrypted). */
+    suspend fun clear() = store.edit { it.remove(TAILNET); it.remove(RPC_ENABLED) }
 
     private suspend fun edit(block: (TailnetSecrets) -> TailnetSecrets) {
         store.edit { prefs ->
@@ -230,6 +235,7 @@ class TailnetRepository(private val store: DataStore<Preferences>, private val s
 
     private companion object {
         val TAILNET = stringPreferencesKey("tailnet_secrets")
+        val RPC_ENABLED = booleanPreferencesKey("control_rpc_enabled")
     }
 }
 

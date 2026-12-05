@@ -612,3 +612,37 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 When staged changes touch `android/`, `chrome/` sources, `ios/`, `native/`, `shared/` or `scripts/` but not `AGENTS.md`, the commit is blocked with a
 reminder to review this file. If nothing here needs to change, the commit can go through with
 `AGENTS_MD_OK=1 git commit …`.
+
+
+## Embedded-tailnet control RPC (Android)
+
+- Implemented on `feature/tailnet-control-rpc`, based on the tailnet integration; RPC work stays on this
+  separate branch as requested by the owner (overrides the general main-only rule for this work).
+- `native/wgbridge/internal/control` is the bounded HTTP command/receipt bridge. `internal/tailnet/control.go`
+  serves it directly on tsnet TCP 8443 with TLS 1.3 and exact pinned-client mTLS, never on a local/Wi-Fi socket.
+  Port 8443 is reserved from fallback forwarding even when RPC is disabled. Tailnet startup failures in RPC
+  do not fail the VPN. RPC defaults off and is manually toggled by “Enable RPC” at the bottom of Settings.
+  The consent flag lives in `TailnetRepository` preferences, outside portable settings/backups, and resets on tailnet
+  logout. `ControlRpc` applies it through JNI while the node runs; toggling closes/recreates only the RPC listener
+  (including active connections and volatile commands/receipts), never the tailnet or VPN. Pairing alone cannot
+  enable RPC. No policy file means no listener.
+- Pair via `scripts/pair-control.py` using authorized ADB/debug run-as, only for the foreground Android user.
+  Public pin/role policy: `files/tailnet/control-clients.json`; exported public server certificate:
+  `files/tailnet/control-server.pem`. Private TLS identity: `files/tailnet/control/state.enc`, encrypted under
+  the existing Keystore-backed tailnet key. None of these travels in exported backups.
+  `adb exec-out` exits 0 whatever the device command does, mixes stderr into stdout and never closes stdin: the
+  script passes the policy as base64 in the command line, checks end markers and reads the policy back.
+  Removing the last pin deletes the file (an empty client list is an invalid policy).
+- Phone behavior a status poller sees (docs/CONTROL-API.md, "Observed on a phone"): ROTATING lasts ~15 ms and
+  a rotate keeps `connectedAt`; the visible change is `exitIp` cleared with `checking`, then the new IP.
+- `vpn/ControlRpc.kt` runs alongside the node controller and publishes an allowlisted snapshot/dispatches
+  commands via JNI polling. It also publishes the active provider's location catalog (`Tailnet.controlLocations`, only
+  when it changes or a new node runs); the node keeps the last one for a listener that starts later, and the bridge
+  serves it read-only as `GET /v1/locations` (countries) and `/v1/locations/CC` (one country). Never serialize whole settings, profiles, accounts or raw errors to RPC.
+  Proxy disconnect preserves tailnet management; no remote tailnet disable or backup import endpoint.
+- Roles are read/control. Check pins on TLS, every request and queued dispatch. Bounded receipts are volatile:
+  ten-minute deduplication, 30-second queued expiry, new instanceId on listener restart. `dispatched` means
+  submitted to Android, never a guarantee of a checked connection. The control center owns device leases.
+- Protocol/provisioning: `docs/CONTROL-API.md`; copyable control-center prompt: `docs/CONTROL-CENTER-HANDOFF.md`.
+  `CGO_ENABLED=0 go test ./cmd/... ./internal/...` includes mTLS/role/revocation/queue tests and an HTTPS
+  exchange between two actual tsnet test nodes. Race checks: `CGO_ENABLED=1 go test -race ./internal/control ./internal/tailnet`.
