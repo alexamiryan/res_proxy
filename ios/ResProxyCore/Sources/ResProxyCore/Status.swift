@@ -32,6 +32,11 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     public var repairs = 0
     /// Apps' traffic is held back: the exit IP hasn't passed the reputation check (yet).
     public var trafficBlocked = true
+    /// The chain in use (`Chain.id`) and its hops in order (`HopKind` raw values); nil before connecting.
+    public var chainId: String?
+    public var hops: [String]?
+    /// Set when the exit IP didn't pass but traffic is allowed anyway (warn-only, or a VPN / exit-node exit).
+    public var ipWarning: String?
 
     public init(phase: Phase = .DISCONNECTED, message: String? = nil) { self.phase = phase; self.message = message }
 

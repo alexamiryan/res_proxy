@@ -52,7 +52,10 @@ final class TunnelController {
     private static let engineReason = "tunnel engine"
 
     private(set) var status = TunnelStatus()
+    /// The proxy hop's profile; nil when the active chain doesn't end in a proxy.
     private var profile: Profile?
+    /// connect() set up a chain (with or without a proxy); false after teardown.
+    private var running = false
     /// wg-quick text of the VPN the proxy is reached through, when chaining.
     private var chainConfig: String?
     private var chainParsed: WireGuardConfig?
@@ -318,7 +321,9 @@ final class TunnelController {
             tun: "\(s.bypassLan)",
             upstream: [s.provider.rawValue, cs.protocol.rawValue, "\(cs.sticky)", "\(cs.lifetimeMinutes)",
                        cs.gateway(s.provider).map { "\($0.host):\($0.port)" } ?? "", acc?.username ?? "", acc?.password ?? "",
-                       "\(s.chainEnabled)", s.vpnExit, vpn, s.proxyType.rawValue, st].joined(separator: "\u{1}"))
+                       "\(s.chainEnabled)", s.vpnExit, vpn, s.proxyType.rawValue, st, s.activeChain,
+                       s.chain.hops.map(\.kind.rawValue).joined(separator: ">"), s.chain.dns.mode.rawValue,
+                       s.chain.dns.servers.joined(separator: ",")].joined(separator: "\u{1}"))
     }
 
     /// Settings saved by the app (debounced, so typing in a field rebuilds once).
@@ -343,7 +348,7 @@ final class TunnelController {
         } else if now.upstream != built.upstream {
             log.info("connection settings changed, rebuilding upstream")
             await lock.run {
-                guard profile != nil else { return }
+                guard running else { return }
                 builtWith = now
                 await blockTraffic()
                 update { $0.phase = .CONNECTING; $0.exitIp = nil; $0.report = nil; $0.message = "Applying new settings…" }
@@ -369,27 +374,38 @@ final class TunnelController {
             // Network settings stay applied (same utun) across a reconnect, so nothing leaks meanwhile.
             await teardown(keepTun: true)
             let s0 = store.settings()
-            if s0.connection.sticky && s0.proxyType == .RESIDENTIAL {
+            if s0.chain.hop(.PROXY) != nil && s0.connection.sticky && s0.proxyType == .RESIDENTIAL {
                 // Remember the session for this provider + location (new one if none), so switching back reuses it.
                 store.updateSettings(notify: false) { $0 = $0.withSession($0.sessionId.isEmpty ? Presets.newSessionId() : $0.sessionId) }
             }
             let s = store.settings()
             killSwitch = s.killSwitch
             bypassLan = s.bypassLan
-            guard let acc = store.account(s.provider), acc.ready(s.proxyType) else {
-                return fail(s.proxyType == .RESIDENTIAL ? "Add your \(s.provider.label) account first"
-                                : "Add your \(s.provider.label) \(s.proxyType.shortLabel) proxies first (Settings → Providers)", started)
+            let chain = s.chain
+            if chain.hop(.EXIT) != nil {
+                return fail("Tailnet exit nodes aren't supported in this build yet: choose another chain", started)
             }
-            let p = Profile(account: acc, settings: s)
+            var p: Profile?
+            if chain.hop(.PROXY) != nil {
+                guard let acc = store.account(s.provider), acc.ready(s.proxyType) else {
+                    return fail(s.proxyType == .RESIDENTIAL ? "Add your \(s.provider.label) account first"
+                                    : "Add your \(s.provider.label) \(s.proxyType.shortLabel) proxies first (Settings → Providers)", started)
+                }
+                p = Profile(account: acc, settings: s)
+            }
             profile = p
+            running = true
             tailnetOnly = false
-            log.info("connect: \(displayName(p, s)), VPN \(s.chainEnabled ? s.vpnExit : "off"), kill switch \(s.killSwitch ? "on" : "off")\(s.ipLocked ? ", IP kept" : "")")
+            let hops = chain.hops.map(\.kind.rawValue)
+            log.info("connect: chain “\(chain.name)” [\(hops.isEmpty ? "direct" : hops.joined(separator: " → "))]\(p.map { ", " + displayName($0, s) } ?? ""), VPN \(s.chainEnabled ? s.vpnExit : "off"), DNS \(chain.dns.mode == .CUSTOM ? chain.dns.servers.joined(separator: ", ") : "auto"), kill switch \(s.killSwitch ? "on" : "off")\(s.ipLocked ? ", IP kept" : "")\(s.badIpAction == .WARN ? ", bad IPs warn only" : "")")
             builtWith = keys()
             status = TunnelStatus(phase: .CONNECTING)
             update {
-                $0.profileId = profileKey(p)
-                $0.profileName = displayName(p, s)
-                $0.sessionId = p.sessionId
+                $0.profileId = p.map(profileKey) ?? "chain:" + chain.id
+                $0.profileName = p.map { displayName($0, s) } ?? chain.name
+                $0.sessionId = p?.sessionId
+                $0.chainId = chain.id
+                $0.hops = hops
             }
             store.updateSettings(notify: false) { $0.wasConnected = true }
             // Capture all traffic before any upstream I/O.
@@ -399,7 +415,7 @@ final class TunnelController {
                 return fail("Couldn't set up the VPN interface: \(error.localizedDescription)", started)
             }
             started?(nil)
-            workers = [Task { await self.statsLoop(p.provider.rawValue) }, Task { await self.healthLoop() }, Task { await self.balanceLoop() }]
+            workers = [Task { await self.statsLoop(p?.provider.rawValue ?? "chain:" + chain.id) }, Task { await self.healthLoop() }, Task { await self.balanceLoop() }]
             startPathMonitor()
             guard await reloadChain() else { return }
             do {
@@ -610,6 +626,23 @@ final class TunnelController {
     /// hev keeps running unless `restartEngine` (see `startUpstream`).
     private func rebuild(restartEngine: Bool = false) async -> Bool {
         var s = store.settings()
+        update { $0.chainId = s.chain.id; $0.hops = s.chain.hops.map(\.kind.rawValue) }
+        if s.chain.hop(.EXIT) != nil {
+            _ = await onProxyFailure(UserError("Tailnet exit nodes aren't supported in this build yet"))
+            return false
+        }
+        guard s.chain.hop(.PROXY) != nil else {
+            profile = nil
+            update { $0.profileId = "chain:" + s.chain.id; $0.profileName = s.chain.name; $0.sessionId = nil }
+            do {
+                try await startUpstream(nil, restartEngine: restartEngine)
+                return true
+            } catch {
+                log.warning("upstream restart failed: \(error.localizedDescription)")
+                _ = await onProxyFailure(error)
+                return false
+            }
+        }
         guard let acc = store.account(s.provider), acc.ready(s.proxyType) else { return false }
         if s.proxyType == .RESIDENTIAL && s.connection.sticky && s.sessionId.isEmpty {
             // E.g. back from ISP / mobile: never run a sticky profile without a session (every connection a new IP).
@@ -654,6 +687,7 @@ final class TunnelController {
         upstreamUp = false
         chainConfig = nil; chainParsed = nil; chainBroken = false
         profile = nil
+        running = false
         builtWith = nil
         failedRepairs = 0
         hevBase = (0, 0); hevLast = (0, 0)
@@ -711,14 +745,28 @@ final class TunnelController {
     /// which don't go through the TUN, stay green. While the upstream is down, the front refuses connections.
     private var loggedBufferCap = false
 
-    private func startUpstream(_ p: Profile, restartEngine: Bool = false) async throws {
+    private func startUpstream(_ p: Profile?, restartEngine: Bool = false) async throws {
         if chainBroken { throw UserError("VPN is not available") }
         if restartEngine || hev.died { hev.stop() }
         upstreamUp = false
-        let ep = try endpoint(p)
-        var args: [String: Any] = ["upstream": Bridge.endpointJSON(ep), "token": randomId(24)]
-        if let cfg = chainConfig { args["wg"] = cfg; chainStartedAt = Date() }
-        _ = try await Bridge.call("start", args)
+        // The active chain's hops in order (shared/FORMAT.md → Chains); the bridge never runs a shorter one.
+        let chain = store.settings().chain
+        var hops: [[String: Any]] = []
+        for h in chain.hops {
+            switch h.kind {
+            case .VPN:
+                guard let cfg = chainConfig else { throw UserError("VPN is not available") }
+                hops.append(["kind": "VPN", "wg": cfg]); chainStartedAt = Date()
+            case .PROXY:
+                guard let p else { throw UserError("No proxy account for this chain") }
+                hops.append(["kind": "PROXY", "proxy": Bridge.endpointJSON(try endpoint(p))])
+            case .EXIT:
+                throw UserError("Tailnet exit nodes aren't supported in this build yet")
+            }
+        }
+        var args: [String: Any] = ["hops": hops, "token": randomId(24)]
+        if chain.dns.mode == .CUSTOM && !chain.dns.servers.isEmpty { args["dns"] = chain.dns.servers }
+        _ = try await Bridge.call("chain", args)
         if chainConfig != nil, !loggedBufferCap, let st = try? await Bridge.call("status"), let capped = st["vpnBuffersCapped"] as? Bool {
             loggedBufferCap = true
             if capped { log.info("VPN: TCP buffers capped") } else { log.warning("VPN: TCP buffers not capped (wireguard-go changed?)") }
@@ -814,7 +862,7 @@ final class TunnelController {
         checkTask?.cancel()
         let mullvad: Bool = { if case .mullvad = VpnExit.parse(store.settings().vpnExit) { return true }; return false }()
         await lock.run {
-            guard profile != nil else { return }
+            guard running else { return }
             if chainConfig != nil && mullvad && reason.hasPrefix("VPN") { await verifyMullvadDevice() }
             chainBroken = false
             guard await reloadChain() else { return }
@@ -1035,7 +1083,7 @@ final class TunnelController {
                 let r = try await Bridge.call("probe")
                 fails = 0; deadExitProbes = 0
                 // Upstream up but hev never started (e.g. the utun wasn't found): start it.
-                if !hev.running && !hev.died && profile != nil { await lock.run { _ = await rebuild() } }
+                if !hev.running && !hev.died && running { await lock.run { _ = await rebuild() } }
                 if status.phase == .PROXY_DOWN {
                     update { $0.phase = .CONNECTED; $0.message = "Proxy reachable again" }
                     if (status.exitIp == nil || !gateOpen) && checkTask == nil { launchCheck(force: false) }
@@ -1089,7 +1137,11 @@ final class TunnelController {
     /// "New IP" by the user (the app asks twice first when the IP is kept): residential gets a new sticky session, ISP
     /// the account's next ISP proxy, mobile a new IP from its change-IP link (or the next proxy without one).
     func rotate() {
-        guard status.isActive, let p = profile else { return }
+        guard status.isActive else { return }
+        guard let p = profile else {
+            update { $0.message = "This chain doesn't end in a proxy: its IP can't be changed here" }
+            return
+        }
         waitingForUser = false
         guard let st = p.staticProxy else {
             Task {
@@ -1203,8 +1255,9 @@ final class TunnelController {
         // ISP proxies auto-rotate already tried in this check: each is tried once.
         var tried = Set<String>()
         while !Task.isCancelled {
-            guard upstreamUp, let p = profile else { return }
-            if let st = p.staticProxy { tried.insert(st.id) }
+            guard upstreamUp, running else { return }
+            let p = profile
+            if let st = p?.staticProxy { tried.insert(st.id) }
             update { $0.checking = true; $0.rotationAttempt = attempt }
             let latency: Int
             do {
@@ -1227,6 +1280,8 @@ final class TunnelController {
                 update { $0.checking = false }
                 return
             }
+            // Warn only: the user's choice, and always for a VPN or exit-node exit (nothing here can change its IP).
+            let warnOnly = s.badIpAction == .WARN || p == nil
             let report: ReputationReport
             do {
                 let ip = try await exitIp()
@@ -1236,6 +1291,11 @@ final class TunnelController {
                 report = await check(ip, force: force)
             } catch {
                 if Task.isCancelled { return }
+                if warnOnly {
+                    await allowTraffic(nil)
+                    update { $0.checking = false; $0.message = nil; $0.ipWarning = "Couldn't check the IP (\(error.localizedDescription))" }
+                    return
+                }
                 // The health loop tries again.
                 update { $0.checking = false; $0.message = "Couldn't check the IP (\(error.localizedDescription)) — traffic blocked, retrying" }
                 return
@@ -1243,18 +1303,32 @@ final class TunnelController {
             if Task.isCancelled { return }
             update { $0.report = report; $0.checking = false }
             if report.verdict == .UNKNOWN {
+                if warnOnly {
+                    await allowTraffic(report.ip)
+                    update { $0.message = nil; $0.ipWarning = "No reputation source answered" }
+                    return
+                }
                 update { $0.message = "No reputation source answered — traffic blocked, retrying" }
                 return
             }
             if report.verdict.severity < s.rotateThreshold.severity {
                 await allowTraffic(report.ip)
-                update { $0.message = nil }
+                update { $0.message = nil; $0.ipWarning = nil }
                 if attempt > 0 { notify("Found \(report.verdict.word) IP \(report.ip) after \(attempt) rotation(s)") }
+                return
+            }
+            let word = report.verdict.word
+            guard let p, !warnOnly else {
+                if cleanIp != report.ip {
+                    log.info("exit IP \(report.ip) is \(word): traffic allowed (warn only)")
+                    notify("Exit IP \(report.ip) is \(word) — traffic is not blocked (warn only)")
+                }
+                await allowTraffic(report.ip)
+                update { $0.message = nil; $0.ipWarning = "IP is \(word)" }
                 return
             }
             await blockTraffic()
             let st = p.staticProxy
-            let word = report.verdict.word
             // ISP IPs are often listed as hosting, which counts as suspicious.
             let hint = st?.type == .ISP && report.verdict == .SUSPICIOUS
                 ? " ISP IPs are often listed as hosting: to use it anyway, set “Accept an IP only if it is” to Not bad in Settings → IP reputation."

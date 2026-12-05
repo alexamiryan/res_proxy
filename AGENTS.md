@@ -36,6 +36,9 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   still sets provider / location / VPN) are pushed into the active chain; then the legacy fields are mirrored. So
   existing screens and the tunnels keep working while the chain UI and engine land. Setting legacy fields without a
   save (straight on a decoded struct) is undone by the next decode.
+- iOS tunnel (slice 1): starts the active chain with the bridge's `chain` command; `profile` exists only when the chain
+  ends in a proxy (`running` = a chain is up); no rotation for other exits; EXIT hops fail with a message for now.
+  Status has `chainId`, `hops`, `ipWarning`.
 - Plan (Dec 2026): iOS first in device-tested slices (one active chain + home redesign + warn-only; then exit nodes incl.
   Mullvad ones, DNS, per-hop latency; then rules, imports, widgets / Shortcuts / pause, copying chains over the tailnet;
   VPN → tailnet last, it needs a patched tailscale), then Android. Exit nodes: `internal/tailnet/exitnode_test.go`
@@ -234,6 +237,9 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
    off leaves traffic blocked until "New IP". Failed or UNKNOWN checks are retried by the health loop. Turning
    checks off opens the gate. Tailnet traffic is the deliberate exception: it never uses the exit IP, so it skips the
    gate (and works while the proxy is down, as long as the relay runs).
+   Warn only (`badIpAction = WARN`, and always when the chain doesn't end in a proxy: nothing can change a VPN's
+   or exit node's IP from here): the gate still waits for the check, then opens whatever the verdict, with
+   `ipWarning` in the status (iOS so far).
 4. **Kill switch** on (default): failures put the tunnel into `PROXY_DOWN` with traffic blocked, and it keeps
    retrying. Off: traffic goes direct while it keeps retrying.
 5. **On stays on.** Once the user turns the tunnel on (`wasConnected`), only Disconnect (app, notification, tile) or
