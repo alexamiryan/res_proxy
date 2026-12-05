@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -27,6 +28,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"resproxy/wgbridge/internal/control"
 
 	"tailscale.com/envknob"
 	"tailscale.com/ipn"
@@ -94,12 +97,14 @@ type Status struct {
 
 // Node is a running tailnet node.
 type Node struct {
-	cfg       Config
-	srv       *tsnet.Server
-	socks     net.Listener
-	socksPass string
-	ctx       context.Context
-	cancel    context.CancelFunc
+	control       *control.Bridge
+	controlServer *http.Server
+	cfg           Config
+	srv           *tsnet.Server
+	socks         net.Listener
+	socksPass     string
+	ctx           context.Context
+	cancel        context.CancelFunc
 
 	mu     sync.Mutex
 	status Status
@@ -202,6 +207,10 @@ func Start(cfg Config) (*Node, error) {
 	n.socks, n.socksPass = ln, hex.EncodeToString(pw[:])
 	s5 := &socks5.Server{Username: SocksUser, Password: n.socksPass, Dialer: n.dialPeer, Logf: func(string, ...any) {}}
 	go s5.Serve(ln)
+	// Control failure must not bring down the VPN or expose a fallback port.
+	if err := n.startControl(); err != nil {
+		logf("control API unavailable")
+	}
 	go n.poll()
 	return n, nil
 }
@@ -226,6 +235,9 @@ func (n *Node) Dial(ctx context.Context, host string, port int) (net.Conn, error
 // Close stops the node (it stays registered in the tailnet).
 func (n *Node) Close() {
 	n.cancel()
+	if n.controlServer != nil {
+		n.controlServer.Close()
+	}
 	if n.socks != nil {
 		n.socks.Close()
 	}
@@ -567,6 +579,10 @@ func (n *Node) inboundHandler(src, dst netip.AddrPort) (func(net.Conn), bool) {
 	if !mine {
 		return nil, true // reject
 	}
+	// Management port is reserved even when disabled or initialization failed.
+	if dst.Port() == control.Port {
+		return nil, true
+	}
 	target := n.localTarget(int(dst.Port()))
 	if target == "" {
 		return nil, true
@@ -610,4 +626,13 @@ func closeWrite(c net.Conn) {
 	if cw, ok := c.(interface{ CloseWrite() error }); ok {
 		cw.CloseWrite()
 	}
+}
+
+// ControlExchange is called only by the in-process Android controller.
+func (n *Node) ControlExchange(snapshot, id, result string) string {
+	if n.control == nil {
+		return ""
+	}
+	n.control.Update(snapshot, id, result)
+	return n.control.Next()
 }

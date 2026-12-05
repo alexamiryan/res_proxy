@@ -181,6 +181,11 @@ object Tailnet : TailnetRoute {
         override fun open(host: String, port: Int): Socket = throw SocksRefusedException("Tailnet is not connected", 4)
     }
 
+    fun controlExchange(snapshot: String, id: String, result: String): String =
+        if (available && running) nativeControlExchange(snapshot, id, result) else ""
+
+    @JvmStatic private external fun nativeControlExchange(snapshot: String, id: String, result: String): String
+
     const val SOCKS_USER = "tailnet"
     /** DNS server of the tailnet-only VPN (Tailscale's own, inside 100.64/10): answered by [TailnetDns]. */
     const val DNS = "100.100.100.100"
