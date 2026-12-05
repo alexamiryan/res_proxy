@@ -190,7 +190,8 @@ shown as a link and a QR code. JSON: `{v: 1, chain: Chain, vpnProfile?: VpnProfi
   added under a new id unless the same config already exists (then the hop points at that one); DNS addresses equal to
   a saved server's address become that server again. Hops the device can't use yet show as missing.
 
-The Import page (iOS: Settings → Import, Android to follow) takes a QR code, pasted text, a file or such a link and
+The Import page (Settings → Import; iOS scans QR codes itself, on Android the camera app opens a scanned link in the
+app; vector: `test-vectors/chain-links.json`) takes a QR code, pasted text, a file or such a link and
 classifies it: a chain link, a backup (`resproxy-backup-v1:`), a WireGuard config (`[Interface]` that parses; named after
 the endpoint's first label or the file name), proxy lines (the pasted-list parser), else nothing.
 

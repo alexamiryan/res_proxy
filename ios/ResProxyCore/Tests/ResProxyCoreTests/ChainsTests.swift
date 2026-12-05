@@ -137,6 +137,27 @@ final class ChainsTests: XCTestCase {
         XCTAssertNotNil(p.refused[exitA.id])  // another exit node
     }
 
+    /// shared/test-vectors/chain-links.json: the same links and import result as Android.
+    func testChainLinkSharedVector() throws {
+        let o = try JSONSerialization.jsonObject(with: Data(contentsOf: VEC.appendingPathComponent("chain-links.json"))) as! [String: Any]
+        let share = try XCTUnwrap(ChainShare.parse(o["link"] as! String))
+        let want = try JSONDecoder().decode(ChainShare.self, from: JSONSerialization.data(withJSONObject: o["share"]!))
+        XCTAssertEqual(share, want)
+        XCTAssertEqual(ChainShare.parse(o["extra"] as! String), share)
+        for b in o["bad"] as! [String] { XCTAssertNil(ChainShare.parse(b), b) }
+        XCTAssertEqual(ChainShare.parse(share.link), share)
+        var s = try JSONDecoder().decode(AppSettings.self, from: JSONSerialization.data(withJSONObject: o["receiver"]!))
+        let (id, profiles) = s.importChain(share, profiles: [])
+        let c = try XCTUnwrap(s.chains.first { $0.id == id })
+        let im = o["imported"] as! [String: Any]
+        XCTAssertEqual(c.name, im["name"] as? String)
+        XCTAssertEqual(c.dns.servers, im["dns"] as! [String])
+        XCTAssertEqual(c.badIpAction?.rawValue, im["badIpAction"] as? String)
+        XCTAssertEqual(c.hops.map(\.kind.rawValue), im["hopKinds"] as! [String])
+        XCTAssertEqual(profiles.map(\.name), [im["vpnProfileName"] as! String])
+        XCTAssertEqual(c.hop(.VPN)?.vpn, "wg:" + profiles[0].id)
+    }
+
     /// shared/test-vectors/rules.json: the same plans as Android (the matcher there is Go's on iOS).
     func testRulePlanSharedVector() throws {
         let root = try JSONSerialization.jsonObject(with: Data(contentsOf: VEC.appendingPathComponent("rules.json"))) as! [String: Any]

@@ -84,6 +84,10 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   never the active chain). Rule bytes are counted apart (`rules.up/down`, out of usage, kept across rotations). While
   any rule applies, UDP ASSOCIATE is refused (no target to match). Rule chains sharing the active VPN are rebuilt after
   every active rebuild (`apply(activeRebuilt)`); the exit-node pref is the rule chains' while the active chain has none.
+- Import / share (Android): `data/Imports.kt` (`Importer.classify`, `ChainShare`, `shareChain` / `importChain`, as iOS;
+  shared vector `chain-links.json`), `ui/ImportSection.kt` (Settings → Import, `ShareChainDialog` with a zxing QR, the
+  chain chips' ⋮ → Share…). `resproxy://chain` links open MainActivity (intent filter) → `IncomingImport` → Import page.
+  No in-app QR scanner (the camera app opens the link); no `.conf` file association (Choose a file).
 - Plan (Dec 2026): iOS first in device-tested slices (one active chain + home redesign + warn-only; then exit nodes incl.
   Mullvad ones, DNS, per-hop latency; then rules, imports, widgets / Shortcuts / pause, copying chains over the tailnet;
   VPN → tailnet last, it needs a patched tailscale), then Android. Exit nodes: `internal/tailnet/exitnode_test.go`

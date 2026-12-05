@@ -65,6 +65,7 @@ fun ChainStrip(s: AppSettings, onSwitch: (Chain) -> Unit) {
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<Chain?>(null) }
     var deleting by remember { mutableStateOf<Chain?>(null) }
+    var sharing by remember { mutableStateOf<Chain?>(null) }
     val active = s.chain
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -85,10 +86,12 @@ fun ChainStrip(s: AppSettings, onSwitch: (Chain) -> Unit) {
                     scope.launch { c.settings.update { it.addChain(active.id) } }
                 })
                 DropdownMenuItem(text = { Text("Rename…") }, onClick = { menu = false; renaming = active })
+                DropdownMenuItem(text = { Text("Share…") }, onClick = { menu = false; sharing = active })
                 if (s.chains.size > 1) DropdownMenuItem(text = { Text("Delete…") }, onClick = { menu = false; deleting = active })
             }
         }
     }
+    sharing?.let { ch -> ShareChainDialog(s, ch) { sharing = null } }
     renaming?.let { ch ->
         var name by remember(ch.id) { mutableStateOf(ch.name) }
         AlertDialog(

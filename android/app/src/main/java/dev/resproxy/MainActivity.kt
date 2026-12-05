@@ -10,6 +10,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.produceState
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -41,11 +43,18 @@ class MainActivity : ComponentActivity() {
         ) {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+        takeIncoming(intent)
         setContent {
             ResProxyTheme {
                 val ready by produceState(false) { container.ready.await(); value = true }
                 if (!ready) return@ResProxyTheme
                 val nav = rememberNavController()
+                val incoming by dev.resproxy.ui.IncomingImport.text.collectAsState()
+                LaunchedEffect(incoming) {
+                    if (incoming != null && nav.currentBackStackEntry?.arguments?.getString("page") != SettingsPage.IMPORT.name) {
+                        nav.navigate("settings/${SettingsPage.IMPORT.name}")
+                    }
+                }
                 NavHost(nav, startDestination = "home") {
                     composable("home") {
                         HomeScreen(
@@ -75,6 +84,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        takeIncoming(intent)
+    }
+
+    /** A resproxy://chain link (camera app, browser, messenger): the Import page shows it. */
+    private fun takeIncoming(intent: android.content.Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme == "resproxy" && data.host == "chain") dev.resproxy.ui.IncomingImport.text.value = data.toString()
     }
 
     /** Opening the app (or coming back to it) restarts the tunnel if the user had it on and it isn't running. */

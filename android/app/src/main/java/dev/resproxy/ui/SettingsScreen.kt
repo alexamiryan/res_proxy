@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.automirrored.filled.Rule
 import dev.resproxy.data.dnsLabel
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -72,7 +73,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class SettingsPage(val title: String) {
-    VPN("VPN"), TAILNET("Tailnet"), DNS("DNS"), RULES("Site rules"), SPLIT("Split tunnelling"), PROTECTION("Protection"), REPUTATION("IP reputation"), BACKUP("Backup & transfer"), USAGE("Data usage"), ADVANCED("Advanced"), DIAGNOSTICS("Diagnostics")
+    VPN("VPN"), TAILNET("Tailnet"), DNS("DNS"), RULES("Site rules"), IMPORT("Import"), SPLIT("Split tunnelling"), PROTECTION("Protection"), REPUTATION("IP reputation"), BACKUP("Backup & transfer"), USAGE("Data usage"), ADVANCED("Advanced"), DIAGNOSTICS("Diagnostics")
 }
 
 /** Settings home: accounts plus one row per page. */
@@ -147,6 +148,8 @@ fun SettingsScreen(onBack: () -> Unit, onAccount: (Provider) -> Unit, onPage: (S
                 Icons.Default.Backup, onClick = { onPage(SettingsPage.BACKUP) },
             )
             GroupDivider()
+            SettingRow("Import", "Chain links, WireGuard configs, proxy lists", Icons.Default.Download, onClick = { onPage(SettingsPage.IMPORT) })
+            GroupDivider()
             SettingRow("Data usage", "Traffic per provider", Icons.Default.DataUsage, onClick = { onPage(SettingsPage.USAGE) })
             GroupDivider()
             SettingRow("Advanced", "Protocol, session, gateway, routing", Icons.Default.Tune, onClick = { onPage(SettingsPage.ADVANCED) })
@@ -179,6 +182,7 @@ fun SettingsPageScreen(page: SettingsPage, onBack: () -> Unit) {
             SettingsPage.TAILNET -> TailnetSettingsPage(s, ::update)
             SettingsPage.DNS -> DnsSettings(s) { f -> update(f) }
             SettingsPage.RULES -> RulesSettings(s) { f -> update(f) }
+            SettingsPage.IMPORT -> ImportSettings(s)
             SettingsPage.SPLIT -> SplitSettings(s, ::updateConn) { pickingApps = true }
             SettingsPage.PROTECTION -> {
                 SettingsGroup {

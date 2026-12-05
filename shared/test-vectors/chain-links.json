@@ -1,0 +1,82 @@
+{
+  "comment": "Chain links (shared/FORMAT.md \u2192 Chain links): every platform parses `link` to `share`; `extra` adds `&\u2026` (ignored); `bad` must not parse. Importing `share` into settings with a saved Quad9 DoH server and no profiles gives `imported`.",
+  "link": "resproxy://chain?d=eyJ2IjoxLCJjaGFpbiI6eyJpZCI6Imszajl4MGFhIiwibmFtZSI6IldvcmsiLCJob3BzIjpbeyJraW5kIjoiVlBOIiwidnBuIjoid2c6cDEifSx7ImtpbmQiOiJQUk9YWSIsInByb3ZpZGVyIjoiR0VPTk9ERSIsInByb3h5VHlwZSI6IlJFU0lERU5USUFMIiwicHJveHlJZCI6IiIsImxvY2F0aW9uIjp7ImNvdW50cnkiOiJkZSIsImNvdW50cnlOYW1lIjoiR2VybWFueSIsInN0YXRlIjoiIiwic3RhdGVOYW1lIjoiIiwiY2l0eSI6ImJlcmxpbiIsImNpdHlOYW1lIjoiQmVybGluIn19XSwiZG5zIjp7Im1vZGUiOiJDVVNUT00iLCJzZXJ2ZXJzIjpbImh0dHBzOi8vZG5zLnF1YWQ5Lm5ldC9kbnMtcXVlcnkiLCI5LjkuOS45Il19LCJiYWRJcEFjdGlvbiI6IldBUk4ifSwidnBuUHJvZmlsZSI6eyJpZCI6InAxIiwibmFtZSI6ImhvbWUiLCJjb25maWciOiJbSW50ZXJmYWNlXVxuUHJpdmF0ZUtleSA9IHlBbno1VEYrbFhYSnRlMTR0amkzemxNTnEraGQycllVSWdKQmdCM2ZCbWs9XG5BZGRyZXNzID0gMTAuMC4wLjIvMzJcblxuW1BlZXJdXG5QdWJsaWNLZXkgPSB4VElCQTVyYm9Vdm5INGh0b2RqYjZlNjk3UWpMRVJ0MU5BQjRtWnFwOERnPVxuRW5kcG9pbnQgPSB2cG4uZXhhbXBsZS5uZXQ6NTE4MjBcbkFsbG93ZWRJUHMgPSAwLjAuMC4wLzBcbiJ9fQ",
+  "extra": "resproxy://chain?d=eyJ2IjoxLCJjaGFpbiI6eyJpZCI6Imszajl4MGFhIiwibmFtZSI6IldvcmsiLCJob3BzIjpbeyJraW5kIjoiVlBOIiwidnBuIjoid2c6cDEifSx7ImtpbmQiOiJQUk9YWSIsInByb3ZpZGVyIjoiR0VPTk9ERSIsInByb3h5VHlwZSI6IlJFU0lERU5USUFMIiwicHJveHlJZCI6IiIsImxvY2F0aW9uIjp7ImNvdW50cnkiOiJkZSIsImNvdW50cnlOYW1lIjoiR2VybWFueSIsInN0YXRlIjoiIiwic3RhdGVOYW1lIjoiIiwiY2l0eSI6ImJlcmxpbiIsImNpdHlOYW1lIjoiQmVybGluIn19XSwiZG5zIjp7Im1vZGUiOiJDVVNUT00iLCJzZXJ2ZXJzIjpbImh0dHBzOi8vZG5zLnF1YWQ5Lm5ldC9kbnMtcXVlcnkiLCI5LjkuOS45Il19LCJiYWRJcEFjdGlvbiI6IldBUk4ifSwidnBuUHJvZmlsZSI6eyJpZCI6InAxIiwibmFtZSI6ImhvbWUiLCJjb25maWciOiJbSW50ZXJmYWNlXVxuUHJpdmF0ZUtleSA9IHlBbno1VEYrbFhYSnRlMTR0amkzemxNTnEraGQycllVSWdKQmdCM2ZCbWs9XG5BZGRyZXNzID0gMTAuMC4wLjIvMzJcblxuW1BlZXJdXG5QdWJsaWNLZXkgPSB4VElCQTVyYm9Vdm5INGh0b2RqYjZlNjk3UWpMRVJ0MU5BQjRtWnFwOERnPVxuRW5kcG9pbnQgPSB2cG4uZXhhbXBsZS5uZXQ6NTE4MjBcbkFsbG93ZWRJUHMgPSAwLjAuMC4wLzBcbiJ9fQ&from=qr",
+  "share": {
+    "v": 1,
+    "chain": {
+      "id": "k3j9x0aa",
+      "name": "Work",
+      "hops": [
+        {
+          "kind": "VPN",
+          "vpn": "wg:p1"
+        },
+        {
+          "kind": "PROXY",
+          "provider": "GEONODE",
+          "proxyType": "RESIDENTIAL",
+          "proxyId": "",
+          "location": {
+            "country": "de",
+            "countryName": "Germany",
+            "state": "",
+            "stateName": "",
+            "city": "berlin",
+            "cityName": "Berlin"
+          }
+        }
+      ],
+      "dns": {
+        "mode": "CUSTOM",
+        "servers": [
+          "https://dns.quad9.net/dns-query",
+          "9.9.9.9"
+        ]
+      },
+      "badIpAction": "WARN"
+    },
+    "vpnProfile": {
+      "id": "p1",
+      "name": "home",
+      "config": "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.0.0.2/32\n\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nEndpoint = vpn.example.net:51820\nAllowedIPs = 0.0.0.0/0\n"
+    }
+  },
+  "bad": [
+    "resproxy://chain?d=",
+    "resproxy://chain?d=!!!",
+    "resproxy://open",
+    "https://example.com/?d=eyJ2IjoxLCJjaGFpbiI6eyJpZCI6Imszajl4MGFhIiwibmFtZSI6IldvcmsiLCJob3BzIjpbeyJraW5kIjoiVlBOIiwidnBuIjoid2c6cDEifSx7ImtpbmQiOiJQUk9YWSIsInByb3ZpZGVyIjoiR0VPTk9ERSIsInByb3h5VHlwZSI6IlJFU0lERU5USUFMIiwicHJveHlJZCI6IiIsImxvY2F0aW9uIjp7ImNvdW50cnkiOiJkZSIsImNvdW50cnlOYW1lIjoiR2VybWFueSIsInN0YXRlIjoiIiwic3RhdGVOYW1lIjoiIiwiY2l0eSI6ImJlcmxpbiIsImNpdHlOYW1lIjoiQmVybGluIn19XSwiZG5zIjp7Im1vZGUiOiJDVVNUT00iLCJzZXJ2ZXJzIjpbImh0dHBzOi8vZG5zLnF1YWQ5Lm5ldC9kbnMtcXVlcnkiLCI5LjkuOS45Il19LCJiYWRJcEFjdGlvbiI6IldBUk4ifSwidnBuUHJvZmlsZSI6eyJpZCI6InAxIiwibmFtZSI6ImhvbWUiLCJjb25maWciOiJbSW50ZXJmYWNlXVxuUHJpdmF0ZUtleSA9IHlBbno1VEYrbFhYSnRlMTR0amkzemxNTnEraGQycllVSWdKQmdCM2ZCbWs9XG5BZGRyZXNzID0gMTAuMC4wLjIvMzJcblxuW1BlZXJdXG5QdWJsaWNLZXkgPSB4VElCQTVyYm9Vdm5INGh0b2RqYjZlNjk3UWpMRVJ0MU5BQjRtWnFwOERnPVxuRW5kcG9pbnQgPSB2cG4uZXhhbXBsZS5uZXQ6NTE4MjBcbkFsbG93ZWRJUHMgPSAwLjAuMC4wLzBcbiJ9fQ"
+  ],
+  "receiver": {
+    "schema": 4,
+    "dnsServers": [
+      {
+        "id": "q9",
+        "name": "Quad9",
+        "address": "https://dns.quad9.net/dns-query"
+      }
+    ],
+    "chains": [
+      {
+        "id": "a",
+        "name": "Work",
+        "hops": []
+      }
+    ]
+  },
+  "imported": {
+    "name": "Work 2",
+    "vpnProfileName": "home",
+    "dns": [
+      "q9",
+      "9.9.9.9"
+    ],
+    "badIpAction": "WARN",
+    "hopKinds": [
+      "VPN",
+      "PROXY"
+    ],
+    "city": "berlin"
+  }
+}

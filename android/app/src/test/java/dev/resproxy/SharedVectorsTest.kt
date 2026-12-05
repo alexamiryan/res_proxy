@@ -14,6 +14,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import dev.resproxy.data.rulePlan
+import dev.resproxy.data.importChain
+import org.junit.Assert.assertTrue
 import kotlinx.serialization.json.contentOrNull
 import java.io.File
 
@@ -28,6 +30,35 @@ class SharedVectorsTest {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val passphrase = "correct horse battery staple"
     private val payload by lazy { json.decodeFromString(BackupPayload.serializer(), File(dir, "backup-payload.json").readText()) }
+
+    @Test fun chainLinksParseAndImport() {
+        val o = json.parseToJsonElement(File(dir, "chain-links.json").readText()).jsonObject
+        val link = o["link"]!!.jsonPrimitive.content
+        val share = dev.resproxy.data.ChainShare.parse(link)!!
+        val want = json.decodeFromJsonElement(dev.resproxy.data.ChainShare.serializer(), o["share"]!!)
+        assertEquals(want, share)
+        assertEquals("Work", share.chain.name)
+        assertEquals("berlin", share.chain.hops[1].location.city)
+        assertEquals(share, dev.resproxy.data.ChainShare.parse(o["extra"]!!.jsonPrimitive.content))
+        for (b in o["bad"]!!.jsonArray) assertEquals(b.toString(), null, dev.resproxy.data.ChainShare.parse(b.jsonPrimitive.content))
+        // Round trip through this platform's own link.
+        assertEquals(share, dev.resproxy.data.ChainShare.parse(share.link))
+        assertTrue(dev.resproxy.data.Importer.classify(link) is dev.resproxy.data.ImportContent.Chain)
+
+        val receiver = json.decodeFromJsonElement(dev.resproxy.data.AppSettings.serializer(), o["receiver"]!!)
+        val (s, id, profiles) = receiver.importChain(share, emptyList())
+        val c = s.chains.first { it.id == id }
+        val im = o["imported"]!!.jsonObject
+        assertEquals(im["name"]!!.jsonPrimitive.content, c.name)
+        assertEquals(im["dns"]!!.jsonArray.map { it.jsonPrimitive.content }, c.dns.servers)
+        assertEquals(im["badIpAction"]!!.jsonPrimitive.content, c.badIpAction)
+        assertEquals(im["hopKinds"]!!.jsonArray.map { it.jsonPrimitive.content }, c.hops.map { it.kind })
+        assertEquals(im["vpnProfileName"]!!.jsonPrimitive.content, profiles.single().name)
+        assertEquals("wg:" + profiles.single().id, c.hop(dev.resproxy.data.HopKind.VPN)!!.vpn)
+        // The same config again: no second profile.
+        val again = s.importChain(share, profiles)
+        assertEquals(profiles, again.third)
+    }
 
     @Test fun rulePlansMatchSharedCases() {
         val cases = json.parseToJsonElement(File(dir, "rules.json").readText()).jsonObject["cases"]!!.jsonArray

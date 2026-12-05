@@ -48,7 +48,7 @@ private enum class BackupDialog { EXPORT, IMPORT, PASSPHRASE }
 
 /** Settings block: passphrase-encrypted export / import of all settings and credentials. */
 @Composable
-fun BackupSection(importOnly: Boolean = false) {
+fun BackupSection(importOnly: Boolean = false, initialText: String? = null) {
     val ctx = LocalContext.current
     val c = ctx.container
     val scope = rememberCoroutineScope()
@@ -97,6 +97,8 @@ fun BackupSection(importOnly: Boolean = false) {
             message = "Backup saved"; reset()
         }
     }
+    // Text from Settings → Import: straight to the passphrase.
+    androidx.compose.runtime.LaunchedEffect(initialText) { initialText?.let { gotText(it) } }
     val openFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
