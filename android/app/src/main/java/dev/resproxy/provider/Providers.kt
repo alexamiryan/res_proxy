@@ -34,7 +34,6 @@ import kotlin.math.roundToLong
 data class Balance(
     val provider: Provider,
     val trafficLeftBytes: Long? = null,
-    val trafficUsedBytes: Long? = null,
     val money: Double? = null,
     val currency: String = "",
     val ispExpiry: Long? = null,
@@ -49,7 +48,6 @@ data class Balance(
  */
 fun Balance.keepingFrom(prev: Balance?): Balance = if (error == null || prev == null) this else copy(
     trafficLeftBytes = trafficLeftBytes ?: prev.trafficLeftBytes,
-    trafficUsedBytes = trafficUsedBytes ?: prev.trafficUsedBytes,
     money = money ?: prev.money,
     currency = currency.ifEmpty { prev.currency },
     ispExpiry = ispExpiry ?: prev.ispExpiry,
@@ -213,10 +211,10 @@ object Providers {
         return e["balance"].num() ?: throw IOException("mobileproxy.space didn't report the balance")
     }
 
-    /** Geonode `monitor-light/proxies`: bytes used (no documented figure for what's left). */
-    fun parseGeonodeUsage(body: String): Long =
+    /** Geonode `monitor-light/proxies`: traffic left in bytes (`data.bandwidth.data.default`). */
+    fun parseGeonodeTrafficLeft(body: String): Long =
         json.parseToJsonElement(body)["data"]["bandwidth"]["data"]["default"].num()?.toLong()
-            ?: throw IOException("Geonode didn't report the traffic used")
+            ?: throw IOException("Geonode didn't report the traffic left")
 
     // endregion
 
@@ -266,7 +264,7 @@ object Providers {
             }
             Provider.GEONODE -> ProviderLocations.geonodeAuth(a)?.let { (u, p) ->
                 attempt {
-                    b = b.copy(trafficUsedBytes = parseGeonodeUsage(get("https://monitor.geonode.com/monitor-light/proxies", mapOf("Authorization" to Credentials.basic(u, p)), "Geonode")))
+                    b = b.copy(trafficLeftBytes = parseGeonodeTrafficLeft(get("https://monitor.geonode.com/monitor-light/proxies", mapOf("Authorization" to Credentials.basic(u, p)), "Geonode")))
                 }
             }
             Provider.MOBILEPROXY -> if (a.apiToken.isNotBlank()) {

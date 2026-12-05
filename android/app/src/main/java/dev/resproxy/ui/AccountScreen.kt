@@ -387,7 +387,6 @@ internal fun balanceLines(provider: Provider, a: Account?, b: dev.resproxy.provi
     if (b == null) return emptyList()
     return listOfNotNull(
         b.trafficLeftBytes?.let { "Residential traffic left: ${Providers.formatBytes(it)}" },
-        b.trafficUsedBytes?.let { "Traffic used: ${Providers.formatBytes(it)}" },
         b.money?.let { "Account balance: ${String.format(java.util.Locale.US, "%.2f", it)} ${b.currency}".trim() },
         b.ispExpiry?.let { "ISP plan ${expiryText(it)}" },
         b.mobileExpiry?.let { "Mobile plan ${expiryText(it)}" },

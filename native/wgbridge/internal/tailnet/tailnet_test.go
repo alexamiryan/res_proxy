@@ -176,6 +176,17 @@ func TestTwoNodes(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "no device routes") {
 		t.Errorf("dial to unserved route: %v", err)
 	}
+	if st := a.Status(); st.DialFails != 1 || !strings.Contains(st.DialError, "no device routes") || st.DialFailingAt == 0 {
+		t.Errorf("failed dial not recorded: %d %q %d", st.DialFails, st.DialError, st.DialFailingAt)
+	}
+	if c, err := a.Dial(context.Background(), "beta", port); err != nil {
+		t.Fatalf("dial beta: %v", err)
+	} else {
+		c.Close()
+	}
+	if st := a.Status(); st.DialFails != 0 || st.DialError != "" || st.DialFailingAt != 0 {
+		t.Errorf("a working dial didn't clear the failures: %d %q", st.DialFails, st.DialError)
+	}
 	// Wrong password.
 	bad, _ := proxy.SOCKS5("tcp", "127.0.0.1:"+strconv.Itoa(socksPort), &proxy.Auth{User: SocksUser, Password: "x"}, proxy.Direct)
 	if c, err := bad.Dial("tcp", net.JoinHostPort("beta", strconv.Itoa(port))); err == nil {

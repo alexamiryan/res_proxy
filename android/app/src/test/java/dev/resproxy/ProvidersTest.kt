@@ -89,7 +89,7 @@ class ProvidersTest {
 
     @Test fun geonodeUsage() {
         val o = v["geonodeUsage"]!!.jsonObject
-        assertEquals(o["usedBytes"]!!.jsonPrimitive.long, Providers.parseGeonodeUsage(o["body"].toString()))
+        assertEquals(o["leftBytes"]!!.jsonPrimitive.long, Providers.parseGeonodeTrafficLeft(o["body"].toString()))
     }
 
     @Test fun refreshKeepsHandAddedProxiesAndLocalIds() {

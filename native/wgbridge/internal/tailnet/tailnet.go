@@ -90,6 +90,12 @@ type Status struct {
 	Error         string   `json:"error"`
 	InboundConns  int64    `json:"inboundConns"`
 	OutboundConns int64    `json:"outboundConns"`
+	// Dials to known devices that failed since the last one that worked (a device offline, or the node's paths
+	// went stale after network switches: the app restarts a node whose dials keep failing), with the last error
+	// and when the first of them failed (unix ms, 0 = none).
+	DialFails     int64  `json:"dialFails"`
+	DialError     string `json:"dialError"`
+	DialFailingAt int64  `json:"dialFailingAt"`
 }
 
 // Node is a running tailnet node.
@@ -113,6 +119,26 @@ type Node struct {
 	updated      time.Time
 
 	inbound, outbound counter
+
+	dialMu        sync.Mutex
+	dialFails     int64
+	dialError     string
+	dialFailingAt int64
+}
+
+// dialDone records a dial to a known device: a success clears the failure run.
+func (n *Node) dialDone(err error) {
+	n.dialMu.Lock()
+	defer n.dialMu.Unlock()
+	if err == nil {
+		n.dialFails, n.dialError, n.dialFailingAt = 0, "", 0
+		return
+	}
+	if n.dialFails == 0 {
+		n.dialFailingAt = time.Now().UnixMilli()
+	}
+	n.dialFails++
+	n.dialError = err.Error()
 }
 
 type counter struct {
@@ -432,6 +458,9 @@ func (n *Node) Status() Status {
 	}
 	s.InboundConns = n.inbound.get()
 	s.OutboundConns = n.outbound.get()
+	n.dialMu.Lock()
+	s.DialFails, s.DialError, s.DialFailingAt = n.dialFails, n.dialError, n.dialFailingAt
+	n.dialMu.Unlock()
 	return s
 }
 
@@ -531,12 +560,18 @@ func (n *Node) dialPeer(ctx context.Context, network, addr string) (net.Conn, er
 	target := netip.AddrPortFrom(ip, uint16(port))
 	if !InTailnetRange(ip) && !n.viaTailnet(ctx, target) {
 		// tsnet dials what no peer routes with a plain OS socket: that would go past the proxy (and its gate).
-		return nil, fmt.Errorf("tailnet: no device routes %s right now", ip)
+		err := fmt.Errorf("tailnet: no device routes %s right now", ip)
+		n.dialDone(err)
+		return nil, err
 	}
 	c, err := n.srv.Dial(ctx, "tcp", target.String())
 	if err == nil {
 		n.outbound.add()
+	} else if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+		// The app gave up first: says nothing about the node.
+		return nil, err
 	}
+	n.dialDone(err)
 	return c, err
 }
 

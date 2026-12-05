@@ -20,6 +20,11 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
     public var error = ""
     public var inboundConns: Int64 = 0
     public var outboundConns: Int64 = 0
+    /// Dials to known devices that failed since the last one that worked, the last error, and when the run of
+    /// failures began (unix ms, 0 = none).
+    public var dialFails: Int64 = 0
+    public var dialError = ""
+    public var dialFailingAt: Int64 = 0
 
     public init() {}
 
@@ -36,6 +41,9 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
         error = c.v("error", "")
         inboundConns = c.v("inboundConns", Int64(0))
         outboundConns = c.v("outboundConns", Int64(0))
+        dialFails = c.v("dialFails", Int64(0))
+        dialError = c.v("dialError", "")
+        dialFailingAt = c.v("dialFailingAt", Int64(0))
     }
 
     public var running: Bool { state == "Running" }

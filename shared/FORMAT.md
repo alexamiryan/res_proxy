@@ -166,7 +166,7 @@ value recovers).
   `ip`/`host`, `username`, `password`). A proxy whose host appears in an order gets that order's expiry; otherwise the
   soonest expiry of the matching product type (`product_name` containing "mobile"/"4g" = mobile, else ISP) is shown.
 - Geonode: `GET https://monitor.geonode.com/monitor-light/proxies`, Basic auth (dashboard login, else proxy login) →
-  `data.bandwidth.data.default` = bytes used (no documented remaining figure: shown, no alert).
+  `data.bandwidth.data.default` = traffic left in bytes (what the dashboard shows as remaining; low-traffic alert like IPRoyal).
 - mobileproxy.space: `GET https://mpsapi.com/api.html?command=get_my_proxy`, `Authorization: Bearer <apiToken>` → JSON
   array (numbers may be strings): `proxy_id`, `proxy_exp` (`YYYY-MM-DD HH:MM:SS`, taken as UTC+3), `proxy_hostname`,
   `proxy_host_ip`, `proxy_http_port`, `proxy_socks5_port`, `proxy_login`, `proxy_pass`, `proxy_geo`, `proxy_operator`,

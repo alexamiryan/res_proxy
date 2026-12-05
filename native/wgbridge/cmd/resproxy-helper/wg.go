@@ -215,6 +215,7 @@ func startWireGuard(conf string) (*wgTunnel, error) {
 	if err != nil {
 		return nil, err
 	}
+	tuneNetstack(n)
 	d := device.NewDevice(t, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "wg: "))
 	if err := d.IpcSet(u); err != nil {
 		d.Close()

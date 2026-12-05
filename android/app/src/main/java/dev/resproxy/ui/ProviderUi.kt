@@ -89,7 +89,6 @@ fun balanceLine(s: AppSettings, a: Account?, b: Balance?): String? {
     val sel = if (s.proxyType == ProxyType.RESIDENTIAL) null else s.selectedProxy(a)
     val parts = listOfNotNull(
         if (s.proxyType == ProxyType.RESIDENTIAL) b?.trafficLeftBytes?.let { "${Providers.formatBytes(it)} left" } else null,
-        if (s.proxyType == ProxyType.RESIDENTIAL) b?.trafficUsedBytes?.let { "${Providers.formatBytes(it)} used" } else null,
         sel?.let { p -> Providers.expiryOf(p, b).takeIf { it > 0 }?.let { expiryText(it).replaceFirstChar(Char::uppercase) } },
         b?.money?.let { String.format(java.util.Locale.US, "Balance %.2f %s", it, b.currency).trim() },
     )

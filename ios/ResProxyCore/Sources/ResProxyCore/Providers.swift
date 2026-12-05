@@ -62,10 +62,8 @@ public struct ProxyOrder: Codable, Equatable, Sendable {
 public struct Balance: Codable, Equatable, Sendable {
     public var provider: Provider
     public var fetchedAt: Int64 = 0
-    /// IPRoyal residential: traffic left (bytes, GB = 1e9).
+    /// Residential traffic left (bytes, GB = 1e9): IPRoyal, Geonode.
     public var trafficLeftBytes: Int64?
-    /// Geonode: traffic used (bytes); there is no documented remaining figure.
-    public var usedBytes: Int64?
     /// mobileproxy.space: account balance (RUB).
     public var money: Double?
     public var currency: String?
@@ -81,7 +79,6 @@ public struct Balance: Codable, Equatable, Sendable {
         provider = c.e("provider", Provider.GENERIC)
         fetchedAt = c.int64("fetchedAt", 0)
         trafficLeftBytes = try? c.decodeIfPresent(Int64.self, forKey: AnyKey("trafficLeftBytes"))
-        usedBytes = try? c.decodeIfPresent(Int64.self, forKey: AnyKey("usedBytes"))
         money = try? c.decodeIfPresent(Double.self, forKey: AnyKey("money"))
         currency = try? c.decodeIfPresent(String.self, forKey: AnyKey("currency"))
         orders = c.v("orders", [ProxyOrder]())
@@ -94,7 +91,6 @@ public struct Balance: Codable, Equatable, Sendable {
         guard let old, !errors.isEmpty else { return self }
         var b = self
         b.trafficLeftBytes = trafficLeftBytes ?? old.trafficLeftBytes
-        b.usedBytes = usedBytes ?? old.usedBytes
         b.money = money ?? old.money
         b.currency = currency ?? old.currency
         if b.orders.isEmpty { b.orders = old.orders }
@@ -110,7 +106,6 @@ public struct Balance: Codable, Equatable, Sendable {
     public func summary(now: Int64 = nowMs()) -> String {
         var parts: [String] = []
         if let t = trafficLeftBytes { parts.append("\(Providers.formatGB(t)) left") }
-        if let u = usedBytes { parts.append("\(Providers.formatGB(u)) used") }
         if let m = money { parts.append(String(format: "%.2f %@", m, currency ?? "")) }
         for t in [ProxyType.ISP, .MOBILE] {
             let e = soonestExpiry(t)
@@ -380,11 +375,11 @@ public enum Providers {
 
     // MARK: Geonode
 
-    /// `GET /monitor-light/proxies` → `data.bandwidth.data.default` = bytes used.
-    public static func geonodeUsedBytes(_ body: String) throws -> Int64 {
+    /// `GET /monitor-light/proxies` → `data.bandwidth.data.default` = traffic left (bytes).
+    public static func geonodeTrafficLeft(_ body: String) throws -> Int64 {
         let o = try json(body) as? O
         let d = ((o?["data"] as? O)?["bandwidth"] as? O)?["data"] as? O
-        guard let v = double(d?["default"]), v.isFinite else { throw UserError("Geonode didn't report the traffic used") }
+        guard let v = double(d?["default"]), v.isFinite else { throw UserError("Geonode didn't report the traffic left") }
         return Int64(v.rounded())
     }
 
@@ -517,7 +512,7 @@ public struct ProviderClient: Sendable {
             do {
                 let req = HTTPRequest(url: Providers.geonodeUsageURL,
                                       headers: ["Authorization": "Basic \(Data("\(u):\(p)".utf8).base64EncodedString())", "Accept": "application/json"])
-                b.usedBytes = try Providers.geonodeUsedBytes(try await get(req, "Geonode"))
+                b.trafficLeftBytes = try Providers.geonodeTrafficLeft(try await get(req, "Geonode"))
             } catch {
                 b.errors.append(error.localizedDescription)
             }

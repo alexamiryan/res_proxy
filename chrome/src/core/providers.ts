@@ -216,12 +216,12 @@ export function parseMobileproxyBalance(body: string): number {
   return b
 }
 
-/** Geonode `monitor-light/proxies`: bytes used (`data.bandwidth.data.default`); no remaining figure is documented. */
-export function parseGeonodeUsage(body: string): number {
+/** Geonode `monitor-light/proxies`: traffic left in bytes (`data.bandwidth.data.default`). */
+export function parseGeonodeTrafficLeft(body: string): number {
   const o = JSON.parse(body) as J
   const d = (((o?.data as J | undefined)?.bandwidth as J | undefined)?.data as J | undefined)?.default
   const n = float(d)
-  if (n === undefined) throw new ProviderApiError('Geonode returned no usage figure')
+  if (n === undefined) throw new ProviderApiError('Geonode returned no traffic figure')
   return Math.round(n)
 }
 
@@ -245,7 +245,6 @@ export function rotateRequestUrl(url: string): string {
 export interface Balance {
   provider: Provider
   trafficLeftBytes?: number
-  trafficUsedBytes?: number
   money?: number
   currency?: string
   /** Soonest ISP / mobile plan expiry (epoch ms) from the provider's orders. */
@@ -318,7 +317,6 @@ export function balanceSummary(b: Balance | undefined): string {
   if (!b) return ''
   const parts: string[] = []
   if (b.trafficLeftBytes !== undefined) parts.push(`${fmtGb(b.trafficLeftBytes)} left`)
-  if (b.trafficUsedBytes !== undefined) parts.push(`${fmtGb(b.trafficUsedBytes)} used`)
   if (b.ispExpiry) parts.push(`ISP until ${fmtDate(b.ispExpiry)}`)
   if (b.mobileExpiry) parts.push(`mobile until ${fmtDate(b.mobileExpiry)}`)
   if (b.money !== undefined) parts.push(`${b.money.toFixed(2)} ${b.currency ?? ''}`.trim())

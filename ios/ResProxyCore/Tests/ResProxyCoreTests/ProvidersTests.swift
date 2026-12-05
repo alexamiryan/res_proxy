@@ -93,8 +93,8 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(failed.keepingLastGood(good).fetchedAt, 5)
     }
 
-    func testGeonodeUsage() throws {
-        XCTAssertEqual(try Providers.geonodeUsedBytes(try body("geonodeUsage")), (section("geonodeUsage")["usedBytes"] as! NSNumber).int64Value)
+    func testGeonodeTrafficLeft() throws {
+        XCTAssertEqual(try Providers.geonodeTrafficLeft(try body("geonodeUsage")), (section("geonodeUsage")["leftBytes"] as! NSNumber).int64Value)
     }
 
     func testRefreshKeepsHandAddedAndSelection() {

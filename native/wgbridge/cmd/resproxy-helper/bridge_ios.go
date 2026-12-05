@@ -26,6 +26,8 @@ func init() {
 	debug.SetGCPercent(50)
 	log.SetFlags(0)
 	log.SetPrefix("bridge: ")
+	// Per-connection TCP buffers of the WireGuard chain: bounded, so many busy connections can't add up to the limit.
+	netstackLimits.send, netstackLimits.recv = 256<<10, 512<<10
 	// The iOS tunnel opens the gate only after the reputation check.
 	iosServer.state.gate = newGate(false)
 }

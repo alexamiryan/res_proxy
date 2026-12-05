@@ -7,7 +7,7 @@ import { type Account, type Provider, PROVIDER_LABEL } from '../core/models'
 import { geonodeAuth } from '../core/locations'
 import {
   type Balance, GEONODE_USAGE_URL, IPROYAL_ME_URL, IPROYAL_ORDERS_URL, ProviderApiError, applyOrderExpiry, dueAlerts, hasBalanceApi,
-  mergeRemote, mobileproxyUrl, nextAlerts, parseGeonodeUsage, parseIpRoyalMe, parseIpRoyalOrders, parseMobileproxyBalance,
+  mergeRemote, mobileproxyUrl, nextAlerts, parseGeonodeTrafficLeft, parseIpRoyalMe, parseIpRoyalOrders, parseMobileproxyBalance,
   parseMobileproxyList, soonestOrder,
 } from '../core/providers'
 import { notify } from './browser'
@@ -97,7 +97,7 @@ async function fetchBalance(apiFetch: ApiFetch, a: Account, old: Balance | undef
     if (auth) {
       await part(async () => {
         const basic = btoa(String.fromCharCode(...new TextEncoder().encode(`${auth[0]}:${auth[1]}`)))
-        b.trafficUsedBytes = parseGeonodeUsage(await apiText(apiFetch, a.provider, GEONODE_USAGE_URL, { Authorization: `Basic ${basic}` }))
+        b.trafficLeftBytes = parseGeonodeTrafficLeft(await apiText(apiFetch, a.provider, GEONODE_USAGE_URL, { Authorization: `Basic ${basic}` }))
       })
     }
   } else if (a.provider === 'MOBILEPROXY') {

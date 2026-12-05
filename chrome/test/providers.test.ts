@@ -7,7 +7,7 @@ import {
   proxyTypeOf, selectedProxy,
 } from '../src/core/models'
 import {
-  applyOrderExpiry, dueAlerts, mergePasted, mergeRemote, nextAlerts, parseGeonodeUsage, parseIpRoyalMe, parseIpRoyalOrders,
+  applyOrderExpiry, dueAlerts, mergePasted, mergeRemote, nextAlerts, parseGeonodeTrafficLeft, parseIpRoyalMe, parseIpRoyalOrders,
   parseMobileproxyBalance, parseMobileproxyList, parseProxyList, rotateRequestUrl, soonestOrder,
 } from '../src/core/providers'
 
@@ -34,7 +34,7 @@ describe('providers (shared vectors)', () => {
     expect(() => parseMobileproxyBalance(JSON.stringify(v.mobileproxyError.body))).toThrow(v.mobileproxyError.error)
     expect(() => parseMobileproxyList(JSON.stringify(v.mobileproxyError.body))).toThrow(v.mobileproxyError.error)
   })
-  it('Geonode usage', () => expect(parseGeonodeUsage(JSON.stringify(v.geonodeUsage.body))).toBe(v.geonodeUsage.usedBytes))
+  it('Geonode traffic left', () => expect(parseGeonodeTrafficLeft(JSON.stringify(v.geonodeUsage.body))).toBe(v.geonodeUsage.leftBytes))
 
   it('applies IPRoyal order expiry by host', () => {
     const orders = parseIpRoyalOrders(JSON.stringify(v.iproyalOrders.body))
@@ -100,8 +100,8 @@ describe('balance alerts', () => {
     expect(dueAlerts(defaultSettings(), accounts, balances, now).map((a) => a.text)).toEqual(['Mobile plan has expired. Renew it with IPRoyal.'])
     expect(dueAlerts({ ...defaultSettings(), balanceAlerts: false }, accounts, balances, now)).toEqual([])
     expect(dueAlerts({ ...defaultSettings(), lowTrafficMb: 4096 }, accounts, balances, now).map((a) => a.key)).toContain('traffic:IPROYAL')
-    // Geonode reports only bytes used: never an alert.
-    expect(dueAlerts(defaultSettings(), { GEONODE: acc('GEONODE') }, { GEONODE: { provider: 'GEONODE', trafficUsedBytes: 1, fetchedAt: now } }, now)).toEqual([])
+    // Geonode reports traffic left too: same alert.
+    expect(dueAlerts(defaultSettings(), { GEONODE: acc('GEONODE') }, { GEONODE: { provider: 'GEONODE', trafficLeftBytes: 1, fetchedAt: now } }, now).map((a) => a.key)).toEqual(['traffic:GEONODE'])
   })
 })
 

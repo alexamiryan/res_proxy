@@ -40,7 +40,7 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   link (`apid…/4g/rotate-ip/{key}`) is sent as a POST with `apiToken2` (Android, Chrome; iOS still a plain GET).
 - Balances (`provider/Providers.kt`, Chrome `core/providers.ts` + `background/balances.ts`, iOS `Providers.swift`):
   IPRoyal residential traffic (`resi-api /v1/me`), IPRoyal ISP / mobile order expiry (`apid` orders, `apiToken2`),
-  Geonode traffic used, mobileproxy.space proxies + expiry + money (also imports its proxies). Fetched about hourly
+  Geonode traffic left (`data.bandwidth.data.default`, matched to the dashboard by the user; low-traffic alert as IPRoyal), mobileproxy.space proxies + expiry + money (also imports its proxies). Fetched about hourly
   (Android: `KeepAliveJob`; Chrome: `balances` alarm; iOS: app + tunnel); low-balance alerts once per crossing (notified
   keys stored, re-armed when the condition clears). Not in backups. Endpoints and quirks: `shared/FORMAT.md` → Balances.
 - None of the provider APIs have been called live yet (no credentials when written): parsers follow the docs and
@@ -170,6 +170,10 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   Starting / enabled but not running: `tailnetDown` answers reply 4 (never the proxy). `TailnetNode` has its own lock,
   debounced restarts on settings (1.5 s), the crash marker `tailnet_starting` in the App Group (cleared after 60 s or by
   a node that ran; present at the next start = tailnet left off with a message), and publishes `tailnet.json`.
+  Dial watchdog: the node reports dials to known devices that failed since the last one that worked (`dialFails`,
+  `dialError`, `dialFailingAt` in its status); `TailnetNode.watchDials` logs them and, after ≥3 failures over ≥45 s,
+  dumps the node's log tail into diag.log and restarts the node once per run of failures (at most every 10 min; seen:
+  tailnet hung after several Wi-Fi ↔ cellular switches until turned off and on). Android has the status fields, no watchdog yet.
   Proxy and tailnet are independent: `PacketTunnelProvider` starts `connectTailnetOnly` (phase `TAILNET_ONLY`, not
   `isActive`) when the app passes `mode: tailnet` or the proxy is off with the tailnet on; Disconnect with the tailnet
   on sends `proxyOff`, Connect from tailnet-only `proxyOn`: the same utun, but hev and the relay are rebuilt
@@ -506,7 +510,10 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 - Network extensions are killed above ~50 MB. `bridge_ios.go` caps the Go heap (`SetMemoryLimit` 24 MB); WireGuard
   chaining runs a gVisor netstack in that budget. With the tailnet too (proxy + Mullvad chain + tsnet, Dec 2026, iPhone
   17 Pro Max) the extension sat at 16–17 MB idle, peak 26 MB under load. `TunnelController.memoryLoop` samples
-  `phys_footprint` every second and logs the peak with Go's `mem` stats every minute.
+  `phys_footprint` every second and logs the peak with Go's `mem` stats every minute. A multi-GB upload through the
+  Mullvad chain got it killed at 48 MB (Go heap 33 MB, past the soft limit): gVisor's per-connection TCP buffers grow
+  to 4 MB each. The iOS bridge caps them (`netstackLimits` in `netstack_tune.go`, send 256 KB / receive 512 KB, set
+  through the unexported stack field, guarded by `TestTuneNetstack`), and the relay's copy buffers are pooled.
 - tsnet in the extension: `netns.SetDisableBindConnToInterface(true)` (`tailnet_ios.go`). Otherwise tailscale binds its
   sockets to the "default route" interface, which is our own utun while the proxy runs, and loops into the tunnel.
 - `sys/kern_control.h` isn't in the iOS SDK: `TunFd.c` declares `ctl_info` / `sockaddr_ctl` / `CTLIOCGINFO` itself.

@@ -395,7 +395,9 @@ func pipeCounted(c net.Conn, br *bufio.Reader, up net.Conn, upN, downN *atomic.I
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(&countWriter{w: c, n: downN}, up)
+		buf := copyBufs.Get().(*[]byte)
+		io.CopyBuffer(&countWriter{w: c, n: downN}, up, *buf)
+		copyBufs.Put(buf)
 		closeWrite(c)
 		done <- struct{}{}
 	}()
@@ -406,6 +408,9 @@ func pipeCounted(c net.Conn, br *bufio.Reader, up net.Conn, upN, downN *atomic.I
 	up.SetDeadline(dl)
 	<-done
 }
+
+// copyBufs: relay copy buffers, shared instead of 32 KB per connection and direction.
+var copyBufs = sync.Pool{New: func() any { b := make([]byte, 16<<10); return &b }}
 
 type countWriter struct {
 	w io.Writer

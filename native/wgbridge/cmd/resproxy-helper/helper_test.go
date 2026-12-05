@@ -12,11 +12,16 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"resproxy/wgbridge/internal/testproxy"
+
+	"golang.zx2c4.com/wireguard/tun/netstack"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
 // get fetches url through the helper's local proxy with the given token (plain HTTP).
@@ -202,5 +207,25 @@ func TestPingParse(t *testing.T) {
 		if m := pingTime.FindStringSubmatch(s); m == nil {
 			t.Fatalf("no match: %s", s)
 		}
+	}
+}
+
+func TestTuneNetstack(t *testing.T) {
+	_, n, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil, 1420)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if netstackStack(n) == nil {
+		t.Fatal("wireguard-go's netstack.Net no longer has the stack field: buffer limits would be skipped")
+	}
+	old := netstackLimits
+	defer func() { netstackLimits = old }()
+	netstackLimits.send, netstackLimits.recv = 256<<10, 512<<10
+	if !tuneNetstack(n) {
+		t.Fatal("limits not applied")
+	}
+	var o tcpip.TCPSendBufferSizeRangeOption
+	if err := netstackStack(n).TransportProtocolOption(tcp.ProtocolNumber, &o); err != nil || o.Max != 256<<10 {
+		t.Fatalf("send buffer max %d (%v)", o.Max, err)
 	}
 }

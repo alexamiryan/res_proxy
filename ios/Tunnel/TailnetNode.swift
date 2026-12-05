@@ -27,6 +27,10 @@ final class TailnetNode {
     private var crashChecked = false
     private var lastLogged: String?
     private var summaryAt = Date()
+    private var loggedFails: Int64 = 0
+    /// The watchdog restarted the node for the current run of failed dials: not again until a dial works.
+    private var restartedForFails = false
+    private var watchdogAt = Date.distantPast
 
     /// Exists while a node starts (and its first minute). A Go panic inside tsnet kills the whole extension, VPN
     /// included; if the extension died with this file present, the next start leaves the tailnet off instead of
@@ -197,11 +201,43 @@ final class TailnetNode {
             summaryAt = Date()
             log.info("tailnet: \(st.state), \(st.peers.filter(\.online).count)/\(st.peers.count) devices online, connections out \(st.outboundConns)")
         }
+        watchDials(st)
         if st != before { publish() }
         // DNS of the tailnet-only tunnel follows the suffix and device names.
         if before?.running != st.running || Tailnet.matchDomains(before) != Tailnet.matchDomains(st) || before?.routes != st.routes {
             if before?.routes != st.routes, !st.routes.isEmpty { log.info("tailnet: subnet routes \(st.routes.joined(separator: ", "))") }
             onChange?()
+        }
+    }
+
+    /// Dials to devices that keep failing while the node says it's running: its paths went stale (seen after several
+    /// Wi-Fi ↔ cellular switches: nothing loaded until the tailnet was turned off and on). Logs them, and once per run
+    /// of failures restarts the node, as that off/on did.
+    private func watchDials(_ st: TailnetStatus) {
+        if st.dialFails == 0 {
+            if loggedFails > 0 { log.info("tailnet: dials work again") }
+            loggedFails = 0
+            // A restarted node starts with no failures: only a dial that worked ends the run (a device that is
+            // simply offline must not restart the node over and over).
+            if st.outboundConns > 0 { restartedForFails = false }
+            return
+        }
+        if st.dialFails >= loggedFails * 2 || loggedFails == 0 {
+            loggedFails = st.dialFails
+            log.info("tailnet: \(st.dialFails) dial(s) failed: \(st.dialError)")
+        }
+        let failingFor = Double(nowMs() - st.dialFailingAt) / 1000
+        guard st.running, !restartedForFails, st.dialFails >= 3, failingFor >= 45,
+              Date().timeIntervalSince(watchdogAt) > 600 else { return }
+        restartedForFails = true
+        watchdogAt = Date()
+        log.warning("tailnet: dials keep failing for \(Int(failingFor)) s (\(st.dialError)); restarting the node")
+        Task { [weak self] in
+            guard let self else { return }
+            let tail = await self.recentLog().split(separator: "\n").suffix(30)
+            for line in tail { log.info("tailnet log: \(line)") }
+            self.spec = nil // apply() restarts only on a change
+            await self.apply(self.currentSpec())
         }
     }
 
