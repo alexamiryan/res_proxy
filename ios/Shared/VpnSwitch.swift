@@ -78,6 +78,8 @@ final class VpnSwitch {
     /// Turns the proxy on (ends a pause, leaves tailnet-only mode). Checks for a provider account are the caller's.
     func connect(allowCreate: Bool = true) async throws {
         if manager == nil { await load() }
+        // Already on: nothing to do (saving the configuration could restart the tunnel).
+        if proxyActive { return }
         let s = settings
         if (tailnetOnly || paused) && !s.killSwitch {
             // In place: same tunnel, the proxy comes back.
@@ -120,6 +122,8 @@ final class VpnSwitch {
     /// with the next connect from the app.
     func pause(minutes: Int) async throws {
         if manager == nil { await load() }
+        // Only a running proxy pauses (a pause from off would turn it on when it ends).
+        guard proxyActive || paused else { throw SwitchError("ResProxy isn't on") }
         let until = PauseRecord.until(minutes: minutes)
         if isActive && !settings.killSwitch {
             store.setPausedUntil(until)

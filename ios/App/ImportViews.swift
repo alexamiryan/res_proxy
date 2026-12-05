@@ -24,9 +24,10 @@ extension AppModel {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let data = try? Data(contentsOf: url)
-        // Files opened from other apps are copied into Documents/Inbox: don't keep a plaintext private key there.
-        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
-           url.standardizedFileURL.path.hasPrefix(docs.standardizedFileURL.path) {
+        // Files opened from other apps are copied into the app's container (Documents/Inbox or tmp/…-Inbox): don't keep a
+        // plaintext private key there. Files picked in place elsewhere stay.
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
+        if url.resolvingSymlinksInPath().path.hasPrefix(home + "/") {
             try? FileManager.default.removeItem(at: url)
         }
         guard let data, data.count < 1 << 20, let text = String(data: data, encoding: .utf8) else { return nil }

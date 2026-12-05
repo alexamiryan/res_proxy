@@ -240,13 +240,25 @@ final class TunnelController {
         }
         pauseTask?.cancel()
         pauseTask = Task { [weak self] in
-            let left = PauseRecord.remaining(until) ?? 0
-            try? await Task.sleep(nanoseconds: UInt64(left) * 1_000_000)
+            // Wall clock, checked at least every 30 s (and by wake()): a sleeping device must not stretch the pause.
+            while let left = PauseRecord.remaining(until), !Task.isCancelled {
+                try? await Task.sleep(until: .now + .milliseconds(min(left, 30_000)), clock: .continuous)
+            }
             guard let self, !Task.isCancelled else { return }
-            self.pauseTask = nil
-            self.store.setPausedUntil(nil)
-            log.info("pause over: connecting")
-            await self.connect()
+            await self.endPause()
+        }
+    }
+
+    private func endPause() async {
+        pauseTask?.cancel(); pauseTask = nil
+        store.setPausedUntil(nil)
+        log.info("pause over: connecting")
+        await connect()
+        // A pause with the kill switch on restarted the tunnel without includeAllNetworks (the app can't change it
+        // from here): say so until the user reconnects from the app.
+        if store.settings().killSwitch, (provider.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == false {
+            log.warning("pause over: kill switch only partly on (includeAllNetworks off until reconnected from the app)")
+            notify("The proxy is back. Turn ResProxy off and on once to restore the full kill switch.", title: "Pause over", id: "pause")
         }
     }
 
@@ -956,6 +968,10 @@ final class TunnelController {
 
     /// Device woke up: sockets may be stale.
     func wake() {
+        if status.phase == .PAUSED {
+            if store.pausedUntil() == nil { Task { await self.endPause() } }
+            return
+        }
         guard status.isActive else { return }
         Task { await self.repair("device woke up", force: false, probeFirst: true) }
     }
@@ -1594,7 +1610,9 @@ final class TunnelController {
         case .tailnetLog: return TunnelReply(status: status, tailnet: tailnet.info, text: await tailnet.recentLog())
         case .proxyOff: await proxyOff()
         case .proxyOn: await resume()
-        case .pause: await pause(until: PauseRecord.until(minutes: msg.minutes ?? 15))
+        case .pause:
+            // Only a running proxy pauses: a pause from off would turn it on when it ends.
+            if status.isActive || status.phase == .PAUSED { await pause(until: PauseRecord.until(minutes: msg.minutes ?? 15)) }
         case .resume: await resume()
         case .speedTest:
             guard upstreamUp else { return TunnelReply(status: status, text: "Not connected") }
