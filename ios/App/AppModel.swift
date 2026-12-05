@@ -299,6 +299,15 @@ final class AppModel: ObservableObject {
         await send(TunnelMessage(.tailnetLog))?.text ?? ""
     }
 
+    /// Sends a chain link to one of the user's devices through the tunnel's tailnet node; why not, or nil when sent.
+    func sendChain(to peer: String, link: String) async -> String? {
+        if demo { return nil }
+        guard let r = await send(TunnelMessage(.sendChain, peer: peer, text: link)) else {
+            return "Connect (or turn the tailnet on) first: the tailnet runs inside the VPN"
+        }
+        return r.text
+    }
+
     /// Asks the running tunnel's tailnet node for the exit nodes; keeps the last list otherwise.
     func loadExitNodes() async {
         if demo { return }

@@ -264,6 +264,19 @@ final class TailnetNode {
         if info.running && exitSet != id { _ = await setExit(id) }
     }
 
+    /// Sends a chain link to one of the user's devices (Android takes them); why not, or nil when delivered.
+    func sendChain(to peer: String, link: String) async -> String? {
+        guard info.running else { return "The tailnet isn't running" }
+        do {
+            _ = try await Bridge.call("tailnetSendShare", ["peer": peer, "text": link])
+            log.info("tailnet: sent a chain to \(peer)")
+            return nil
+        } catch {
+            log.warning("tailnet: sending a chain to \(peer): \(error.localizedDescription)")
+            return error.localizedDescription
+        }
+    }
+
     /// Sets the node's exit node now; an error message or nil.
     func setExit(_ id: String) async -> String? {
         guard info.running else { return "The tailnet isn't running" }

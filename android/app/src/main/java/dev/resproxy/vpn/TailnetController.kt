@@ -1,6 +1,16 @@
 package dev.resproxy.vpn
 
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.core.app.NotificationCompat
+import dev.resproxy.App
+import dev.resproxy.MainActivity
+import dev.resproxy.R
+import dev.resproxy.data.ChainShare
+import dev.resproxy.net.TailnetShare
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -277,12 +287,30 @@ class TailnetController(
             last.reason == android.app.ApplicationExitInfo.REASON_CRASH
     }
 
+    /** A chain from another device: a notification that opens the Import preview (nothing is saved without the user). */
+    private fun received(sh: TailnetShare) {
+        val name = ChainShare.parse(sh.text)?.chain?.name?.ifEmpty { null }
+        DiagLog.log("tailnet: ${sh.from} sent a chain" + (name?.let { " (“$it”)" } ?: ""))
+        val open = Intent(Intent.ACTION_VIEW, Uri.parse(sh.text), context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val id = 4000 + (sh.text.hashCode() and 0xfff)
+        val n = NotificationCompat.Builder(context, App.CHANNEL_SHARES)
+            .setSmallIcon(R.drawable.ic_shield)
+            .setContentTitle("${sh.from} sent a chain")
+            .setContentText((name?.let { "“$it”: " } ?: "") + "tap to look at it and save it")
+            .setAutoCancel(true)
+            .setContentIntent(PendingIntent.getActivity(context, id, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+            .build()
+        runCatching { context.getSystemService(NotificationManager::class.java).notify(id, n) }
+    }
+
     private suspend fun pollStatus() {
         var last: String? = null
         var summaryAt = System.currentTimeMillis()
         while (kotlinx.coroutines.currentCoroutineContext().isActive) {
             val st = if (Tailnet.running) runCatching { Tailnet.status() }.getOrNull() else null
             if (st != null) _ui.update { it.copy(status = st, running = true) }
+            if (st != null && st.inbox > 0) Tailnet.takeShares().forEach(::received)
             if (st != null && st.running) {
                 markJoined(st.dnsName.substringBefore('.').ifEmpty { st.ips.firstOrNull() ?: "this phone" })
                 if (enabled && acceptRoutes) setRoutes(st.routes)

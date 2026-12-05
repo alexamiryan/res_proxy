@@ -285,6 +285,7 @@ class App : Application() {
         nm.createNotificationChannel(NotificationChannel(CHANNEL_VPN, "VPN status", NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel(CHANNEL_ALERTS, "IP reputation alerts", NotificationManager.IMPORTANCE_DEFAULT))
         nm.createNotificationChannel(NotificationChannel(CHANNEL_BALANCE, "Low balance", NotificationManager.IMPORTANCE_DEFAULT))
+        nm.createNotificationChannel(NotificationChannel(CHANNEL_SHARES, "Chains from your devices", NotificationManager.IMPORTANCE_DEFAULT))
         KeepAliveJob.schedule(this)
     }
 
@@ -315,6 +316,7 @@ class App : Application() {
         const val CHANNEL_VPN = "vpn"
         const val CHANNEL_ALERTS = "alerts"
         const val CHANNEL_BALANCE = "balance"
+        const val CHANNEL_SHARES = "shares"
     }
 }
 

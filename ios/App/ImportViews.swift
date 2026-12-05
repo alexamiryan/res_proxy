@@ -264,6 +264,14 @@ struct ShareChainView: View {
     let chain: Chain
     @State private var includeKey = false
     @State private var copied = false
+    @State private var sending: String?
+    @State private var sendResult: String?
+
+    /// The user's other devices that may run ResProxy for Android (iPhones can't receive: no inbound on iOS).
+    private var peers: [TailnetPeer] {
+        guard let st = model.tailnet.status, model.tailnet.running else { return [] }
+        return st.peers.sorted { ($0.online ? 0 : 1, $0.shortName) < ($1.online ? 0 : 1, $1.shortName) }
+    }
 
     private var profile: VpnProfile? {
         guard case .imported(let id)? = chain.hop(.VPN).flatMap({ VpnExit.parse($0.vpn) }) else { return nil }
@@ -293,6 +301,31 @@ struct ShareChainView: View {
                              : "Without it, the other device needs the same VPN profile and picks it for the VPN hop.")
                     }
                 }
+                if !peers.isEmpty {
+                    Section {
+                        ForEach(peers) { p in
+                            let apple = ["ios", "macos", "tvos"].contains(p.os.lowercased())
+                            Button {
+                                send(to: p)
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading) {
+                                        Text(p.shortName)
+                                        Text(apple ? "Can't receive (no ResProxy for Android)" : p.online ? p.os : "Offline: may not answer")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if sending == p.id { ProgressView() }
+                                }
+                            }
+                            .disabled(apple || sending != nil)
+                        }
+                    } header: {
+                        Text("Send to your device")
+                    } footer: {
+                        Text(sendResult ?? "Over the tailnet, to ResProxy on an Android device of yours; it opens there for a look before saving.")
+                    }
+                }
                 Section {
                     ShareLink(item: link) { Label("Share link", systemImage: "square.and.arrow.up") }
                     Button {
@@ -305,6 +338,17 @@ struct ShareChainView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .onChange(of: includeKey) { _ in copied = false }
+        }
+    }
+
+    private func send(to p: TailnetPeer) {
+        sending = p.id
+        let target = p.ips.first ?? p.shortName
+        let l = link
+        Task {
+            let why = await model.sendChain(to: target, link: l)
+            sendResult = why.map { "Not sent to \(p.shortName): \($0)" } ?? "Sent to \(p.shortName). Open the notification there to save it."
+            sending = nil
         }
     }
 

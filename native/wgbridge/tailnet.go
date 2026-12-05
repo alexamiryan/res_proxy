@@ -68,6 +68,7 @@ func Java_dev_resproxy_net_Tailnet_nativeStart(env *C.JNIEnv, cls C.jclass, dir,
 		LocalAddr:     goStr(env, localAddr),
 		LoopbackPorts: parsePorts(goStr(env, loopbackPorts)),
 		AcceptRoutes:  acceptRoutes != 0,
+		ShareInbox:    true,
 		Logf:          tsLog,
 	}
 	key, err := hex.DecodeString(goStr(env, stateKeyHex))
@@ -251,4 +252,30 @@ func Java_dev_resproxy_net_Tailnet_nativePingExit(env *C.JNIEnv, cls C.jclass) C
 		return -1
 	}
 	return C.jint(ms)
+}
+
+// nativeSendShare sends a resproxy://chain link to one of the user's devices; returns "" or the error.
+//
+//export Java_dev_resproxy_net_Tailnet_nativeSendShare
+func Java_dev_resproxy_net_Tailnet_nativeSendShare(env *C.JNIEnv, cls C.jclass, peer, text C.jstring) C.jstring {
+	n := node()
+	if n == nil {
+		return jStr(env, "The tailnet isn't running")
+	}
+	if err := n.SendShare(context.Background(), goStr(env, peer), goStr(env, text)); err != nil {
+		return jStr(env, err.Error())
+	}
+	return jStr(env, "")
+}
+
+// nativeTakeShares returns the chains other devices sent (JSON list of {from, text, at}) and forgets them.
+//
+//export Java_dev_resproxy_net_Tailnet_nativeTakeShares
+func Java_dev_resproxy_net_Tailnet_nativeTakeShares(env *C.JNIEnv, cls C.jclass) C.jstring {
+	n := node()
+	if n == nil {
+		return jStr(env, "[]")
+	}
+	b, _ := json.Marshal(n.TakeShares())
+	return jStr(env, string(b))
 }

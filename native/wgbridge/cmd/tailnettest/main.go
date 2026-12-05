@@ -14,6 +14,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -69,6 +70,8 @@ func main() {
 		DNSConfig:      &tailcfg.DNSConfig{Proxied: true},
 		MagicDNSDomain: "tail-test.ts.net",
 		Logf:           logf,
+		// One user, as a person's own devices (ResProxy takes chains only from those).
+		AllNodesSameUser: true,
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", *ip, *port))
 	if err != nil {
@@ -91,6 +94,26 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("hostpeer is up: %v", st.TailscaleIPs)
+	share, err := peer.Listen("tcp", ":47331")
+	if err != nil {
+		log.Fatal(err)
+	}
+	go func() {
+		// Takes chains a phone sends (what the Android inbox does), to test sending.
+		for {
+			c, err := share.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(15 * time.Second))
+				b, _ := io.ReadAll(io.LimitReader(c, 64<<10))
+				log.Printf("hostpeer: got a chain from %s: %d bytes, starts %q", c.RemoteAddr(), len(b), string(b[:min(len(b), 24)]))
+				c.Write([]byte("ok\n"))
+			}()
+		}
+	}()
 	web, err := peer.Listen("tcp", ":8080")
 	if err != nil {
 		log.Fatal(err)
@@ -124,7 +147,28 @@ func main() {
 
 	sc := bufio.NewScanner(os.Stdin)
 	for sc.Scan() {
-		target, ok := strings.CutPrefix(strings.TrimSpace(sc.Text()), "dial ")
+		line := strings.TrimSpace(sc.Text())
+		if rest, ok := strings.CutPrefix(line, "share "); ok {
+			// share <ip> <resproxy://chain link>: what another phone's "Send to your device" does.
+			ip, link, _ := strings.Cut(rest, " ")
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			c, err := peer.Dial(ctx, "tcp", net.JoinHostPort(ip, "47331"))
+			cancel()
+			if err != nil {
+				log.Printf("share %s: %v", ip, err)
+				continue
+			}
+			c.SetDeadline(time.Now().Add(15 * time.Second))
+			c.Write([]byte(link))
+			if cw, ok := c.(interface{ CloseWrite() error }); ok {
+				cw.CloseWrite()
+			}
+			reply, err := bufio.NewReader(c).ReadString('\n')
+			c.Close()
+			log.Printf("share %s: %q (err %v)", ip, reply, err)
+			continue
+		}
+		target, ok := strings.CutPrefix(line, "dial ")
 		if !ok {
 			continue
 		}
@@ -137,9 +181,9 @@ func main() {
 		}
 		c.SetDeadline(time.Now().Add(10 * time.Second))
 		c.Write([]byte("ping\n"))
-		line, err := bufio.NewReader(c).ReadString('\n')
+		answer, err := bufio.NewReader(c).ReadString('\n')
 		c.Close()
-		log.Printf("dial %s: got %q (err %v)", target, line, err)
+		log.Printf("dial %s: got %q (err %v)", target, answer, err)
 	}
 	select {}
 }

@@ -222,6 +222,11 @@ fun ShareChainDialog(s: AppSettings, chain: Chain, onDismiss: () -> Unit) {
     var withProfile by remember { mutableStateOf(false) }
     val link = s.shareChain(chain, if (withProfile) profile else null).link
     val qr = remember(link) { runCatching { qrBitmap(link, 720) }.getOrNull() }
+    val tailnet by c.tailnet.ui.collectAsState()
+    val peers = tailnet.status?.takeIf { it.running }?.peers.orEmpty().sortedWith(compareBy({ !it.online }, { it.shortName }))
+    val scope = rememberCoroutineScope()
+    var sendResult by remember { mutableStateOf<String?>(null) }
+    var sending by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Share “${chain.name}”") },
@@ -234,6 +239,30 @@ fun ShareChainDialog(s: AppSettings, chain: Chain, onDismiss: () -> Unit) {
                 if (profile != null) Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(withProfile, { withProfile = it })
                     Text("Include the VPN profile “${profile.name}” (its private key: only to your own devices)", style = MaterialTheme.typography.bodySmall)
+                }
+                if (peers.isNotEmpty()) {
+                    Text("Send to your device over the tailnet", style = MaterialTheme.typography.labelMedium, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+                    Text("It opens there for a look before saving. Android only: an iPhone can't receive, use the link or QR code.",
+                        style = MaterialTheme.typography.bodySmall)
+                    peers.forEach { p ->
+                        val iphone = p.os.equals("iOS", ignoreCase = true)
+                        val target = p.ips.firstOrNull() ?: p.shortName
+                        PickRow(p.shortName, when {
+                            sending == p.shortName -> "Sending…"
+                            iphone -> "iPhone / iPad: can't receive"
+                            !p.online -> "Offline: may not answer"
+                            else -> p.os.ifEmpty { null }
+                        }, selected = false) {
+                            if (iphone || sending != null) return@PickRow
+                            sending = p.shortName
+                            scope.launch {
+                                val err = withContext(Dispatchers.IO) { dev.resproxy.net.Tailnet.sendShare(target, link) }
+                                sendResult = err?.let { "Not sent to ${p.shortName}: $it" } ?: "Sent to ${p.shortName}. Open the notification there to save it."
+                                sending = null
+                            }
+                        }
+                    }
+                    sendResult?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
                 }
             }
         },

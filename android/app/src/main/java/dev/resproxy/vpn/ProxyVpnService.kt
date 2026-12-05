@@ -586,8 +586,14 @@ class ProxyVpnService : VpnService() {
      * A worker connects when the pause ends (by the wall clock, checked at least every 30 s).
      */
     private suspend fun enterPause(until: Long, tailnet: Boolean) {
-        if (tailnet) connectTailnetOnly() else container.tailnet.useExit("")
         paused = true
+        if (tailnet) {
+            connectTailnetOnly()
+            // No TUN: fail() has said why and the supervisor retries (which re-enters the pause).
+            if (tun == null) return
+        } else {
+            container.tailnet.useExit("")
+        }
         val loop = scope.launch {
             while (true) {
                 val left = until - System.currentTimeMillis()

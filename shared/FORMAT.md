@@ -195,6 +195,12 @@ app; vector: `test-vectors/chain-links.json`) takes a QR code, pasted text, a fi
 classifies it: a chain link, a backup (`resproxy-backup-v1:`), a WireGuard config (`[Interface]` that parses; named after
 the endpoint's first label or the file name), proxy lines (the pasted-list parser), else nothing.
 
+Sending over the tailnet ("Send to your device" in the share sheet): the sender connects through its tailnet node to
+TCP port 47331 on the receiver's tailnet IP, writes the link (≤ 64 KB, nothing else) and closes its side; the receiver
+answers one line, `ok` or `error: <why>`. The receiver accepts only devices of its own tailnet user (tsnet WhoIs; not
+tagged, not shared in), queues at most 5 (the same link once) and shows the usual preview: nothing is saved without
+the user. Android receives (notification → Import preview); iOS only sends (no inbound). Never log the link.
+
 ## Provider presets
 
 Given a profile (account + settings + session), each preset builds the upstream endpoint. Targeting values are

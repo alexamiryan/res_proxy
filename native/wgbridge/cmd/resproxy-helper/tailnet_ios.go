@@ -16,6 +16,7 @@ package main
 //	tailnetExitNodes         {nodes: [ExitNode]} devices that can be the exit node (own devices, Mullvad's)
 //	tailnetPingExit          {ms} round trip to the exit node
 //	tailnetSetExit {id}      use that exit node ("" = none): this node's own pref, nothing in the tailnet changes
+//	tailnetSendShare {peer, text}  send a resproxy://chain link to one of the user's devices (Android takes them)
 //
 // No inbound: iOS apps rarely listen and are suspended in the background, so peers' connections to this device are
 // refused (the node still answers ping).
@@ -248,6 +249,18 @@ func init() {
 			return nil, errors.New("tailnet is not running")
 		}
 		return nil, n.SetExitNode(a.ID)
+	}
+	extraCmds["tailnetSendShare"] = func(st *state, req request) (map[string]any, error) {
+		var a struct {
+			Peer string `json:"peer"`
+			Text string `json:"text"`
+		}
+		json.Unmarshal(req.Raw, &a)
+		n := currentNode()
+		if n == nil {
+			return nil, errors.New("tailnet is not running")
+		}
+		return nil, n.SendShare(context.Background(), a.Peer, a.Text)
 	}
 	extraCmds["tailnetPingExit"] = func(st *state, req request) (map[string]any, error) {
 		n := currentNode()

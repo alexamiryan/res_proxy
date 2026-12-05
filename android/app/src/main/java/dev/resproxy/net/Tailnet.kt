@@ -3,6 +3,7 @@ package dev.resproxy.net
 import dev.resproxy.data.Protocol
 import dev.resproxy.provider.Endpoint
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.IOException
 import java.net.Inet4Address
@@ -55,10 +56,16 @@ data class TailnetStatus(
     /** The exit node this node uses ("" = none) and whether internet traffic would go through it now. */
     val exitNode: String = "",
     val exitReady: Boolean = false,
+    /** Chains the user's other devices sent, waiting for [Tailnet.takeShares]. */
+    val inbox: Int = 0,
 ) {
     val running: Boolean get() = state == "Running"
     val needsLogin: Boolean get() = state == "NeedsLogin" || state == "NeedsMachineAuth"
 }
+
+/** A chain another of the user's devices sent (a resproxy://chain link; may hold a VPN key: never log [text]). */
+@Serializable
+data class TailnetShare(val from: String = "", val text: String = "", val at: Long = 0)
 
 /** A device that can be the exit node (an EXIT hop): own devices, or Mullvad's with the tailnet's Mullvad add-on. */
 @Serializable
@@ -163,6 +170,18 @@ object Tailnet : TailnetRoute {
         return nativeSetExitNode(id).ifEmpty { null }
     }
 
+    /** Sends a resproxy://chain link to one of the user's devices running ResProxy; null = delivered, else why not. */
+    fun sendShare(peer: String, text: String): String? {
+        if (!available || !running) return "The tailnet isn't running"
+        return nativeSendShare(peer, text).ifEmpty { null }
+    }
+
+    /** Chains other devices sent since the last call. */
+    fun takeShares(): List<TailnetShare> {
+        if (!available || !running) return emptyList()
+        return runCatching { json.decodeFromString(ListSerializer(TailnetShare.serializer()), nativeTakeShares()) }.getOrDefault(emptyList())
+    }
+
     /** Internet traffic would go through the exit node now. */
     fun exitReady(): Boolean = available && running && nativeExitReady()
 
@@ -261,4 +280,6 @@ object Tailnet : TailnetRoute {
     @JvmStatic private external fun nativeSetExitNode(id: String): String
     @JvmStatic private external fun nativeExitReady(): Boolean
     @JvmStatic private external fun nativePingExit(): Int
+    @JvmStatic private external fun nativeSendShare(peer: String, text: String): String
+    @JvmStatic private external fun nativeTakeShares(): String
 }

@@ -65,6 +65,8 @@ type Config struct {
 	// NetstackSend / NetstackRecv cap the per-connection TCP buffers of tsnet's netstack (0 = tailscale's defaults,
 	// up to 4 MB per connection on iOS). Exit-node traffic all goes through it.
 	NetstackSend, NetstackRecv int
+	// ShareInbox takes chains from the user's other devices on [SharePort] ([Node.TakeShares]; Android).
+	ShareInbox bool
 	// ephemeral registers an ephemeral node (tests).
 	ephemeral bool
 }
@@ -106,6 +108,8 @@ type Status struct {
 	// ExitNode: the exit node in use ("" = none); ExitReady: internet traffic would go through it now.
 	ExitNode  string `json:"exitNode"`
 	ExitReady bool   `json:"exitReady"`
+	// Inbox is how many chains other devices sent that [Node.TakeShares] hasn't returned yet.
+	Inbox int `json:"inbox"`
 }
 
 // Node is a running tailnet node.
@@ -134,6 +138,7 @@ type Node struct {
 	updated        time.Time
 
 	inbound, outbound counter
+	shares            inbox
 
 	dialMu        sync.Mutex
 	dialFails     int64
@@ -235,6 +240,11 @@ func Start(cfg Config) (*Node, error) {
 	// Always set, both ways: the pref survives in the node state.
 	if err := n.SetExitNode(cfg.ExitNode); err != nil {
 		logf("resproxy: %v", err)
+	}
+	if cfg.ShareInbox {
+		if err := n.listenShares(); err != nil {
+			logf("resproxy: chain inbox: %v", err)
+		}
 	}
 	if cfg.NoSocks {
 		go n.poll()
@@ -490,6 +500,7 @@ func (n *Node) Status() Status {
 	}
 	s.InboundConns = n.inbound.get()
 	s.OutboundConns = n.outbound.get()
+	s.Inbox = n.shares.count()
 	n.dialMu.Lock()
 	s.DialFails, s.DialError, s.DialFailingAt, s.DialFailTargets = n.dialFails, n.dialError, n.dialFailingAt, len(n.dialTargets)
 	n.dialMu.Unlock()

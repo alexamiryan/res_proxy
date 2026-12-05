@@ -1627,6 +1627,9 @@ final class TunnelController {
         case .exitNodes:
             let (nodes, why) = await tailnet.exitNodes()
             return TunnelReply(status: status, tailnet: tailnet.info, text: why, exitNodes: nodes)
+        case .sendChain:
+            let why = await tailnet.sendChain(to: msg.peer ?? "", link: msg.text ?? "")
+            return TunnelReply(status: status, text: why)
         }
         return TunnelReply(status: status, tailnet: tailnet.info)
     }

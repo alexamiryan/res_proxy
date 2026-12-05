@@ -92,6 +92,9 @@ public enum TunnelCommand: String, Codable, Sendable {
     case pause
     /// End a pause now.
     case resume
+    /// Send `text` (a resproxy://chain link) to the user's device `peer` over the tailnet; the reply's `text` is why
+    /// not, nil when it was delivered. Never logged: the link can hold a VPN key.
+    case sendChain
 }
 
 public struct TunnelMessage: Codable, Sendable {
@@ -99,7 +102,12 @@ public struct TunnelMessage: Codable, Sendable {
     public var targets: [String]?
     /// pause: for how long.
     public var minutes: Int?
-    public init(_ cmd: TunnelCommand, targets: [String]? = nil, minutes: Int? = nil) { self.cmd = cmd; self.targets = targets; self.minutes = minutes }
+    /// sendChain: the device (tailnet IP or name) and the link.
+    public var peer: String?
+    public var text: String?
+    public init(_ cmd: TunnelCommand, targets: [String]? = nil, minutes: Int? = nil, peer: String? = nil, text: String? = nil) {
+        self.cmd = cmd; self.targets = targets; self.minutes = minutes; self.peer = peer; self.text = text
+    }
 }
 
 public struct TunnelReply: Codable, Sendable {

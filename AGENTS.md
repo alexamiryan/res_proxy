@@ -93,6 +93,13 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   restarts), as iOS: phase `PAUSED` (not `isActive`), `status.pausedUntil`, tailnet-only VPN when the tailnet is on, else
   no TUN at all (`connect` doesn't keep the old TUN for the kill switch then: direct on purpose; with "Block connections
   without VPN" nothing has internet). A worker reconnects when it ends; Connect / Resume / Disconnect clear it.
+- Sending chains over the tailnet (Dec 2026, `shared/FORMAT.md` → Chain links): `internal/tailnet/share.go`
+  (`Config.ShareInbox` listener on `SharePort` 47331, a tsnet listener so it wins over the inbound handler; WhoIs:
+  own user only; `TakeShares`, `SendShare` over `dialPeer`; `share_test.go`). Android receives (`ShareInbox` always on;
+  status `inbox` → `TailnetController.received` → notification `CHANNEL_SHARES` opening MainActivity with the link →
+  Import preview) and sends (`ShareChainDialog` → `Tailnet.sendShare`); iOS sends only (`TunnelCommand.sendChain` →
+  `TailnetNode.sendChain` → bridge `tailnetSendShare`; `ShareChainView`). The link may carry a WireGuard key: never log
+  it. `cmd/tailnettest` puts all nodes under one user and has `share <ip> <link>` on stdin plus a :47331 receiver.
 - Plan (Dec 2026): iOS first in device-tested slices (one active chain + home redesign + warn-only; then exit nodes incl.
   Mullvad ones, DNS, per-hop latency; then rules, imports, widgets / Shortcuts / pause, copying chains over the tailnet;
   VPN → tailnet last, it needs a patched tailscale), then Android. Exit nodes: `internal/tailnet/exitnode_test.go`
