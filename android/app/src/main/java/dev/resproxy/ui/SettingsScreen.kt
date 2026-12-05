@@ -25,6 +25,8 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Dns
+import dev.resproxy.data.dnsLabel
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material3.Button
@@ -69,7 +71,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class SettingsPage(val title: String) {
-    VPN("VPN"), TAILNET("Tailnet"), SPLIT("Split tunnelling"), PROTECTION("Protection"), REPUTATION("IP reputation"), BACKUP("Backup & transfer"), USAGE("Data usage"), ADVANCED("Advanced"), DIAGNOSTICS("Diagnostics")
+    VPN("VPN"), TAILNET("Tailnet"), DNS("DNS"), SPLIT("Split tunnelling"), PROTECTION("Protection"), REPUTATION("IP reputation"), BACKUP("Backup & transfer"), USAGE("Data usage"), ADVANCED("Advanced"), DIAGNOSTICS("Diagnostics")
 }
 
 /** Settings home: accounts plus one row per page. */
@@ -110,6 +112,8 @@ fun SettingsScreen(onBack: () -> Unit, onAccount: (Provider) -> Unit, onPage: (S
             GroupDivider()
             val tailnetUi by c.tailnet.ui.collectAsState()
             SettingRow("Tailnet", tailnetSummary(s.tailnet, tailnetUi.status), Icons.Default.Hub, onClick = { onPage(SettingsPage.TAILNET) })
+            GroupDivider()
+            SettingRow("DNS", s.dnsLabel(s.dns), Icons.Default.Dns, onClick = { onPage(SettingsPage.DNS) })
             GroupDivider()
             val cs = s.connection
             SettingRow(
@@ -168,6 +172,7 @@ fun SettingsPageScreen(page: SettingsPage, onBack: () -> Unit) {
         when (page) {
             SettingsPage.VPN -> VpnSettings(s)
             SettingsPage.TAILNET -> TailnetSettingsPage(s, ::update)
+            SettingsPage.DNS -> DnsSettings(s) { f -> update(f) }
             SettingsPage.SPLIT -> SplitSettings(s, ::updateConn) { pickingApps = true }
             SettingsPage.PROTECTION -> {
                 SettingsGroup {

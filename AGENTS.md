@@ -30,7 +30,8 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
 - DNS: saved servers in `dnsServers` (DoH / DoT / plain, Settings → DNS), the default in `dns` (AUTO or CUSTOM) and
   each chain's `dns` (DEFAULT = the default, AUTO, or CUSTOM with server ids in order, literal addresses also accepted).
   `AppSettings.dnsAddresses(chain)` turns that into the addresses the engine gets; deleting a server removes it from
-  the default and every chain (`removeDnsServer`, empty → Automatic / Default). iOS UI: `App/DnsViews.swift`.
+  the default and every chain (`removeDnsServer`, empty → Automatic / Default). iOS UI: `App/DnsViews.swift`; Android:
+  `ui/DnsSection.kt` (Settings → DNS, `DnsPickerDialog`), helpers in `data/Chains.kt`.
 - Each chain has its own `badIpAction` (settings-wide `badIpAction` only fills chains saved before it existed). Removing a
   VPN profile or the Mullvad account removes its hops from every chain; the confirmation lists what each chain becomes
   (`vpnRemovalEffects`). A hop whose VPN is gone anyway (e.g. a backup import) shows in red and the tunnel refuses it.

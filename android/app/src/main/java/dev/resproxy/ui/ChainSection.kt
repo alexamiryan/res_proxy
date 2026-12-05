@@ -50,6 +50,7 @@ import dev.resproxy.net.MullvadRelay
 import dev.resproxy.data.ProxyType
 import dev.resproxy.data.VpnProfile
 import dev.resproxy.data.chain
+import dev.resproxy.data.dnsLabel
 import dev.resproxy.net.TailnetExitNode
 import dev.resproxy.vpn.TunnelStatus
 import kotlinx.coroutines.Dispatchers
@@ -137,6 +138,7 @@ fun RouteCard(
     val chain = s.chain
     var adding by remember { mutableStateOf(false) }
     var pickingExit by remember { mutableStateOf(false) }
+    var pickingDns by remember { mutableStateOf(false) }
 
     fun edit(f: (Chain) -> Chain) = scope.launch { c.settings.update { it.editChain(it.chain.id, f) } }
     fun remove(k: HopKind) = edit { ch -> ch.copy(hops = ch.hops.filter { it.hopKind != k }) }
@@ -181,6 +183,7 @@ fun RouteCard(
                     }
                 }
             }
+            PickerRow("DNS", s.dnsLabel(chain.dns)) { pickingDns = true }
             if (chain.hops.lastOrNull()?.hopKind == HopKind.PROXY) {
                 Text("If the IP fails the check", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 4.dp))
                 Choice(listOf("BLOCK", "WARN"), chain.badIpAction.ifEmpty { "BLOCK" },
@@ -195,6 +198,10 @@ fun RouteCard(
                     color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 8.dp))
             }
         }
+    }
+    if (pickingDns) DnsPickerDialog(s, chain.dns, allowDefault = true, onDismiss = { pickingDns = false }) { d ->
+        pickingDns = false
+        edit { it.copy(dns = d) }
     }
     if (pickingExit) ExitNodePickerDialog(chain.hop(HopKind.EXIT)?.exitNode.orEmpty(), onDismiss = { pickingExit = false }) { n ->
         pickingExit = false

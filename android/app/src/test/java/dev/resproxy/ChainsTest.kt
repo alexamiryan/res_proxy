@@ -7,6 +7,10 @@ import dev.resproxy.data.HopKind
 import dev.resproxy.data.Location
 import dev.resproxy.data.Provider
 import dev.resproxy.data.chain
+import dev.resproxy.data.ChainDns
+import dev.resproxy.data.DnsServer
+import dev.resproxy.data.dnsAddresses
+import dev.resproxy.data.removeDnsServer
 import dev.resproxy.data.normalizeChains
 import dev.resproxy.data.reconcile
 import kotlinx.serialization.json.Json
@@ -64,5 +68,40 @@ class ChainsTest {
         val s = decode("""{"schema":4,"badIpAction":"WARN","chains":[{"id":"a","hops":[{"kind":"PROXY"}]},{"id":"b","hops":[{"kind":"PROXY"}],"badIpAction":"BLOCK"},{"id":"c","hops":[{"kind":"VPN","vpn":"wg:x"}],"badIpAction":"BLOCK"}]}""")
         assertEquals(listOf("WARN", "BLOCK", "BLOCK"), s.chains.map { it.badIpAction })
         assertEquals(listOf(true, false, true), s.chains.map { it.warnOnly })
+    }
+
+    @Test
+    fun dnsServerKinds() {
+        assertEquals(DnsServer.Kind.DOH, DnsServer.kind("https://dns.google/dns-query"))
+        assertEquals(DnsServer.Kind.DOT, DnsServer.kind("tls://one.one.one.one"))
+        assertEquals(DnsServer.Kind.TCP, DnsServer.kind("1.1.1.1"))
+        assertEquals(DnsServer.Kind.TCP, DnsServer.kind("9.9.9.9:53"))
+        assertEquals(DnsServer.Kind.TCP, DnsServer.kind("[2606:4700::1111]:53"))
+        assertEquals(DnsServer.Kind.TCP, DnsServer.kind("2606:4700::1111"))
+        assertEquals(null, DnsServer.kind("dns.google"))
+        assertEquals(null, DnsServer.kind("300.1.1.1"))
+        assertEquals(null, DnsServer.kind("tls://"))
+    }
+
+    @Test
+    fun dnsAddressesAndRemoval() {
+        val a = DnsServer("a", "A", "https://a.example/dns-query")
+        val b = DnsServer("b", "B", "tls://b.example")
+        var s = AppSettings(
+            dnsServers = listOf(a, b), dns = ChainDns("CUSTOM", listOf("b")),
+            chains = listOf(
+                Chain("c1", "One", listOf(Hop.vpn("wg:x")), dns = ChainDns("CUSTOM", listOf("a", "8.8.8.8", "nonsense"))),
+                Chain("c2", "Two", emptyList(), dns = ChainDns("DEFAULT")),
+                Chain("c3", "Three", emptyList(), dns = ChainDns("AUTO")),
+            ),
+        )
+        assertEquals(listOf("https://a.example/dns-query", "8.8.8.8"), s.dnsAddresses(s.chains[0]))
+        assertEquals(listOf("tls://b.example"), s.dnsAddresses(s.chains[1]))
+        assertEquals(emptyList<String>(), s.dnsAddresses(s.chains[2]))
+        s = s.removeDnsServer("b")
+        assertEquals(ChainDns("AUTO"), s.dns)
+        assertEquals(listOf(a), s.dnsServers)
+        s = s.removeDnsServer("a")
+        assertEquals(listOf("8.8.8.8", "nonsense"), s.chains[0].dns.servers)
     }
 }

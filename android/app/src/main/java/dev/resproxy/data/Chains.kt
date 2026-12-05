@@ -53,6 +53,18 @@ data class DnsServer(
     val kind: Kind? get() = kind(address)
 
     companion object {
+        /** Ready-made servers offered when adding one. */
+        val presets = listOf(
+            DnsServer("", "Cloudflare (DoH)", "https://cloudflare-dns.com/dns-query"),
+            DnsServer("", "Cloudflare (DoT)", "tls://one.one.one.one"),
+            DnsServer("", "Quad9 (DoH)", "https://dns.quad9.net/dns-query"),
+            DnsServer("", "Quad9 (DoT)", "tls://dns.quad9.net"),
+            DnsServer("", "Google (DoH)", "https://dns.google/dns-query"),
+            DnsServer("", "Google (DoT)", "tls://dns.google"),
+            DnsServer("", "Mullvad (DoH)", "https://dns.mullvad.net/dns-query"),
+            DnsServer("", "Mullvad (DoT)", "tls://dns.mullvad.net"),
+        )
+
         /** What an address is, null if none of them (a bare hostname would need DNS itself). */
         fun kind(a: String): Kind? {
             if (a.startsWith("https://") && a.length > 8) return Kind.DOH
@@ -139,6 +151,26 @@ fun AppSettings.dnsAddresses(c: Chain): List<String> {
         val saved = dnsServers.firstOrNull { it.id == e }
         if (saved != null) saved.address.takeIf { saved.kind != null } else e.takeIf { DnsServer.kind(it) != null }
     }
+}
+
+/** Chains (by name) that pick saved server [id], and whether the default DNS does. */
+fun AppSettings.usersOfDnsServer(id: String): Pair<List<String>, Boolean> =
+    chains.filter { it.dns.mode == "CUSTOM" && id in it.dns.servers }.map { it.name.ifEmpty { "Unnamed" } } to (id in dns.servers)
+
+/** Removes a saved server and every pick of it; a custom list left empty becomes automatic. */
+fun AppSettings.removeDnsServer(id: String): AppSettings {
+    fun strip(d: ChainDns): ChainDns {
+        val l = d.servers - id
+        return if (d.mode == "CUSTOM" && l.isEmpty()) ChainDns("AUTO") else d.copy(servers = l)
+    }
+    return copy(dnsServers = dnsServers.filter { it.id != id }, dns = strip(dns), chains = chains.map { it.copy(dns = strip(it.dns)) })
+}
+
+/** How [d] reads in the UI (servers by name). */
+fun AppSettings.dnsLabel(d: ChainDns): String = when (d.mode) {
+    "DEFAULT" -> "Default (" + dnsLabel(dns) + ")"
+    "CUSTOM" -> d.servers.joinToString(", ") { e -> dnsServers.firstOrNull { it.id == e }?.name?.ifEmpty { null } ?: e }.ifEmpty { "Automatic" }
+    else -> "Automatic"
 }
 
 /** The chain the legacy fields describe: VPN (when chained) then the proxy. */
