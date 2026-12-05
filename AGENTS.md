@@ -171,7 +171,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   debounced restarts on settings (1.5 s), the crash marker `tailnet_starting` in the App Group (cleared after 60 s or by
   a node that ran; present at the next start = tailnet left off with a message), and publishes `tailnet.json`.
   Dial watchdog: the node reports dials to known devices that failed since the last one that worked (`dialFails`,
-  `dialError`, `dialFailingAt` in its status); `TailnetNode.watchDials` logs them and, after ≥3 failures over ≥45 s,
+  `dialError`, `dialFailingAt` in its status); `TailnetNode.watchDials` logs them and, after ≥3 failures to ≥2 different addresses over ≥45 s,
   dumps the node's log tail into diag.log and restarts the node once per run of failures (at most every 10 min; seen:
   tailnet hung after several Wi-Fi ↔ cellular switches until turned off and on). Android has the status fields, no watchdog yet.
   Proxy and tailnet are independent: `PacketTunnelProvider` starts `connectTailnetOnly` (phase `TAILNET_ONLY`, not

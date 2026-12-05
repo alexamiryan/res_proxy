@@ -227,7 +227,9 @@ final class TailnetNode {
             log.info("tailnet: \(st.dialFails) dial(s) failed: \(st.dialError)")
         }
         let failingFor = Double(nowMs() - st.dialFailingAt) / 1000
-        guard st.running, !restartedForFails, st.dialFails >= 3, failingFor >= 45,
+        // Failures to one address are most likely that device being offline: a restart wouldn't help and would drop
+        // every other tailnet connection.
+        guard st.running, !restartedForFails, st.dialFails >= 3, st.dialFailTargets >= 2, failingFor >= 45,
               Date().timeIntervalSince(watchdogAt) > 600 else { return }
         restartedForFails = true
         watchdogAt = Date()

@@ -93,9 +93,11 @@ type Status struct {
 	// Dials to known devices that failed since the last one that worked (a device offline, or the node's paths
 	// went stale after network switches: the app restarts a node whose dials keep failing), with the last error
 	// and when the first of them failed (unix ms, 0 = none).
-	DialFails     int64  `json:"dialFails"`
-	DialError     string `json:"dialError"`
-	DialFailingAt int64  `json:"dialFailingAt"`
+	DialFails int64 `json:"dialFails"`
+	// DialFailTargets: how many different addresses those failures were to (one offline device = 1).
+	DialFailTargets int    `json:"dialFailTargets"`
+	DialError       string `json:"dialError"`
+	DialFailingAt   int64  `json:"dialFailingAt"`
 }
 
 // Node is a running tailnet node.
@@ -122,21 +124,24 @@ type Node struct {
 
 	dialMu        sync.Mutex
 	dialFails     int64
+	dialTargets   map[netip.Addr]bool
 	dialError     string
 	dialFailingAt int64
 }
 
 // dialDone records a dial to a known device: a success clears the failure run.
-func (n *Node) dialDone(err error) {
+func (n *Node) dialDone(target netip.Addr, err error) {
 	n.dialMu.Lock()
 	defer n.dialMu.Unlock()
 	if err == nil {
-		n.dialFails, n.dialError, n.dialFailingAt = 0, "", 0
+		n.dialFails, n.dialError, n.dialFailingAt, n.dialTargets = 0, "", 0, nil
 		return
 	}
 	if n.dialFails == 0 {
 		n.dialFailingAt = time.Now().UnixMilli()
+		n.dialTargets = map[netip.Addr]bool{}
 	}
+	n.dialTargets[target] = true
 	n.dialFails++
 	n.dialError = err.Error()
 }
@@ -459,7 +464,7 @@ func (n *Node) Status() Status {
 	s.InboundConns = n.inbound.get()
 	s.OutboundConns = n.outbound.get()
 	n.dialMu.Lock()
-	s.DialFails, s.DialError, s.DialFailingAt = n.dialFails, n.dialError, n.dialFailingAt
+	s.DialFails, s.DialError, s.DialFailingAt, s.DialFailTargets = n.dialFails, n.dialError, n.dialFailingAt, len(n.dialTargets)
 	n.dialMu.Unlock()
 	return s
 }
@@ -561,7 +566,7 @@ func (n *Node) dialPeer(ctx context.Context, network, addr string) (net.Conn, er
 	if !InTailnetRange(ip) && !n.viaTailnet(ctx, target) {
 		// tsnet dials what no peer routes with a plain OS socket: that would go past the proxy (and its gate).
 		err := fmt.Errorf("tailnet: no device routes %s right now", ip)
-		n.dialDone(err)
+		n.dialDone(ip, err)
 		return nil, err
 	}
 	c, err := n.srv.Dial(ctx, "tcp", target.String())
@@ -571,7 +576,7 @@ func (n *Node) dialPeer(ctx context.Context, network, addr string) (net.Conn, er
 		// The app gave up first: says nothing about the node.
 		return nil, err
 	}
-	n.dialDone(err)
+	n.dialDone(ip, err)
 	return c, err
 }
 

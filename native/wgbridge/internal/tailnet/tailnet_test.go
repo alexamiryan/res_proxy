@@ -176,7 +176,7 @@ func TestTwoNodes(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "no device routes") {
 		t.Errorf("dial to unserved route: %v", err)
 	}
-	if st := a.Status(); st.DialFails != 1 || !strings.Contains(st.DialError, "no device routes") || st.DialFailingAt == 0 {
+	if st := a.Status(); st.DialFails != 1 || st.DialFailTargets != 1 || !strings.Contains(st.DialError, "no device routes") || st.DialFailingAt == 0 {
 		t.Errorf("failed dial not recorded: %d %q %d", st.DialFails, st.DialError, st.DialFailingAt)
 	}
 	if c, err := a.Dial(context.Background(), "beta", port); err != nil {

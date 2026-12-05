@@ -233,6 +233,7 @@ func (s *state) status() map[string]any {
 		out["staleFakeIps"] = ss.staleFake.Load()
 	}
 	if wg != nil {
+		out["vpnBuffersCapped"] = wg.tuned
 		if hs := wg.handshake(); !hs.IsZero() {
 			out["handshakeAgeSec"] = int(time.Since(hs).Seconds())
 			out["handshakeAt"] = hs.Unix() // changes on every renewal (normally every 2 min)

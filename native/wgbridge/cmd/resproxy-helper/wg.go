@@ -24,6 +24,8 @@ import (
 type wgTunnel struct {
 	dev *device.Device
 	net *netstack.Net
+	// tuned: netstackLimits were applied (iOS; reported in status so the tunnel log shows it).
+	tuned bool
 }
 
 type wgPeer struct {
@@ -215,7 +217,7 @@ func startWireGuard(conf string) (*wgTunnel, error) {
 	if err != nil {
 		return nil, err
 	}
-	tuneNetstack(n)
+	tuned := tuneNetstack(n)
 	d := device.NewDevice(t, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "wg: "))
 	if err := d.IpcSet(u); err != nil {
 		d.Close()
@@ -225,7 +227,7 @@ func startWireGuard(conf string) (*wgTunnel, error) {
 		d.Close()
 		return nil, err
 	}
-	return &wgTunnel{dev: d, net: n}, nil
+	return &wgTunnel{dev: d, net: n, tuned: tuned}, nil
 }
 
 func (w *wgTunnel) stop() { w.dev.Close() }

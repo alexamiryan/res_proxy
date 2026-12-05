@@ -709,6 +709,8 @@ final class TunnelController {
     /// behind it is replaced. Restarting hev empties its fake-IP DNS table, and every address apps still have cached
     /// (browsers keep them for about a minute) then points nowhere or at a different site, while our own checks,
     /// which don't go through the TUN, stay green. While the upstream is down, the front refuses connections.
+    private var loggedBufferCap = false
+
     private func startUpstream(_ p: Profile, restartEngine: Bool = false) async throws {
         if chainBroken { throw UserError("VPN is not available") }
         if restartEngine || hev.died { hev.stop() }
@@ -717,6 +719,10 @@ final class TunnelController {
         var args: [String: Any] = ["upstream": Bridge.endpointJSON(ep), "token": randomId(24)]
         if let cfg = chainConfig { args["wg"] = cfg; chainStartedAt = Date() }
         _ = try await Bridge.call("start", args)
+        if chainConfig != nil, !loggedBufferCap, let st = try? await Bridge.call("status"), let capped = st["vpnBuffersCapped"] as? Bool {
+            loggedBufferCap = true
+            if capped { log.info("VPN: TCP buffers capped") } else { log.warning("VPN: TCP buffers not capped (wireguard-go changed?)") }
+        }
         if gateOpen { _ = try? await Bridge.call("gate", ["open": true]) }
         // Same credentials: the bridge keeps the running front (same port). New ones only for a new hev.
         if !hev.running { socksUser = randomId(16); socksPass = randomId(24) }

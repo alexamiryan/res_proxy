@@ -25,6 +25,8 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
     public var dialFails: Int64 = 0
     public var dialError = ""
     public var dialFailingAt: Int64 = 0
+    /// How many different addresses those failures were to.
+    public var dialFailTargets = 0
 
     public init() {}
 
@@ -44,6 +46,7 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
         dialFails = c.v("dialFails", Int64(0))
         dialError = c.v("dialError", "")
         dialFailingAt = c.v("dialFailingAt", Int64(0))
+        dialFailTargets = c.v("dialFailTargets", 0)
     }
 
     public var running: Bool { state == "Running" }
