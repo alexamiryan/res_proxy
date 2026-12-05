@@ -55,6 +55,9 @@ type Env struct {
 	Exit ExitDialer
 	// OnRtt gets the proxy handshake time of each connection.
 	OnRtt func(time.Duration)
+	// SharedWG: use this running WireGuard tunnel for the VPN hop instead of starting another device with the same
+	// key (another chain's, with the identical VPN). Close leaves it running.
+	SharedWG *WG
 }
 
 // Chain is a built Spec.
@@ -118,11 +121,14 @@ func Build(spec Spec, env Env) (*Chain, error) {
 			if i > 0 {
 				return fail(WithCode("unsupported", errors.New("a VPN after an exit node isn't supported yet")))
 			}
-			wg, err := StartWireGuard(h.WG)
-			if err != nil {
-				return fail(WithCode("vpn", fmt.Errorf("VPN: %w", err)))
+			wg := env.SharedWG
+			if wg == nil {
+				var err error
+				if wg, err = StartWireGuard(h.WG); err != nil {
+					return fail(WithCode("vpn", fmt.Errorf("VPN: %w", err)))
+				}
+				c.wg = wg
 			}
-			c.wg = wg
 			// The proxy's hostname (and, with the VPN last, every name) is resolved by the VPN's DNS, inside it.
 			c.base = wg.Net.DialContext
 		case KindProxy:

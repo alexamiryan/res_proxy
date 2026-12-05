@@ -48,6 +48,8 @@ final class TunnelController {
     private let hev = Hev()
     /// This install's tailnet node: its own lifecycle, never touched by repairs, rotations or the proxy turning off.
     let tailnet = TailnetNode()
+    /// Site rules: the rule table and the other chains it names (RuleRunner.swift).
+    private(set) lazy var rules = RuleRunner(self)
     /// Repair reasons starting with this restart hev; no other repair does.
     private static let engineReason = "tunnel engine"
 
@@ -270,7 +272,7 @@ final class TunnelController {
 
     // MARK: status
 
-    private func update(_ f: (inout TunnelStatus) -> Void) {
+    func update(_ f: (inout TunnelStatus) -> Void) {
         let before = status
         f(&status)
         if status.phase != before.phase || status.message != before.message || status.exitIp != before.exitIp ||
@@ -344,6 +346,7 @@ final class TunnelController {
 
     private func applySettings() async {
         guard let built = builtWith, status.isActive else { return }
+        if upstreamUp { await rules.apply() }
         let action = store.settings().chain.badIpAction ?? .BLOCK
         if action != builtBadIpAction {
             builtBadIpAction = action
@@ -545,7 +548,7 @@ final class TunnelController {
     private var mullvadClient: MullvadClient { MullvadClient { try await Bridge.fetch($0) } }
 
     /// The VPN to chain through: a display name and its wg-quick config. Throws with a user-facing message.
-    private func resolveVpn(_ s: AppSettings) async throws -> (String, String) {
+    func resolveVpn(_ s: AppSettings) async throws -> (String, String) {
         switch VpnExit.parse(s.vpnExit) {
         case .imported(let id):
             guard let p = store.vpnProfiles().first(where: { $0.id == id }) else { throw UserError("The selected VPN profile was removed") }
@@ -703,6 +706,7 @@ final class TunnelController {
         hevBase = (0, 0); hevLast = (0, 0)
         tailnetOnly = false
         if status.phase != .ERROR { status = TunnelStatus() }
+        await rules.stop()
         if !keepTun { store.saveStatus(status); await tailnet.useExit("") }
     }
 
@@ -739,7 +743,7 @@ final class TunnelController {
 
     // MARK: plumbing
 
-    private func endpoint(_ p: Profile) throws -> Endpoint {
+    func endpoint(_ p: Profile) throws -> Endpoint {
         let e = Presets.build(p)
         if e.host.trimmingCharacters(in: .whitespaces).isEmpty { throw UserError("Proxy host is empty") }
         if e.port <= 0 { throw UserError("The proxy has no port (Settings → Providers)") }
@@ -778,7 +782,8 @@ final class TunnelController {
                 hops.append(["kind": "EXIT", "exitNode": h.exitNode])
             }
         }
-        if chain.hop(.EXIT) == nil { await tailnet.useExit("") }
+        // Without an exit node of its own, the active chain leaves the setting to the rule chains (one of them may need one).
+        if chain.hop(.EXIT) == nil { await tailnet.useExit(store.settings().rulePlan().exitNode ?? "") }
         var args: [String: Any] = ["hops": hops, "token": randomId(24)]
         let dns = store.settings().dnsAddresses(chain)
         if !dns.isEmpty { args["dns"] = dns }
@@ -793,6 +798,8 @@ final class TunnelController {
         let socks = try await Bridge.call("socks", ["user": socksUser, "pass": socksPass, "lanDirect": bypassLan])
         guard let port = socks["port"] as? Int else { throw UserError("Relay didn't start") }
         upstreamUp = true
+        // Rule chains riding the active chain's VPN need its new tunnel; the rest only follow settings changes.
+        await rules.apply(force: rules.sharesVpn)
         if hev.running && hev.socksPort == port { return }
         if tunFd < 0 { tunFd = rp_find_tun_fd() }
         guard tunFd >= 0 else { throw UserError("Couldn't find the tunnel interface") }
@@ -907,10 +914,12 @@ final class TunnelController {
         return hevLast
     }
 
-    /// Bytes of tailnet connections relayed so far (down, up); (0, 0) without a tailnet.
+    /// Bytes relayed so far that aren't the active chain's (down, up): tailnet connections, and DIRECT / rule-chain
+    /// traffic of site rules.
     private func tailnetBytes() async -> (Int64, Int64) {
-        guard tailnet.enabled, let st = try? await Bridge.call("status") else { return (0, 0) }
-        return (Int64(st["tailnetDown"] as? Int ?? 0), Int64(st["tailnetUp"] as? Int ?? 0))
+        guard let st = try? await Bridge.call("status") else { return (0, 0) }
+        func n(_ k: String) -> Int64 { Int64(st[k] as? Int ?? 0) }
+        return (n("tailnetDown") + n("rulesDown"), n("tailnetUp") + n("rulesUp"))
     }
 
     /// Usage goes to the current proxy hop's provider (it follows chain switches while connected); a chain without a
@@ -1421,7 +1430,7 @@ final class TunnelController {
         throw UserError("Could not determine exit IP: \(last.localizedDescription)")
     }
 
-    private func check(_ ip: String, force: Bool) async -> ReputationReport {
+    func check(_ ip: String, force: Bool) async -> ReputationReport {
         if !force, let c = reportCache[ip], nowMs() - c.checkedAt < Reputation.reportCacheMs { return c }
         let keys = store.apiKeys()
         let results = await withTaskGroup(of: SourceResult.self) { group -> [SourceResult] in

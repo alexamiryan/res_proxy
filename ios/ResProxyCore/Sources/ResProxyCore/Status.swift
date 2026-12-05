@@ -39,11 +39,26 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     public var hops: [String]?
     /// Set when the exit IP didn't pass but traffic is allowed anyway (warn-only, or a VPN / exit-node exit).
     public var ipWarning: String?
+    /// The chains site rules send traffic through, besides the active one.
+    public var ruleChains: [RuleChainStatus]?
 
     public init(phase: Phase = .DISCONNECTED, message: String? = nil) { self.phase = phase; self.message = message }
 
     /// The proxy tunnel runs (connecting, up, down and retrying). Not in tailnet-only mode.
     public var isActive: Bool { phase != .DISCONNECTED && phase != .ERROR && phase != .TAILNET_ONLY }
+}
+
+/// A chain that site rules use (it runs next to the active chain, with its own IP check and gate).
+public struct RuleChainStatus: Codable, Equatable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    /// Traffic through it is allowed (its IP passed, or warn only).
+    public var open = false
+    public var exitIp: String?
+    public var verdict: Verdict?
+    /// Why it's blocked or what to know (refused, failed, bad IP, warn-only warning).
+    public var message: String?
+    public init(id: String, name: String) { self.id = id; self.name = name }
 }
 
 /// Messages from the app to the running tunnel (NETunnelProviderSession.sendProviderMessage), JSON-encoded.

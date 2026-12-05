@@ -107,6 +107,10 @@ final class AppModel: ObservableObject {
         settings.chains.append(Chain(name: "Travel", hops: [.vpn(VpnExit.mullvad(code: "se-sto").stringValue)]))
         settings.chains.append(Chain(name: "Proxy only", hops: [.proxy(.GEONODE, location: settings.location)]))
         settings.chains.append(Chain(name: "Via home", hops: [.exit("nH1", name: "nas"), .proxy(.GEONODE, location: settings.location)]))
+        settings.rules = [Rule(name: "Banking", match: ["mybank.com", "mybank-cdn.net"], target: Rule.DIRECT),
+                          Rule(name: "Trackers", match: ["doubleclick.net", "tracker.example"], target: Rule.BLOCK),
+                          Rule(match: ["netflix.com", "nflxvideo.net"], target: settings.chains[1].id),
+                          Rule(enabled: false, match: ["10.20.0.0/16"], target: settings.chains[3].id)]
         exitNodes = [TailnetExitNode(id: "nH1", name: "nas"), TailnetExitNode(id: "nL1", name: "laptop", online: false),
                      TailnetExitNode(id: "m1", name: "se-sto-wg-001.mullvad.ts.net", mullvad: true, country: "Sweden", countryCode: "SE", city: "Stockholm"),
                      TailnetExitNode(id: "m2", name: "de-fra-wg-004.mullvad.ts.net", mullvad: true, country: "Germany", countryCode: "DE", city: "Frankfurt")]
@@ -117,6 +121,7 @@ final class AppModel: ObservableObject {
         st.downBps = 182_000; st.upBps = 12_400; st.sessionDown = 48_300_000; st.sessionUp = 3_100_000
         st.vpnPingMs = 41; st.proxyPingMs = 118; st.exitPingMs = 23; st.repairs = 1
         st.chainId = settings.chains[0].id; st.hops = ["VPN", "PROXY"]
+        st.ruleChains = [{ var r = RuleChainStatus(id: settings.chains[1].id, name: "Travel"); r.open = true; r.exitIp = "185.65.135.12"; r.verdict = .CLEAN; return r }()]
         var geo = SourceResult(source: .IP_API, ok: true)
         geo.country = "France"; geo.countryCode = "FR"; geo.region = "Île-de-France"; geo.city = "Paris"
         geo.isp = "Free SAS"; geo.asn = "AS12322"; geo.connectionType = "residential"

@@ -239,8 +239,14 @@ func (s *state) serveSocks(ss *socksServer, c net.Conn) {
 		s.serveTailnet(c, br, r, host, int(port))
 		return
 	}
-	ss.conns.Store(c, struct{}{})
+	// hev opened it, whichever way it goes (the tunnel's engine-stall check counts these).
 	ss.accepted.Add(1)
+	// Site rules: DIRECT, BLOCK or another chain, decided before the default chain's gate (rules.go).
+	if t := s.matchRule(host); t != "" && !isFakeIP(host) {
+		s.serveRule(c, br, t, host, int(port))
+		return
+	}
+	ss.conns.Store(c, struct{}{})
 	ss.open.Add(1)
 	defer func() {
 		ss.open.Add(-1)

@@ -294,3 +294,66 @@ extension AppSettings {
         normalizeChains()
     }
 }
+
+/// What the tunnel runs for the site rules (shared/FORMAT.md → Rules): the rule table and the extra chains to build.
+public struct RulePlan: Equatable, Sendable {
+    public struct Entry: Equatable, Sendable {
+        public var match: [String]
+        /// `DIRECT`, `BLOCK`, `DEFAULT` (the active chain) or a chain id.
+        public var target: String
+    }
+    public var rules: [Entry] = []
+    /// Chains to build besides the active one, in first-use order.
+    public var chains: [Chain] = []
+    /// Chains a rule names that can't run next to the active chain (their traffic is refused, never sent elsewhere):
+    /// id → why.
+    public var refused: [String: String] = [:]
+    /// Chains whose VPN hop is the active chain's: they use its tunnel.
+    public var sharesVpn: Set<String> = []
+    /// The exit node the rule chains need while the active chain has none.
+    public var exitNode: String?
+    public init() {}
+}
+
+public extension AppSettings {
+    /// One WireGuard tunnel and one exit node at a time (memory, and one exit-node setting per tailnet node): a rule
+    /// chain may share the active chain's VPN or exit node, or bring its own when the active chain has none.
+    func rulePlan() -> RulePlan {
+        var plan = RulePlan()
+        let active = chain
+        var vpnInUse = active.hop(.VPN)?.vpn
+        var exitInUse = active.hop(.EXIT)?.exitNode
+        for r in rules where r.enabled && !r.match.isEmpty {
+            var target = r.target
+            if target != Rule.DIRECT && target != Rule.BLOCK {
+                if target == active.id {
+                    target = "DEFAULT"
+                } else if let c = chains.first(where: { $0.id == target }) {
+                    if !plan.chains.contains(where: { $0.id == c.id }) && plan.refused[c.id] == nil {
+                        let name = c.name.isEmpty ? "This chain" : "“\(c.name)”"
+                        if c.hop(.VPN) != nil && c.hop(.EXIT) != nil {
+                            plan.refused[c.id] = "\(name) has a VPN after an exit node, which isn't supported yet"
+                        } else if let v = c.hop(.VPN)?.vpn, v != active.hop(.VPN)?.vpn, vpnInUse != nil {
+                            plan.refused[c.id] = "\(name) needs a second VPN tunnel; only one VPN runs at a time (use the same VPN as the active chain)"
+                        } else if let e = c.hop(.EXIT)?.exitNode, exitInUse != nil, e != exitInUse {
+                            plan.refused[c.id] = "\(name) uses another exit node; only one exit node works at a time"
+                        } else {
+                            if let v = c.hop(.VPN)?.vpn {
+                                if v == active.hop(.VPN)?.vpn { plan.sharesVpn.insert(c.id) } else { vpnInUse = v }
+                            }
+                            if let e = c.hop(.EXIT)?.exitNode, exitInUse == nil {
+                                exitInUse = e
+                                plan.exitNode = e
+                            }
+                            plan.chains.append(c)
+                        }
+                    }
+                } else {
+                    continue // the chain was deleted: the rule is skipped
+                }
+            }
+            plan.rules.append(.init(match: r.match, target: target))
+        }
+        return plan
+    }
+}

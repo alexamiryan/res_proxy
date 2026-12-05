@@ -18,6 +18,7 @@ import (
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
+	"resproxy/wgbridge/internal/chain"
 )
 
 // ---------- direct HTTP for the extension's API calls (outside the proxy, like the Android app's own sockets) ----------
@@ -29,6 +30,21 @@ type fetchArgs struct {
 	Body    *string           `json:"body"`
 	// Proxy: through the upstream proxy (the exit IP), not gated. The iOS tunnel's own checks use it.
 	Proxy bool `json:"proxy"`
+	// Chain: through that rule chain instead (rules.go), not gated.
+	Chain string `json:"chain"`
+}
+
+// chainClient sends requests through a given chain (a rule chain's checks).
+func chainClient(ch *chain.Chain) *http.Client {
+	return &http.Client{
+		Timeout: 25 * time.Second,
+		Transport: &http.Transport{
+			Proxy:               nil,
+			DialContext:         func(ctx context.Context, _, addr string) (net.Conn, error) { return ch.Dial(ctx, addr) },
+			TLSHandshakeTimeout: 15 * time.Second,
+			DisableKeepAlives:   true,
+		},
+	}
 }
 
 var directClient = &http.Client{

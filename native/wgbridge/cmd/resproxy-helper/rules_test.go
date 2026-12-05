@@ -1,0 +1,119 @@
+package main
+
+import (
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+
+	"resproxy/wgbridge/internal/chain"
+	"resproxy/wgbridge/internal/testproxy"
+)
+
+func TestRules(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "hello") }))
+	defer target.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(target.URL, "http://"))
+	byIP := "127.0.0.1:" + port   // no rule matches: the default chain
+	byName := "localhost:" + port // rule "localhost"
+
+	proxyEp := func(p *testproxy.Proxy, user string) *chain.Endpoint {
+		h, ps, _ := net.SplitHostPort(p.Addr())
+		n, _ := strconv.Atoi(ps)
+		return &chain.Endpoint{Host: h, Port: n, Protocol: "SOCKS5", Username: user, Password: "pass"}
+	}
+	mainPx, _ := testproxy.Start("127.0.0.1:0", "socks5", "main", "pass")
+	defer mainPx.Close()
+	rulePx, _ := testproxy.Start("127.0.0.1:0", "socks5", "rule", "pass")
+	defer rulePx.Close()
+
+	s := newState()
+	s.gate = newGate(false) // the default chain's gate stays closed throughout
+	defer s.stopAll()
+	if _, err := s.startChain(chain.Spec{Hops: []chain.Hop{{Kind: chain.KindProxy, Proxy: proxyEp(mainPx, "main")}}}, "tok"); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := s.startSocks("hev", "secret", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRules := func(target string) {
+		t.Helper()
+		raw := `{"cmd":"rules","rules":[{"match":["LocalHost."],"target":"` + target + `"}]}`
+		if _, err, _ := s.ruleCommand(request{Cmd: "rules", Raw: []byte(raw)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// BLOCK: refused at once (reply 2), nothing reaches a proxy.
+	setRules(ruleBlock)
+	if code, _ := socksGet(t, sp, "hev", "secret", byName); code != 2 {
+		t.Fatalf("BLOCK: code %d", code)
+	}
+	// DIRECT: works although the default gate is closed, and isn't the default chain's traffic.
+	setRules(ruleDirect)
+	if code, body := socksGet(t, sp, "hev", "secret", byName); code != 0 || body != "hello" {
+		t.Fatalf("DIRECT: code %d body %q", code, body)
+	}
+	if len(mainPx.Used()) != 0 || s.rules.down.Load() == 0 || s.down.Load() != 0 {
+		t.Fatalf("DIRECT counted wrong: main logins %v, rules down %d, default down %d", mainPx.Used(), s.rules.down.Load(), s.down.Load())
+	}
+
+	// A chain target that isn't built: refused, never the default chain.
+	setRules("travel")
+	if code, _ := socksGet(t, sp, "hev", "secret", byName); code != 2 {
+		t.Fatalf("missing rule chain: code %d", code)
+	}
+	// Built, its gate closed (the tunnel hasn't checked its IP): refused after the hold.
+	if err := s.startRuleChain("travel", chain.Spec{Hops: []chain.Hop{{Kind: chain.KindProxy, Proxy: proxyEp(rulePx, "rule")}}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := socksGet(t, sp, "hev", "secret", byName); code != 2 {
+		t.Fatalf("closed rule gate: code %d", code)
+	}
+	// Its own checks go through it, ungated.
+	if code, body, err := fetchWith(chainClient(s.ruleChainFor("travel").ch), fetchArgs{URL: "http://" + byName + "/"}); err != nil || code != 200 || body != "hello" {
+		t.Fatalf("rule chain fetch: %d %q %v", code, body, err)
+	}
+	// Gate open: through the rule chain's proxy, while the default gate stays closed.
+	s.ruleCommand(request{Cmd: "ruleGate", Raw: []byte(`{"id":"travel","open":true}`)})
+	if code, body := socksGet(t, sp, "hev", "secret", byName); code != 0 || body != "hello" {
+		t.Fatalf("rule chain: code %d body %q", code, body)
+	}
+	if len(rulePx.Used()) == 0 || len(mainPx.Used()) != 0 {
+		t.Fatalf("logins: rule %v main %v", rulePx.Used(), mainPx.Used())
+	}
+	if rc := s.status()["ruleChains"].(map[string]any); rc["travel"].(map[string]any)["gateOpen"] != true {
+		t.Fatalf("status %v", rc)
+	}
+	// Unmatched targets still wait for the default gate.
+	if code, _ := socksGet(t, sp, "hev", "secret", byIP); code != 2 {
+		t.Fatalf("default chain with its gate closed: code %d", code)
+	}
+	// Rule chain stopped: refused again, the default proxy never sees it.
+	s.ruleCommand(request{Cmd: "ruleChainStop", Raw: []byte(`{"id":"travel"}`)})
+	if code, _ := socksGet(t, sp, "hev", "secret", byName); code != 2 {
+		t.Fatalf("stopped rule chain: code %d", code)
+	}
+	if len(mainPx.Used()) != 0 {
+		t.Fatalf("default proxy got rule traffic: %v", mainPx.Used())
+	}
+	// IP rules match IP targets only.
+	raw := `{"rules":[{"match":["127.0.0.0/8"],"target":"BLOCK"}]}`
+	s.ruleCommand(request{Cmd: "rules", Raw: []byte(raw)})
+	if s.matchRule("127.0.0.1") != ruleBlock || s.matchRule("localhost") != "" || s.matchRule("sub.localhost") != "" {
+		t.Fatal("CIDR matching")
+	}
+	s.ruleCommand(request{Cmd: "rules", Raw: []byte(`{"rules":[{"match":["example.com"],"target":"DIRECT"}]}`)})
+	s.ruleCommand(request{Cmd: "rules", Raw: []byte(`{"rules":[{"match":["a.example.com"],"target":"DEFAULT"},{"match":["example.com"],"target":"BLOCK"}]}`)})
+	if s.matchRule("x.a.example.com") != "" || s.matchRule("b.example.com") != ruleBlock {
+		t.Fatal("DEFAULT must stop the search")
+	}
+	s.ruleCommand(request{Cmd: "rules", Raw: []byte(`{"rules":[{"match":["example.com"],"target":"DIRECT"}]}`)})
+	if s.matchRule("a.b.example.com") != ruleDirect || s.matchRule("notexample.com") != "" || s.matchRule("Example.COM.") != ruleDirect {
+		t.Fatal("domain matching")
+	}
+}

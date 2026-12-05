@@ -98,6 +98,45 @@ final class ChainsTests: XCTestCase {
         XCTAssertFalse(s.chainEnabled) // the active chain has no VPN any more: legacy mirror follows
     }
 
+    func testRulePlan() {
+        var s = AppSettings()
+        let main = Chain(name: "Main", hops: [.vpn("mullvad:se"), .proxy(.IPROYAL)])
+        let sameVpn = Chain(name: "Same VPN", hops: [.vpn("mullvad:se")])
+        let otherVpn = Chain(name: "Other VPN", hops: [.vpn("wg:abc"), .proxy(.GEONODE)])
+        let exitA = Chain(name: "Home", hops: [.exit("nA", name: "nas")])
+        let exitB = Chain(name: "Office", hops: [.exit("nB", name: "pc")])
+        s.chains = [main, sameVpn, otherVpn, exitA, exitB]
+        s.activeChain = main.id
+        s.rules = [
+            Rule(match: ["bank.com"], target: Rule.DIRECT),
+            Rule(match: ["ads.com"], target: Rule.BLOCK),
+            Rule(enabled: false, match: ["off.com"], target: Rule.BLOCK),
+            Rule(match: ["a.com"], target: sameVpn.id),
+            Rule(match: ["b.com"], target: otherVpn.id),
+            Rule(match: ["c.com"], target: exitA.id),
+            Rule(match: ["d.com"], target: exitB.id),
+            Rule(match: ["e.com"], target: main.id),
+            Rule(match: ["f.com"], target: "gone1234"),
+            Rule(match: [], target: Rule.BLOCK),
+        ]
+        var p = s.rulePlan()
+        XCTAssertEqual(p.rules.map(\.target), [Rule.DIRECT, Rule.BLOCK, sameVpn.id, otherVpn.id, exitA.id, exitB.id, "DEFAULT"])
+        XCTAssertEqual(p.chains.map(\.id), [sameVpn.id, exitA.id])
+        XCTAssertEqual(p.sharesVpn, [sameVpn.id])
+        XCTAssertNotNil(p.refused[otherVpn.id]) // a second WireGuard tunnel
+        XCTAssertNotNil(p.refused[exitB.id])    // a second exit node
+        XCTAssertEqual(p.exitNode, "nA")        // the active chain has none
+
+        // Active chain without a VPN: one rule chain may bring its own.
+        s.chains[0].hops = [.exit("nB", name: "pc"), .proxy(.IPROYAL)]
+        p = s.rulePlan()
+        XCTAssertEqual(p.chains.map(\.id), [sameVpn.id, exitB.id]) // the first one takes the VPN slot
+        XCTAssertNotNil(p.refused[otherVpn.id])
+        XCTAssertTrue(p.sharesVpn.isEmpty)
+        XCTAssertNil(p.exitNode)              // the active chain's exit node
+        XCTAssertNotNil(p.refused[exitA.id])  // another exit node
+    }
+
     func testBadIpActionPerChain() throws {
         // Chains without their own value take the settings-wide one; their own wins.
         let s = try decode(#"{"schema":4,"badIpAction":"WARN","chains":[{"id":"a","hops":[{"kind":"PROXY"}]},{"id":"b","hops":[{"kind":"PROXY"}],"badIpAction":"BLOCK"},{"id":"c","hops":[{"kind":"VPN","vpn":"wg:x"}],"badIpAction":"BLOCK"}]}"#)

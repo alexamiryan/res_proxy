@@ -46,6 +46,7 @@ struct RootView: View {
         case "vpnpicker": VpnPicker()
         case "exitpicker": ExitNodePicker()
         case "dns": DnsSettingsView()
+        case "rules": NavigationStack { RulesView() }
         case "tailnet", "tailnetsetup": TailnetView()
         default: HomeView()
         }

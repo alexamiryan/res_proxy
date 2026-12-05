@@ -34,6 +34,10 @@ struct SettingsView: View {
                     SettingLabel(title: "Backup & transfer", subtitle: "Copy this setup to other phones or browsers", icon: "arrow.up.doc.fill")
                 }
                 NavigationLink { UsageView() } label: { SettingLabel(title: "Data usage", subtitle: "Traffic per provider", icon: "chart.pie.fill") }
+                NavigationLink { RulesView() } label: {
+                    SettingLabel(title: "Site rules", subtitle: s.rules.isEmpty ? "Send sites direct, block them or use another chain"
+                                 : "\(s.rules.filter(\.enabled).count) of \(s.rules.count) rule\(s.rules.count == 1 ? "" : "s") on", icon: "arrow.triangle.branch")
+                }
                 NavigationLink { DnsSettingsView() } label: {
                     SettingLabel(title: "DNS", subtitle: "\(dnsSummary(s, s.dns)) · \(s.dnsServers.count) saved server\(s.dnsServers.count == 1 ? "" : "s")", icon: "network")
                 }

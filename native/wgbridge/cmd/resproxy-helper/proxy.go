@@ -30,6 +30,7 @@ type state struct {
 	gate    *gate            // iOS: closed until the exit IP passed the check; the Chrome helper keeps it open
 	tailnet tailnetRouter    // iOS: asked first for every SOCKS connection; nil = no tailnet
 	ts      tailnetConns
+	rules   ruleState // site rules (rules.go)
 
 	conns   sync.Map // net.Conn → struct{}
 	down    atomic.Int64
@@ -150,6 +151,7 @@ func (s *state) stopAll() {
 		ss.stop()
 	}
 	s.ts.closeAll()
+	s.stopRules()
 	s.stopUpstream()
 }
 
@@ -217,6 +219,16 @@ func (s *state) status() map[string]any {
 	// Tailnet bytes are in hev's totals but aren't proxy usage: the tunnel subtracts them.
 	out["tailnetUp"] = s.ts.up.Load()
 	out["tailnetDown"] = s.ts.down.Load()
+	// DIRECT and rule-chain bytes: also in hev's totals, not the default chain's usage.
+	out["rulesUp"] = s.rules.up.Load()
+	out["rulesDown"] = s.rules.down.Load()
+	s.rules.mu.Lock()
+	rcs := map[string]any{}
+	for id, rc := range s.rules.chains {
+		rcs[id] = map[string]any{"gateOpen": rc.gate.isOpen(), "chain": rc.ch.Kinds()}
+	}
+	s.rules.mu.Unlock()
+	out["ruleChains"] = rcs
 	s.mu.Lock()
 	ch, ss := s.ch, s.socks
 	s.mu.Unlock()

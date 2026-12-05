@@ -173,6 +173,9 @@ func (s *server) call(req request) map[string]any {
 
 func (s *server) dispatch(req request) (map[string]any, error) {
 	st := s.state
+	if out, err, ok := st.ruleCommand(req); ok {
+		return out, err
+	}
 	switch req.Cmd {
 	case "hello":
 		return map[string]any{"version": Version, "platform": runtime.GOOS + "/" + runtime.GOARCH}, nil
@@ -249,7 +252,13 @@ func (s *server) dispatch(req request) (map[string]any, error) {
 			return nil, err
 		}
 		client := directClient
-		if a.Proxy {
+		if a.Chain != "" {
+			rc, err := st.ruleClient(a.Chain)
+			if err != nil {
+				return nil, err
+			}
+			client = chainClient(rc.ch)
+		} else if a.Proxy {
 			client = st.proxyClient()
 		}
 		status, body, err := fetchWith(client, a)

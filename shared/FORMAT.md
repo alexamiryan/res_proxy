@@ -162,14 +162,20 @@ backup (or `chains` empty) builds one chain `{id: "main", name: "My chain"}` wit
 keeps its `chains`; the legacy fields are derived again.
 
 One tailnet node has one exit-node setting: every chain in use at once (the active chain and the targets of rules)
-must name the same exit node (or none). A rule whose chain names another one is skipped with a warning.
+must name the same exit node (or none). Only one WireGuard tunnel runs at a time: a rule's chain may use the active
+chain's VPN (it shares that tunnel) or, when the active chain has none, bring its own (the first such chain). A rule
+whose chain breaks either limit is kept but its sites are refused (never sent through another chain), with a warning.
 
 ### Rules
 
 `Rule`: `{id, name, enabled: true, match: [string], target}`. `match` entries: a domain (subdomains included,
 lowercase, no scheme), an IP, or a CIDR. `target`: a `Chain.id`, `DIRECT` (the device's own connection, no chain) or
 `BLOCK`. Rules apply to apps' internet traffic only (tailnet devices are routed first). A rule whose target chain is
-gone is skipped. Chrome stores them for round trips.
+gone is skipped; a disabled rule or one with no `match` too. A rule naming the active chain ends the search there. Domains
+match the name an app asked for; IPs and CIDRs only connections made to an IP address (names are never resolved to
+match a rule). A rule's chain runs next to the active one with its own reputation check: its sites are refused until its
+exit IP passes (or the chain's `badIpAction` is `WARN`); rule chains never rotate. Android and Chrome store them for
+round trips (iOS runs them).
 
 ## Provider presets
 
