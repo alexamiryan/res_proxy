@@ -51,9 +51,11 @@ struct VpnSettingsView: View {
         }
         .alert("Delete \(deleteProfile?.name ?? "")?", isPresented: Binding(get: { deleteProfile != nil }, set: { if !$0 { deleteProfile = nil } })) {
             Button("Delete", role: .destructive) {
-                if let p = deleteProfile { model.saveVpnProfiles(model.vpnProfiles.filter { $0.id != p.id }) }
+                if let p = deleteProfile { model.deleteVpnProfile(p.id) }
             }
             Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(removalMessage(deleteProfile.map { AppModel.usesProfile($0.id) }))
         }
         .alert("Remove “\(confirmRemoveDevice?.name ?? "")”?", isPresented: Binding(get: { confirmRemoveDevice != nil }, set: { if !$0 { confirmRemoveDevice = nil } })) {
             Button("Remove", role: .destructive) { if let d = confirmRemoveDevice { Task { await removeDevice(d) } } }
@@ -68,7 +70,21 @@ struct VpnSettingsView: View {
         .alert("Remove Mullvad account?", isPresented: $confirmRemoveAccount) {
             Button("Remove", role: .destructive) { model.mullvadRemoveAccount(); devices = nil }
             Button("Cancel", role: .cancel) {}
-        } message: { Text("This iPhone is removed from your Mullvad devices. Other installs keep theirs.") }
+        } message: {
+            Text("This iPhone is removed from your Mullvad devices. Other installs keep theirs." + chainsNote(AppModel.usesMullvad))
+        }
+    }
+
+    private func removalMessage(_ match: ((String) -> Bool)?) -> String {
+        guard let match else { return "" }
+        let note = chainsNote(match)
+        return note.isEmpty ? "No chain uses it." : String(note.dropFirst(2))
+    }
+
+    /// "\n\nUsed by your chains: …" with what each one becomes, or "".
+    private func chainsNote(_ match: (String) -> Bool) -> String {
+        let fx = model.settings.vpnRemovalEffects(match)
+        return fx.isEmpty ? "" : "\n\nUsed by your chains, which change:\n" + fx.map { "• " + $0 }.joined(separator: "\n")
     }
 
     // MARK: Mullvad

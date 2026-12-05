@@ -465,7 +465,8 @@ export interface Hop {
 }
 
 export interface ChainDns { mode: 'AUTO' | 'CUSTOM'; servers: string[] }
-export interface Chain { id: string; name: string; hops: Hop[]; dns: ChainDns }
+/** `badIpAction` is '' only before normalizeChains fills in the settings-wide value. */
+export interface Chain { id: string; name: string; hops: Hop[]; dns: ChainDns; badIpAction: BadIpAction | '' }
 export interface Rule { id: string; name: string; enabled: boolean; match: string[]; target: string }
 
 export const hop = (kind: HopKind, f: Partial<Hop> = {}): Hop => ({
@@ -502,8 +503,12 @@ export function normChain(v: unknown): Chain {
     name: str(o.name),
     hops: validHops((Array.isArray(o.hops) ? o.hops : []).map(normHop).filter((h): h is Hop => h !== undefined)),
     dns: { mode: dns.mode === 'CUSTOM' ? 'CUSTOM' : 'AUTO', servers: strList(dns.servers) },
+    badIpAction: o.badIpAction === 'WARN' || o.badIpAction === 'BLOCK' ? o.badIpAction : '',
   }
 }
+
+/** Traffic goes through a bad IP with a warning; exits without a proxy always only warn. */
+export const warnOnly = (c: Chain): boolean => c.badIpAction === 'WARN' || c.hops[c.hops.length - 1]?.kind !== 'PROXY'
 
 export function normRule(v: unknown): Rule {
   const o = isObj(v) ? v : {}
@@ -521,7 +526,7 @@ export function legacyChain(s: AppSettings): Chain {
   const hops: Hop[] = []
   if (s.chainEnabled && s.vpnExit !== '') hops.push(hop('VPN', { vpn: s.vpnExit }))
   hops.push(hop('PROXY', { provider: s.provider, proxyType: s.proxyType, proxyId: s.proxyId, location: s.location }))
-  return { id: 'main', name: 'My chain', hops, dns: { mode: 'AUTO', servers: [] } }
+  return { id: 'main', name: 'My chain', hops, dns: { mode: 'AUTO', servers: [] }, badIpAction: '' }
 }
 
 export const activeChainOf = (s: AppSettings): Chain => s.chains.find((c) => c.id === s.activeChain) ?? s.chains[0] ?? legacyChain(s)
@@ -531,6 +536,7 @@ export function normalizeChains(s: AppSettings): AppSettings {
   const seen = new Set<string>()
   let chains = s.chains.filter((c) => !seen.has(c.id) && seen.add(c.id))
   if (chains.length === 0) chains = [legacyChain(s)]
+  chains = chains.map((c) => (c.badIpAction === '' ? { ...c, badIpAction: s.badIpAction } : c))
   const activeChain = chains.some((c) => c.id === s.activeChain) ? s.activeChain : chains[0].id
   return mirrorLegacy({ ...s, chains, activeChain })
 }

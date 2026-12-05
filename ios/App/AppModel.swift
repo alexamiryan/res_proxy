@@ -421,7 +421,8 @@ final class AppModel: ObservableObject {
             let src = s.chains.first { $0.id == (id ?? s.activeChain) } ?? s.chain
             var n = 1
             while s.chains.contains(where: { $0.name == "Chain \(s.chains.count + n)" }) { n += 1 }
-            let c = Chain(name: name ?? (id == nil ? "Chain \(s.chains.count + n)" : src.name + " copy"), hops: src.hops, dns: src.dns)
+            let c = Chain(name: name ?? (id == nil ? "Chain \(s.chains.count + n)" : src.name + " copy"), hops: src.hops, dns: src.dns,
+                          badIpAction: src.badIpAction)
             s.chains.append(c)
             s.activeChain = c.id
         }
@@ -595,7 +596,20 @@ final class AppModel: ObservableObject {
         mullvad = m
     }
 
+    /// VPN hop values that use this imported profile / the Mullvad account (they go when it goes).
+    static func usesProfile(_ id: String) -> (String) -> Bool {
+        { v in if case .imported(let x) = VpnExit.parse(v) { return x == id }; return false }
+    }
+    static let usesMullvad: (String) -> Bool = { v in if case .mullvad = VpnExit.parse(v) { return true }; return false }
+
+    /// Deletes an imported profile and takes it out of every chain (the confirmation said what that does).
+    func deleteVpnProfile(_ id: String) {
+        updateSettings { $0.removeVpnHops(Self.usesProfile(id)) }
+        saveVpnProfiles(vpnProfiles.filter { $0.id != id })
+    }
+
     func mullvadRemoveAccount() {
+        updateSettings { $0.removeVpnHops(Self.usesMullvad) }
         store.saveMullvad(nil)
         mullvad = nil
     }

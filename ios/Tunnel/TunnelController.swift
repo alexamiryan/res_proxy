@@ -342,7 +342,7 @@ final class TunnelController {
 
     private func applySettings() async {
         guard let built = builtWith, status.isActive else { return }
-        let action = store.settings().badIpAction
+        let action = store.settings().chain.badIpAction ?? .BLOCK
         if action != builtBadIpAction {
             builtBadIpAction = action
             // Warn only ↔ block decides whether the current IP's traffic goes through: check again now.
@@ -408,9 +408,9 @@ final class TunnelController {
             running = true
             tailnetOnly = false
             let hops = chain.hops.map(\.kind.rawValue)
-            log.info("connect: chain “\(chain.name)” [\(hops.isEmpty ? "direct" : hops.joined(separator: " → "))]\(p.map { ", " + displayName($0, s) } ?? ""), VPN \(s.chainEnabled ? s.vpnExit : "off"), DNS \(chain.dns.mode == .CUSTOM ? chain.dns.servers.joined(separator: ", ") : "auto"), kill switch \(s.killSwitch ? "on" : "off")\(s.ipLocked ? ", IP kept" : "")\(s.badIpAction == .WARN ? ", bad IPs warn only" : "")")
+            log.info("connect: chain “\(chain.name)” [\(hops.isEmpty ? "direct" : hops.joined(separator: " → "))]\(p.map { ", " + displayName($0, s) } ?? ""), VPN \(s.chainEnabled ? s.vpnExit : "off"), DNS \(chain.dns.mode == .CUSTOM ? chain.dns.servers.joined(separator: ", ") : "auto"), kill switch \(s.killSwitch ? "on" : "off")\(s.ipLocked ? ", IP kept" : "")\(chain.warnOnly ? ", bad IPs warn only" : "")")
             builtWith = keys()
-            builtBadIpAction = s.badIpAction
+            builtBadIpAction = chain.badIpAction ?? .BLOCK
             status = TunnelStatus(phase: .CONNECTING)
             update {
                 $0.profileId = p.map(profileKey) ?? "chain:" + chain.id
@@ -1296,7 +1296,7 @@ final class TunnelController {
                 return
             }
             // Warn only: the user's choice, and always for a VPN or exit-node exit (nothing here can change its IP).
-            let warnOnly = s.badIpAction == .WARN || p == nil
+            let warnOnly = s.chain.warnOnly || p == nil
             let report: ReputationReport
             do {
                 let ip = try await exitIp()

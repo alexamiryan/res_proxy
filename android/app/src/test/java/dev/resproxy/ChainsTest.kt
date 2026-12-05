@@ -58,4 +58,11 @@ class ChainsTest {
         assertEquals(listOf<HopKind>(), c.insertable(2))
         assertEquals(listOf(HopKind.EXIT, HopKind.PROXY), Chain(name = "v", hops = listOf(Hop.vpn("x"))).insertable(1))
     }
+
+    @Test
+    fun badIpActionPerChain() {
+        val s = decode("""{"schema":4,"badIpAction":"WARN","chains":[{"id":"a","hops":[{"kind":"PROXY"}]},{"id":"b","hops":[{"kind":"PROXY"}],"badIpAction":"BLOCK"},{"id":"c","hops":[{"kind":"VPN","vpn":"wg:x"}],"badIpAction":"BLOCK"}]}""")
+        assertEquals(listOf("WARN", "BLOCK", "BLOCK"), s.chains.map { it.badIpAction })
+        assertEquals(listOf(true, false, true), s.chains.map { it.warnOnly })
+    }
 }

@@ -47,8 +47,13 @@ data class Chain(
     val name: String = "",
     val hops: List<Hop> = emptyList(),
     val dns: ChainDns = ChainDns(),
+    /** `BLOCK` or `WARN` for a proxy exit's bad IP; "" only before [normalizeChains] fills in [AppSettings.badIpAction]. */
+    val badIpAction: String = "",
 ) {
     fun hop(k: HopKind): Hop? = hops.firstOrNull { it.hopKind == k }
+
+    /** Traffic goes through a bad IP with a warning; exits without a proxy always only warn. */
+    val warnOnly: Boolean get() = badIpAction == "WARN" || hops.lastOrNull()?.hopKind != HopKind.PROXY
 
     /** Kinds that can be inserted at [index] (0 = right after the device). */
     fun insertable(index: Int): List<HopKind> = HopKind.entries.filter { k ->
@@ -104,11 +109,14 @@ fun AppSettings.legacyChain(): Chain {
 /** After decoding: never without a chain, valid hops and rules, a valid active chain, legacy fields mirroring it. */
 fun AppSettings.normalizeChains(): AppSettings {
     val seen = mutableSetOf<String>()
-    var list = chains.filter { seen.add(it.id) }.map { it.copy(hops = Chain.valid(it.hops), dns = it.dns.copy(mode = if (it.dns.mode == "CUSTOM") "CUSTOM" else "AUTO", servers = it.dns.servers.distinct())) }
-    if (list.isEmpty()) list = listOf(legacyChain())
+    val action = if (badIpAction == "WARN") "WARN" else "BLOCK"
+    var list = chains.filter { seen.add(it.id) }.map {
+        it.copy(hops = Chain.valid(it.hops), dns = it.dns.copy(mode = if (it.dns.mode == "CUSTOM") "CUSTOM" else "AUTO", servers = it.dns.servers.distinct()),
+            badIpAction = if (it.badIpAction == "WARN" || it.badIpAction == "BLOCK") it.badIpAction else action)
+    }
+    if (list.isEmpty()) list = listOf(legacyChain().copy(badIpAction = action))
     val active = activeChain.takeIf { a -> list.any { it.id == a } } ?: list[0].id
     val cleanRules = rules.map { r -> r.copy(match = r.match.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()) }
-    val action = if (badIpAction == "WARN") "WARN" else "BLOCK"
     return copy(chains = list, activeChain = active, rules = cleanRules, badIpAction = action).mirrorLegacy()
 }
 

@@ -100,6 +100,19 @@ struct RouteCard: View {
                     Label("Add a hop", systemImage: "plus.circle").font(.subheadline.weight(.medium)).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            if chain.exit?.kind == .PROXY {
+                Divider().padding(.vertical, 8)
+                HStack {
+                    Text("If the IP fails").font(.subheadline)
+                    Spacer()
+                    Picker("If the IP fails", selection: Binding(get: { chain.badIpAction ?? .BLOCK },
+                                                                 set: { v in model.updateActiveChain { $0.badIpAction = v } })) {
+                        Text("Block").tag(BadIpAction.BLOCK)
+                        Text("Warn only").tag(BadIpAction.WARN)
+                    }
+                    .pickerStyle(.segmented).fixedSize()
+                }
+            }
             Divider().padding(.vertical, 8)
             Button { showDns = true } label: {
                 HStack {
@@ -123,7 +136,7 @@ struct RouteCard: View {
 
     private var exitNote: String {
         switch chain.exit?.kind {
-        case .PROXY: return ""
+        case .PROXY: return chain.warnOnly ? "Bad IPs only warn" : ""
         case .VPN: return "VPN exit · IP checks only warn"
         case .EXIT: return "Exit node · IP checks only warn"
         case nil: return "Direct"
@@ -152,7 +165,7 @@ struct RouteCard: View {
                     Image(systemName: icon(h.kind)).frame(width: 28).foregroundStyle(Brand.green)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(kindLabel(h.kind)).font(.caption).foregroundStyle(.secondary)
-                        Text(value(h)).font(.headline).lineLimit(1)
+                        Text(value(h)).font(.headline).lineLimit(1).foregroundStyle(missing(h) ? Brand.down : Color.primary)
                         if h.kind == .PROXY, let line = model.balances[h.provider.rawValue]?.summary(), !line.isEmpty {
                             Text(line).font(.caption)
                                 .foregroundStyle(model.balances[h.provider.rawValue]?.errors.isEmpty == false ? Brand.down : Color.secondary)
@@ -171,6 +184,16 @@ struct RouteCard: View {
             .accessibilityLabel("Remove \(kindLabel(h.kind))")
         }
         .padding(.vertical, 2)
+    }
+
+    /// A hop whose VPN is gone (removed elsewhere, e.g. by a backup import): the tunnel refuses it, tap to choose.
+    private func missing(_ h: Hop) -> Bool {
+        guard h.kind == .VPN else { return false }
+        switch VpnExit.parse(h.vpn) {
+        case .imported(let id): return !model.vpnProfiles.contains { $0.id == id }
+        case .mullvad: return model.mullvad == nil
+        case nil: return true
+        }
     }
 
     private func icon(_ k: HopKind) -> String {
@@ -194,8 +217,9 @@ struct RouteCard: View {
         case .EXIT: return h.exitNodeName.isEmpty ? "Exit node" : h.exitNodeName
         case .VPN:
             switch VpnExit.parse(h.vpn) {
-            case .imported(let id): return model.vpnProfiles.first { $0.id == id }?.name ?? "Removed profile"
-            case .mullvad(let code): return "Mullvad · " + Mullvad.relayLabel(code, model.relays)
+            case .imported(let id): return model.vpnProfiles.first { $0.id == id }?.name ?? "Removed — choose a VPN"
+            case .mullvad(let code):
+                return model.mullvad == nil ? "Mullvad account removed — choose a VPN" : "Mullvad · " + Mullvad.relayLabel(code, model.relays)
             case nil: return "Not chosen"
             }
         case .PROXY:

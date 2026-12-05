@@ -78,4 +78,32 @@ final class ChainsTests: XCTestCase {
         XCTAssertFalse(s.rules[1].enabled)
         XCTAssertEqual(s.badIpAction, .WARN)
     }
+
+    func testRemovingAVpnUpdatesEveryChain() {
+        var s = AppSettings()
+        let before = s
+        s.chains = [Chain(id: "a", name: "Home", hops: [.vpn("wg:p1"), .proxy(.IPROYAL)]),
+                    Chain(id: "b", name: "Travel", hops: [.vpn("wg:p1")]),
+                    Chain(id: "c", name: "Other", hops: [.vpn("mullvad:se")])]
+        s.activeChain = "a"
+        s.reconcile(before: before)
+        XCTAssertTrue(s.chainEnabled)
+        let m: (String) -> Bool = { $0 == "wg:p1" }
+        XCTAssertEqual(s.chainsUsingVpn(m).map(\.id), ["a", "b"])
+        XCTAssertEqual(s.vpnRemovalEffects(m), ["Home: connects to the proxy without a VPN", "Travel: connects directly (your real IP)"])
+        let b2 = s
+        s.removeVpnHops(m)
+        s.reconcile(before: b2)
+        XCTAssertEqual(s.chains.map { $0.hops.map(\.kind) }, [[.PROXY], [], [.VPN]])
+        XCTAssertFalse(s.chainEnabled) // the active chain has no VPN any more: legacy mirror follows
+    }
+
+    func testBadIpActionPerChain() throws {
+        // Chains without their own value take the settings-wide one; their own wins.
+        let s = try decode(#"{"schema":4,"badIpAction":"WARN","chains":[{"id":"a","hops":[{"kind":"PROXY"}]},{"id":"b","hops":[{"kind":"PROXY"}],"badIpAction":"BLOCK"},{"id":"c","hops":[{"kind":"VPN","vpn":"wg:x"}],"badIpAction":"BLOCK"}]}"#)
+        XCTAssertEqual(s.chains.map(\.badIpAction), [.WARN, .BLOCK, .BLOCK])
+        XCTAssertEqual(s.chains.map(\.warnOnly), [true, false, true]) // a VPN exit always only warns
+        let again = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
+        XCTAssertEqual(again.chains, s.chains)
+    }
 }

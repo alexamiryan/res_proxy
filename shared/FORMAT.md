@@ -122,7 +122,7 @@ mobileproxy.space `MOBILE`; Custom `RESIDENTIAL`.
 | `chains` | `[Chain]` | saved chains (see Chains); never empty after decoding |
 | `activeChain` | string | `Chain.id` in use; unknown or empty = the first chain |
 | `rules` | `[Rule]`, `[]` | site rules, first match wins (see Rules) |
-| `badIpAction` | `BLOCK` \| `WARN`, `BLOCK` | a proxy exit whose verdict reaches `rotateThreshold`: block traffic (and auto-rotate) or only warn. Exits without a proxy (VPN, exit node) always only warn |
+| `badIpAction` | `BLOCK` \| `WARN`, `BLOCK` | default for chains without their own `badIpAction` (chains saved before it existed); see Chains |
 
 ### Chains
 
@@ -130,7 +130,10 @@ A chain is the path apps' internet traffic takes: up to three hops, each kind at
 `PROXY` hop only last. No hops = direct. The exit is the last hop. Reaching tailnet devices (`tailnet.enabled`) is
 independent of chains.
 
-`Chain`: `{id, name, hops: [Hop], dns: {mode, servers}}`; `id` random 8 chars, `name` shown on the home screen.
+`Chain`: `{id, name, hops: [Hop], dns: {mode, servers}, badIpAction}`; `id` random 8 chars, `name` shown on the home screen.
+`badIpAction` (`BLOCK` \| `WARN`; missing or unknown = the settings' `badIpAction`, filled in when decoding): with a
+proxy exit whose verdict reaches `rotateThreshold`, block traffic (and auto-rotate) or only warn. Exits without a proxy
+(VPN, exit node) always only warn.
 
 `Hop`: `{kind, exitNode, exitNodeName, vpn, provider, proxyType, proxyId, location}`, unused fields at their defaults
 (`""`, `IPROYAL`, `RESIDENTIAL`, empty location). A hop of an unknown kind is dropped when decoding, and so is any hop

@@ -49,7 +49,8 @@
           { "kind": "VPN", "exitNode": "", "exitNodeName": "", "vpn": "mullvad:se-got", "provider": "IPROYAL", "proxyType": "RESIDENTIAL", "proxyId": "", "location": { "country": "", "countryName": "", "state": "", "stateName": "", "city": "", "cityName": "" } },
           { "kind": "PROXY", "exitNode": "", "exitNodeName": "", "vpn": "", "provider": "GEONODE", "proxyType": "RESIDENTIAL", "proxyId": "", "location": { "country": "fr", "countryName": "France", "state": "", "stateName": "", "city": "paris", "cityName": "Paris" } }
         ],
-        "dns": { "mode": "AUTO", "servers": [] }
+        "dns": { "mode": "AUTO", "servers": [] },
+        "badIpAction": "WARN"
       },
       {
         "id": "trv12345",
@@ -58,7 +59,8 @@
           { "kind": "EXIT", "exitNode": "nAbc123CNTRL", "exitNodeName": "home-nas", "vpn": "", "provider": "IPROYAL", "proxyType": "RESIDENTIAL", "proxyId": "", "location": { "country": "", "countryName": "", "state": "", "stateName": "", "city": "", "cityName": "" } },
           { "kind": "PROXY", "exitNode": "", "exitNodeName": "", "vpn": "", "provider": "IPROYAL", "proxyType": "RESIDENTIAL", "proxyId": "", "location": { "country": "us", "countryName": "United States", "state": "newyork", "stateName": "New York", "city": "", "cityName": "" } }
         ],
-        "dns": { "mode": "CUSTOM", "servers": ["9.9.9.9", "https://dns.example.com/dns-query"] }
+        "dns": { "mode": "CUSTOM", "servers": ["9.9.9.9", "https://dns.example.com/dns-query"] },
+        "badIpAction": "BLOCK"
       }
     ],
     "activeChain": "main",

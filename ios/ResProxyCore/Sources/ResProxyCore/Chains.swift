@@ -59,10 +59,16 @@ public struct Chain: Codable, Equatable, Hashable, Identifiable, Sendable {
     public var name: String
     public var hops: [Hop]
     public var dns = ChainDns()
+    /// What a proxy exit's bad IP does on this chain; nil only before `normalizeChains` fills in the settings-wide value
+    /// (chains saved before the field existed). Exits without a proxy always only warn.
+    public var badIpAction: BadIpAction?
 
-    public init(id: String = randomId(8), name: String, hops: [Hop], dns: ChainDns = ChainDns()) {
-        self.id = id; self.name = name; self.hops = Chain.valid(hops); self.dns = dns
+    public init(id: String = randomId(8), name: String, hops: [Hop], dns: ChainDns = ChainDns(), badIpAction: BadIpAction? = nil) {
+        self.id = id; self.name = name; self.hops = Chain.valid(hops); self.dns = dns; self.badIpAction = badIpAction
     }
+
+    /// Traffic goes through a bad IP with a warning instead of being blocked.
+    public var warnOnly: Bool { badIpAction == .WARN || exit?.kind != .PROXY }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -76,6 +82,7 @@ public struct Chain: Codable, Equatable, Hashable, Identifiable, Sendable {
         }
         hops = Chain.valid(list)
         dns = c.v("dns", ChainDns())
+        badIpAction = (try? c.decodeIfPresent(String.self, forKey: AnyKey("badIpAction"))).flatMap { $0.flatMap(BadIpAction.init(rawValue:)) }
     }
 
     private struct Skip: Decodable {}
@@ -146,6 +153,7 @@ extension AppSettings {
         var ids = Set<String>()
         chains = chains.filter { ids.insert($0.id).inserted }
         if !chains.contains(where: { $0.id == activeChain }) { activeChain = chains[0].id }
+        for i in chains.indices where chains[i].badIpAction == nil { chains[i].badIpAction = badIpAction }
         mirrorLegacy()
     }
 
@@ -174,6 +182,27 @@ extension AppSettings {
             }
         }
         chains[i].hops = Chain.valid(hops)
+    }
+
+    /// Chains with a VPN hop whose `vpn` value matches (a profile or account about to be removed).
+    public func chainsUsingVpn(_ match: (String) -> Bool) -> [Chain] {
+        chains.filter { c in c.hops.contains { $0.kind == .VPN && match($0.vpn) } }
+    }
+
+    /// What removing those VPN hops does to a chain, for the confirmation: "Home: connects to the proxy without a
+    /// VPN", "Travel: connects directly".
+    public func vpnRemovalEffects(_ match: (String) -> Bool) -> [String] {
+        chainsUsingVpn(match).map { c in
+            let rest = c.hops.filter { !($0.kind == .VPN && match($0.vpn)) }
+            let name = c.name.isEmpty ? "Unnamed" : c.name
+            if rest.isEmpty { return "\(name): connects directly (your real IP)" }
+            return rest.last?.kind == .PROXY && rest.count == 1 ? "\(name): connects to the proxy without a VPN" : "\(name): loses its VPN hop"
+        }
+    }
+
+    /// Removes matching VPN hops from every chain (the caller saves, so the chains win in `reconcile`).
+    public mutating func removeVpnHops(_ match: (String) -> Bool) {
+        for i in chains.indices { chains[i].hops.removeAll { $0.kind == .VPN && match($0.vpn) } }
     }
 
     /// A save: whichever side changed wins (chains when the chain list or the active chain changed, else the legacy

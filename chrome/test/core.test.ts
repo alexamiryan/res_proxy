@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { open, seal, normPayload, WrongPassphraseError, looksLikeBackup } from '../src/core/backup'
 import { buildEndpoint, parseProxyLine, type Profile } from '../src/core/presets'
-import { defaultSettings, emptyAccount, normSettings, restoreSession, withSession, sessionKey, MAX_LIFETIME_MINUTES, reconcile, activeChainOf } from '../src/core/models'
+import { defaultSettings, emptyAccount, normSettings, restoreSession, withSession, sessionKey, MAX_LIFETIME_MINUTES, reconcile, activeChainOf, warnOnly } from '../src/core/models'
 import { aggregate, interpretDnsbl, Parsers, dnsblName, parseEcho, isDeadExitStatus } from '../src/core/reputation'
 import { parseWireGuard, parseRelays, pickRelay, relayLabel, wgQuick, parseDevices } from '../src/core/vpn'
 import { buildPac, evalPac, normalizeSite } from '../src/core/pac'
@@ -90,6 +90,14 @@ describe('settings', () => {
     expect(normSettings({ schema: 3, chainEnabled: false, vpnExit: 'mullvad:se' }).chains[0].hops.map((h) => h.kind)).toEqual(['PROXY'])
     expect(defaultSettings().chains[0].hops.map((h) => h.kind)).toEqual(['PROXY'])
   })
+  it('takes badIpAction per chain, the settings-wide value for chains without one', () => {
+    const s = normSettings({ schema: 4, badIpAction: 'WARN', chains: [
+      { id: 'a', hops: [{ kind: 'PROXY' }] }, { id: 'b', hops: [{ kind: 'PROXY' }], badIpAction: 'BLOCK' },
+      { id: 'c', hops: [{ kind: 'VPN', vpn: 'wg:x' }], badIpAction: 'BLOCK' }] })
+    expect(s.chains.map((c) => c.badIpAction)).toEqual(['WARN', 'BLOCK', 'BLOCK'])
+    expect(s.chains.map(warnOnly)).toEqual([true, false, true])
+  })
+
 
   it('validates hops and mirrors the active chain', () => {
     const s = normSettings({ schema: 4, activeChain: 'zzz', chains: [

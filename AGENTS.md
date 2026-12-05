@@ -27,6 +27,9 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
 
 ## Chains (schema 4, in progress)
 
+- Each chain has its own `badIpAction` (settings-wide `badIpAction` only fills chains saved before it existed). Removing a
+  VPN profile or the Mullvad account removes its hops from every chain; the confirmation lists what each chain becomes
+  (`vpnRemovalEffects`). A hop whose VPN is gone anyway (e.g. a backup import) shows in red and the tunnel refuses it.
 - Settings hold saved `chains` (up to three hops: tailnet `EXIT` node, `VPN`, `PROXY`; each kind once, a proxy only
   last; none = direct), `activeChain`, site `rules` and `badIpAction` (`shared/FORMAT.md` → Chains, Rules). Models:
   iOS `ResProxyCore/Chains.swift`, Android `data/Chains.kt`, Chrome `core/models.ts` (Chrome only stores them).
