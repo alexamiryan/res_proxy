@@ -106,7 +106,7 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
 
 ```
 apps → TUN (VpnService) → hev-socks5-tunnel (native, JNI) → LocalSocksServer relay (127.0.0.1)
-     → [WireGuard forwarder 127.0.0.1 → wireguard-go/netstack] → residential proxy (SOCKS5 / HTTP CONNECT)
+     → ChainEngine front (Go SOCKS5 127.0.0.1, random login) → chain: [WireGuard netstack →] proxy (SOCKS5 / HTTP CONNECT)
                                                   └ tailnet targets → tailnet SOCKS5 front 127.0.0.1 → tsnet → peer
 tailnet peer → tsnet (fallback TCP handler) → TUN address 198.18.0.1:port (all-interfaces listeners) | 127.0.0.1:port (opt-in)
 
@@ -114,10 +114,16 @@ proxy off, tailnet on (tailnet-only VPN): TUN routes 100.64/10 + fd7a:115c:a1e0:
 apps → TUN → hev → LocalSocksServer (no upstream) → tailnet SOCKS5 front → tsnet → peer;  UDP :53 → TailnetDns (relay)
 ```
 
-- hev **always** talks to our Kotlin relay (`net/LoopbackServers.kt`), never directly to the proxy. Because
-  of that, upstream hostnames are resolved for each connection (with DoH fallback), and `RelayHealth` sees
-  whether apps' connections actually get answers. UDP ASSOCIATE is passed through only for a SOCKS5 upstream
-  reached directly, without a chain.
+- hev **always** talks to our Kotlin relay (`net/LoopbackServers.kt`), never directly to the proxy, so `RelayHealth`
+  sees whether apps' connections actually get answers. The relay reaches the internet only through the Go chain
+  engine (`net/ChainEngine.kt`, `native/wgbridge/engine.go`, `internal/front`): a SOCKS5 front on 127.0.0.1 whose port
+  stays across rebuilds and which dials every CONNECT through `internal/chain` (the same engine as iOS). Its replies:
+  1–8 = the last hop couldn't reach the target (`SocksRefusedException`, a target failure), 0x81 = proxy login refused
+  (`ProxyAuthException`), 0x80 = a hop failed (`ChainException`, text from the engine's status): only 0x80/0x81 count
+  against the chain's health. Hostnames the first hop needs (VPN endpoint, or the proxy without a VPN) are resolved in
+  Kotlin (`Resolver`, DoH fallback) on every build and repair; behind the VPN its DNS resolves the proxy's. The proxy
+  handshake time (`proxyPingMs`), VPN handshakes and ping come from the engine. UDP ASSOCIATE is passed through only to
+  a SOCKS5 proxy that is the whole chain (`Upstream.udpEndpoint`; the engine is TCP only).
 - hev keeps running across repairs, network switches, rotations and upstream settings changes: the relay
   (`LocalSocksServer`) keeps its port and only its `upstream` is swapped (null = refuse while rebuilding). Only
   `tunnel engine …` repairs and full reconnects restart hev. See the fake-IP gotcha below.
@@ -346,7 +352,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 
 | Path | What |
 |---|---|
-| `main.go` | Android c-shared lib (wireguard-go + gVisor netstack): `nativeStart/Forward/Stop/Status/Ping` |
+| `main.go`, `engine.go` | Android c-shared lib: the chain engine behind a SOCKS5 front (`ChainEngine.nativeStart/Stop/Status/Ping`; exit hops dial through the tailnet node, `nodeExit`) |
+| `internal/front/` | cgo-free SOCKS5 front over a chain (login, coded replies, last hop error, closes a replaced chain's connections); host-tested with `internal/testproxy` |
 | `tailnet.go` | JNI for `dev.resproxy.net.Tailnet` (own lock, independent of the WireGuard chain) |
 | `internal/tailnet/` | cgo-free tailnet node: tsnet setup (logs off), SOCKS5 front that dials peers (and accepted subnet routes) only, inbound handler, encrypted state store, interface list from the app. `tailnet_test.go` runs two nodes against tailscale's in-process control server |
 | `cmd/tailnettest/` | Throwaway tailnet for manual tests (control server, DERP/STUN, peer `hostpeer` with HTTP on :8080; stdin `dial ip:port`) |
@@ -401,6 +408,9 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 - Same as Windows with Unix paths: `android/local.properties` (git-ignored) with `sdk.dir=$HOME/Android/Sdk` and `go.dir`
   (a Go install root), and `bash gradlew -Dorg.gradle.java.home=<JDK 21> …` (gradle.properties pins a Windows JDK path).
   Go: `CGO_ENABLED=0 go test ./cmd/... ./internal/...`. No Swift: iOS changes can't be checked here.
+- Emulator smoke test (Mac, AVD `Pixel_3a_API_29`, x86): run `cmd/testproxy` on the host (`-socks 127.0.0.1:11080`),
+  then in the app an IPRoyal login `u` / `p…` and Settings → Advanced → Gateway `10.0.2.2:11080`; Connect, then
+  `adb shell "(printf 'GET / HTTP/1.0\r\nHost: example.com\r\n\r\n'; sleep 4) | nc example.com 80"` goes through the tunnel.
 - Tailnet by hand: `go run ./cmd/tailnettest -ip <LAN IP>`, then on the device Settings → Tailnet → Coordination server
   `http://<LAN IP>:9911`. A phone on mobile data: `-ip 127.0.0.1` and `adb reverse tcp:9911 tcp:9911` plus the printed DERP
   port (peers then talk over DERP). Never change the coordination server of a device that is in the user's real tailnet

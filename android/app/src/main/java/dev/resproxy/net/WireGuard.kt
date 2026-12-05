@@ -37,6 +37,26 @@ data class WireGuardConfig(
         }
     }
 
+    /** wg-quick text for the chain engine; [resolve] turns endpoint hostnames into IP literals (DoH fallback). */
+    fun toWgQuick(resolve: (String) -> String): String = buildString {
+        val b64 = Base64.getEncoder()
+        appendLine("[Interface]")
+        appendLine("PrivateKey = ${b64.encodeToString(privateKey)}")
+        appendLine("Address = ${addresses.joinToString(", ")}")
+        if (dns.isNotEmpty()) appendLine("DNS = ${dns.joinToString(", ")}")
+        appendLine("MTU = $mtu")
+        for (p in peers) {
+            appendLine()
+            appendLine("[Peer]")
+            appendLine("PublicKey = ${b64.encodeToString(p.publicKey)}")
+            p.presharedKey?.let { appendLine("PresharedKey = ${b64.encodeToString(it)}") }
+            val ip = resolve(p.endpointHost)
+            appendLine("Endpoint = ${if (ip.contains(':')) "[$ip]" else ip}:${p.endpointPort}")
+            appendLine("AllowedIPs = ${p.allowedIps.joinToString(", ")}")
+            appendLine("PersistentKeepalive = ${p.keepalive}")
+        }
+    }
+
     companion object {
         fun parse(text: String): WireGuardConfig {
             var section = ""
@@ -105,55 +125,7 @@ data class WireGuardConfig(
     }
 }
 
-/**
- * Userspace WireGuard from libwgbridge.so (wireguard-go + netstack). It runs in-process and never
- * touches Android's VpnService, so ResProxy can chain: apps → TUN → WireGuard → residential proxy.
- */
+/** libwgbridge.so (Go: the chain engine with WireGuard, and the tailnet node); absent in builds made without Go. */
 object WireGuard {
     val available: Boolean by lazy { runCatching { System.loadLibrary("wgbridge") }.isSuccess }
-
-    @Volatile var running = false
-        private set
-
-    fun start(config: WireGuardConfig) {
-        if (!available) throw IOException("WireGuard isn't included in this build")
-        val uapi = config.toUapi { host -> Resolver.resolve(host).hostAddress ?: host }
-        val err = nativeStart(uapi, config.addresses.joinToString(","), config.dns.joinToString(","), config.mtu)
-        if (err.isNotEmpty()) throw IOException("WireGuard: $err")
-        running = true
-    }
-
-    /** Local port relaying TCP to [host]:[port] through the tunnel (DNS resolved inside the VPN). */
-    fun forward(host: String, port: Int): Int {
-        val target = if (host.contains(':')) "[$host]:$port" else "$host:$port"
-        val p = nativeForward(target)
-        if (p <= 0) throw IOException("WireGuard is not running")
-        return p
-    }
-
-    fun stop() {
-        if (available && running) nativeStop()
-        running = false
-    }
-
-    /** Unix time (s) of the last handshake, or null if none yet. */
-    fun handshakeAt(): Long? {
-        if (!running) return null
-        return nativeStatus().split(',').firstOrNull()?.toLongOrNull()?.takeIf { it > 0 }
-    }
-
-    /** Seconds since the last handshake, or null if none yet. */
-    fun handshakeAgeSec(): Long? = handshakeAt()?.let { System.currentTimeMillis() / 1000 - it }
-
-    /** In-tunnel ICMP round trip to [ip] (e.g. the VPN's DNS server, which sits on the VPN server) in ms. */
-    fun ping(ip: String): Long? {
-        if (!running) return null
-        return nativePing(ip).takeIf { it >= 0 }?.toLong()
-    }
-
-    @JvmStatic private external fun nativePing(target: String): Int
-    @JvmStatic private external fun nativeStart(uapi: String, addresses: String, dns: String, mtu: Int): String
-    @JvmStatic private external fun nativeForward(target: String): Int
-    @JvmStatic private external fun nativeStop()
-    @JvmStatic private external fun nativeStatus(): String
 }

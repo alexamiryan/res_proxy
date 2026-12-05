@@ -200,7 +200,7 @@ class RelayHealth {
 /**
  * Local unauthenticated SOCKS5 that hev-socks5-tunnel talks to. Every app connection passes through
  * here, so upstream addresses are resolved fresh (with DoH fallback) and [health] reflects real traffic.
- * UDP ASSOCIATE is passed through to a SOCKS5 upstream when it is reached directly.
+ * UDP ASSOCIATE is passed through to a SOCKS5 proxy when it is the whole chain ([Upstream.udpEndpoint]).
  */
 class LocalSocksServer(
     /** Swappable: repairs keep this server (and its port), so the tunnel engine keeps running. Null: refuse. */
@@ -311,9 +311,9 @@ class LocalSocksServer(
 
     private fun udpAssociate(client: Socket, inp: DataInputStream, out: OutputStream) {
         localDns?.let { return dnsAssociate(inp, out, it) }
-        val ep = upstream?.endpoint ?: run { out.write(reply(1)); return }
+        val up = upstream ?: run { out.write(reply(1)); return }
         if (gate != null && !gate.isOpen) { out.write(reply(2)); return }
-        if (ep.protocol != Protocol.SOCKS5 || ep.host == "127.0.0.1") { out.write(reply(7)); return }
+        val ep = up.udpEndpoint?.takeIf { it.protocol == Protocol.SOCKS5 } ?: run { out.write(reply(7)); return }
         val (ctrl, relayAddr) = try {
             Socks5Client.udpAssociate(ep, 10_000)
         } catch (e: IOException) {

@@ -30,7 +30,13 @@ fun exitNodeDead(e: Throwable): Boolean = e is SocksRefusedException ||
  * Opens TCP tunnels to arbitrary targets through the configured residential proxy.
  * [onRtt] gets round-trip samples (ms) to the proxy itself, measured during the handshake.
  */
-class Upstream(val endpoint: Endpoint, private val timeoutMs: Int = 15_000, private val onRtt: ((Long) -> Unit)? = null) {
+class Upstream(
+    val endpoint: Endpoint,
+    private val timeoutMs: Int = 15_000,
+    private val onRtt: ((Long) -> Unit)? = null,
+    /** Where UDP ASSOCIATE goes: the SOCKS5 proxy itself when it is the whole chain (the engine is TCP only), else null. */
+    val udpEndpoint: Endpoint? = null,
+) {
 
     fun open(host: String, port: Int): Socket = when (endpoint.protocol) {
         Protocol.SOCKS5 -> Socks5Client.connect(endpoint, host, port, timeoutMs, onRtt)
@@ -123,6 +129,8 @@ object Socks5Client {
         }
         val bport = inp.readUnsignedShort()
         if (rep in 1..8) throw SocksRefusedException("SOCKS5 $host:$port: ${socksError(rep)}", rep)
+        // The chain engine's own codes (ChainEngine): a hop failed / the proxy behind it refused the login.
+        if (rep == ChainEngine.REPLY_HOP || rep == ChainEngine.REPLY_AUTH) throw ChainEngine.replyError(rep, "$host:$port")
         if (rep != 0) throw IOException("SOCKS5 connect to $host:$port failed (${socksError(rep)})")
         return InetSocketAddress(addr, bport)
     }

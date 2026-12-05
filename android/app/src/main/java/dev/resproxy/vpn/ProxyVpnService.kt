@@ -43,7 +43,8 @@ import dev.resproxy.net.TailnetDns
 import dev.resproxy.net.exitNodeDead
 import dev.resproxy.net.TrafficGate
 import dev.resproxy.net.Upstream
-import dev.resproxy.net.WireGuard
+import dev.resproxy.net.ChainEngine
+import dev.resproxy.net.Resolver
 import dev.resproxy.net.WireGuardConfig
 import dev.resproxy.provider.Presets
 import dev.resproxy.ui.formatBytes
@@ -72,7 +73,7 @@ import java.net.UnknownHostException
 
 /**
  * Owns the TUN interface and the upstream plumbing:
- * apps → TUN → hev-socks5-tunnel → [LocalSocksServer] relay → (WireGuard →) SOCKS5 / HTTP proxy.
+ * apps → TUN → hev-socks5-tunnel → [LocalSocksServer] relay → [ChainEngine] (Go: [WireGuard →] SOCKS5 / HTTP proxy).
  *
  * The TUN is established before anything touches the network and stays up across rotations,
  * location changes, settings changes, repairs and outages, so with the kill switch on traffic is
@@ -594,7 +595,7 @@ class ProxyVpnService : VpnService() {
      * Returns false if the tunnel was torn down.
      */
     private suspend fun reloadChain(): Boolean {
-        WireGuard.stop()
+        ChainEngine.stop()
         chainConfig = null
         val s = container.settings.current()
         if (!s.chainEnabled) {
@@ -758,7 +759,7 @@ class ProxyVpnService : VpnService() {
         systemProxy?.stop(); systemProxy = null
         socksBridge?.stop(); socksBridge = null
         upstream = null
-        WireGuard.stop()
+        ChainEngine.stop()
         chainConfig = null
         chainBroken = false
         configFile.delete()
@@ -811,23 +812,30 @@ class ProxyVpnService : VpnService() {
 
     // region plumbing
 
-    /** Starts the WireGuard VPN used for chaining, if enabled and not already up. */
+    /** The VPN couldn't be set up: nothing may start without it (never an unchained connection). */
     private fun startChain() {
         if (chainBroken) throw IOException("VPN is not available")
-        val cfg = chainConfig ?: return
-        if (!WireGuard.running) {
-            WireGuard.start(cfg)
-            chainStartedAt = System.currentTimeMillis()
-        }
     }
 
-    /** Local servers; with chaining, the proxy is reached via a WireGuard forwarder on 127.0.0.1. */
+    /**
+     * Starts the chain in the Go engine ([ChainEngine]: [VPN →] proxy) and the local servers in front of it. Hostnames
+     * the first hop needs (the VPN's endpoint, or the proxy's without a VPN) are resolved here, with DoH fallback, on
+     * every build (repairs re-resolve); behind the VPN its DNS resolves the proxy's.
+     */
     private fun startUpstream(p: Profile) {
         val direct = Presets.build(p)
         require(direct.host.isNotBlank()) { "Proxy host is empty" }
         require(direct.username.isNotBlank()) { "Username is empty" }
-        val ep = if (chainConfig != null) direct.copy(host = "127.0.0.1", port = WireGuard.forward(direct.host, direct.port)) else direct
-        val up = Upstream(ep, onRtt = ::recordRtt)
+        val resolve = { h: String -> Resolver.resolve(h).hostAddress ?: h }
+        val vpn = chainConfig
+        val hops = buildList {
+            if (vpn != null) add(ChainEngine.Hop.Vpn(vpn.toWgQuick(resolve)))
+            add(ChainEngine.Hop.Proxy(if (vpn == null) direct.copy(host = resolve(direct.host)) else direct))
+        }
+        ChainEngine.start(hops)
+        if (vpn != null) chainStartedAt = System.currentTimeMillis()
+        // UDP can't go through the engine: only straight to a SOCKS5 proxy that is the whole chain.
+        val up = Upstream(ChainEngine.endpoint, udpEndpoint = if (vpn == null) direct else null)
         upstream = up
         httpProxy = LocalHttpProxy(up).also { it.start() }
         // hev always goes through our relay: fresh DNS per connection and visibility into whether app traffic works.
@@ -841,11 +849,6 @@ class ProxyVpnService : VpnService() {
         } else {
             systemProxy = LocalHttpProxy(up, gate, container.tailnet::route, tailnetUp, tailnetDown).also { it.start() }
         }
-    }
-
-    private fun recordRtt(ms: Long) {
-        val prev = proxyRtt
-        proxyRtt = if (prev == null) ms.toDouble() else prev * 0.7 + ms * 0.3
     }
 
     private fun startHev() {
@@ -1154,8 +1157,8 @@ class ProxyVpnService : VpnService() {
 
             // 3. VPN: WireGuard re-handshakes every 2 minutes; an old handshake means the VPN path is dead.
             val chain = chainConfig
-            if (chain != null && WireGuard.running) {
-                val hsAt = WireGuard.handshakeAt()
+            if (chain != null && ChainEngine.running) {
+                val hsAt = ChainEngine.handshakeAt()
                 if (chainStartedAt != hsChainStart) { hsChainStart = chainStartedAt; lastHandshakeAt = 0; recentHandshakes.clear() }
                 if (hsAt != null && hsAt != lastHandshakeAt) {
                     if (lastHandshakeAt != 0L) { handshakes++; recentHandshakes.addLast(now) }
@@ -1183,11 +1186,12 @@ class ProxyVpnService : VpnService() {
                 if (now - lastPing > 10_000) {
                     lastPing = now
                     val target = chain.dns.firstOrNull { !it.contains(':') } ?: chain.dns.firstOrNull()
-                    val ms = target?.let { WireGuard.ping(it) }
+                    val ms = target?.let { ChainEngine.ping(it) }
                     if (ms != null) TunnelState.update { it.copy(vpnPingMs = ms) }
                 }
             }
-            proxyRtt?.let { r -> TunnelState.update { it.copy(proxyPingMs = r.toLong()) } }
+            // The proxy's handshake time as the engine measures it (through the VPN when chained).
+            ChainEngine.status().rttMs?.let { r -> proxyRtt = r.toDouble(); TunnelState.update { it.copy(proxyPingMs = r) } }
 
             // Blocked and no check running (it failed, or the proxy dropped mid-check): check again.
             if (!gate.isOpen && !waitingForUser && checkJob?.isActive != true && upstream != null &&
