@@ -115,6 +115,12 @@ final class TailnetNode {
         }
     }
 
+    /// The tunnel is being stopped on purpose (iOS or the user): whatever happens next isn't a crash while starting.
+    func stopping() {
+        settleTask?.cancel(); settleTask = nil
+        try? FileManager.default.removeItem(at: startingMarker)
+    }
+
     private func stopLocked() async {
         settleTask?.cancel(); settleTask = nil
         if info.running {

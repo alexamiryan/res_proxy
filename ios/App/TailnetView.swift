@@ -26,7 +26,7 @@ struct TailnetView: View {
 func tailnetSummary(_ model: AppModel) -> String {
     let t = model.tailnet
     if model.tailnetJoined == nil && !model.settings.tailnet.enabled { return "Not set up" }
-    if !model.settings.tailnet.enabled { return "Off" }
+    if !model.tailnetOn { return "Off" }
     if t.error != nil { return "Couldn't start" }
     guard let st = t.status else { return model.isActive ? "Starting…" : "On · not running" }
     if st.running { return [st.shortName, st.ipv4 ?? ""].filter { !$0.isEmpty }.joined(separator: " · ") }
@@ -111,7 +111,7 @@ private struct TailnetJoined: View {
         let t = model.tailnet
         let st = t.status
         Section {
-            Toggle(isOn: Binding(get: { model.settings.tailnet.enabled }, set: { v in Task { await model.setTailnetEnabled(v) } })) {
+            Toggle(isOn: Binding(get: { model.tailnetOn }, set: { v in Task { await model.setTailnetEnabled(v) } })) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(stateTitle)
                     if let sub = stateSubtitle { Text(sub).font(.footnote).foregroundStyle(.secondary) }
@@ -160,7 +160,7 @@ private struct TailnetJoined: View {
 
     private var stateTitle: String {
         let t = model.tailnet
-        if !model.settings.tailnet.enabled { return "Off" }
+        if !model.tailnetOn { return "Off" }
         if t.error != nil { return "Couldn't start" }
         guard let st = t.status else { return model.isActive ? "Starting…" : "Not running" }
         if st.running { return "Connected" }
@@ -170,7 +170,7 @@ private struct TailnetJoined: View {
 
     private var stateSubtitle: String? {
         let t = model.tailnet
-        if !model.settings.tailnet.enabled { return model.tailnetJoined.map { "In your tailnet as \($0). Turn on to reach your devices." } }
+        if !model.tailnetOn { return model.tailnetJoined.map { "In your tailnet as \($0). Turn on to reach your devices." } }
         if let e = t.error { return e }
         guard let st = t.status else { return nil }
         if st.running { return [st.shortName, st.ipv4 ?? ""].filter { !$0.isEmpty }.joined(separator: " · ") }
@@ -290,7 +290,7 @@ struct TailnetHomeCard: View {
                     }
                     Spacer()
                     if setUp {
-                        Toggle("", isOn: Binding(get: { model.settings.tailnet.enabled }, set: { v in Task { await model.setTailnetEnabled(v) } }))
+                        Toggle("", isOn: Binding(get: { model.tailnetOn }, set: { v in Task { await model.setTailnetEnabled(v) } }))
                             .labelsHidden().tint(Brand.green)
                     } else {
                         Image(systemName: "chevron.right").foregroundStyle(.tertiary)

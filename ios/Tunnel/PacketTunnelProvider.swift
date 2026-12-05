@@ -29,6 +29,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         Task { @MainActor in
+            log.info("stop: reason \(reason.rawValue)")
             if reason == .userInitiated || reason == .configurationDisabled || reason == .configurationRemoved {
                 SharedStore.shared.updateSettings(notify: false) { $0.wasConnected = false }
             }

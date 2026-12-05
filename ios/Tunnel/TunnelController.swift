@@ -222,6 +222,7 @@ final class TunnelController {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             memoryPeak = max(memoryPeak, memoryFootprintMB())
             tick += 1
+            if tick % 60 == 0 { await logMemory() }
         }
     }
 
@@ -385,6 +386,8 @@ final class TunnelController {
 
     /// The tunnel stops (the user, iOS): proxy and tailnet node both.
     func disconnect() async {
+        // A deliberate stop is never a crash: the marker goes before anything that could hang until iOS kills us.
+        tailnet.stopping()
         retryTask?.cancel(); retryTask = nil; retries = 0
         await lock.run { await teardown(keepTun: false) }
         await tailnet.unbind()

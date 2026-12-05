@@ -183,6 +183,8 @@ final class AppModel: ObservableObject {
 
     var isActive: Bool { [.connected, .connecting, .reasserting].contains(vpnState) }
 
+    /// The tailnet switch: on while the setting is on and the tunnel runs (with the VPN off, turning it on starts it).
+    var tailnetOn: Bool { settings.tailnet.enabled && isActive }
     /// The proxy (the home power button) is on: the tunnel runs in proxy mode.
     var proxyActive: Bool { isActive && status.phase != .TAILNET_ONLY }
     /// The tunnel runs for the tailnet alone.

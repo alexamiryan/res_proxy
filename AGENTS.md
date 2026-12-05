@@ -165,7 +165,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   a node that ran; present at the next start = tailnet left off with a message), and publishes `tailnet.json`.
   Proxy and tailnet are independent: `PacketTunnelProvider` starts `connectTailnetOnly` (phase `TAILNET_ONLY`, not
   `isActive`) when the app passes `mode: tailnet` or the proxy is off with the tailnet on; Disconnect with the tailnet
-  on sends `proxyOff`, Connect from tailnet-only `proxyOn` (same tunnel, hev keeps running). **Deviation from
+  on sends `proxyOff`, Connect from tailnet-only `proxyOn`: the same utun, but hev and the relay are rebuilt
+  (different routes and DNS), so open tailnet connections drop at the switch while the node keeps running, as on Android. **Deviation from
   Android:** with the kill switch on, `includeAllNetworks` would send everything into a tunnel that routes only the
   tailnet, so it is set only while the proxy is on (`saveManager(proxy:)`) and switching proxy on/off then restarts
   the whole tunnel (the node restarts too). Secrets: auth key and node-state key (hex AES-256) in the shared Keychain,
