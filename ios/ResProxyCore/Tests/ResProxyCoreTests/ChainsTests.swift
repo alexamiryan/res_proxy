@@ -137,6 +137,23 @@ final class ChainsTests: XCTestCase {
         XCTAssertNotNil(p.refused[exitA.id])  // another exit node
     }
 
+    /// shared/test-vectors/rules.json: the same plans as Android (the matcher there is Go's on iOS).
+    func testRulePlanSharedVector() throws {
+        let root = try JSONSerialization.jsonObject(with: Data(contentsOf: VEC.appendingPathComponent("rules.json"))) as! [String: Any]
+        for c in root["cases"] as! [[String: Any]] {
+            let name = c["name"] as! String
+            let s = try JSONDecoder().decode(AppSettings.self, from: JSONSerialization.data(withJSONObject: c["settings"]!))
+            let p = s.rulePlan()
+            let want = c["plan"] as! [String: Any]
+            let rules = (want["rules"] as! [[String: Any]]).map { RulePlan.Entry(match: $0["match"] as! [String], target: $0["target"] as! String) }
+            XCTAssertEqual(p.rules, rules, name)
+            XCTAssertEqual(p.chains.map(\.id), want["chains"] as! [String], name)
+            XCTAssertEqual(Set(p.refused.keys), Set(want["refused"] as! [String]), name)
+            XCTAssertEqual(p.sharesVpn, Set(want["sharesVpn"] as! [String]), name)
+            XCTAssertEqual(p.exitNode, want["exitNode"] as? String, name)
+        }
+    }
+
     func testBadIpActionPerChain() throws {
         // Chains without their own value take the settings-wide one; their own wins.
         let s = try decode(#"{"schema":4,"badIpAction":"WARN","chains":[{"id":"a","hops":[{"kind":"PROXY"}]},{"id":"b","hops":[{"kind":"PROXY"}],"badIpAction":"BLOCK"},{"id":"c","hops":[{"kind":"VPN","vpn":"wg:x"}],"badIpAction":"BLOCK"}]}"#)

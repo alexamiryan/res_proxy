@@ -15,6 +15,20 @@ import java.net.Socket
  * How the relays send tailnet targets around the residential proxy. Asked for every app connection before the traffic
  * gate, the LAN check and the proxy: tailnet traffic is not internet traffic and never uses the exit IP.
  */
+/**
+ * Site rules for the relays (the service's RuleRunner): which rule a target matches, and the rule chains. Rule traffic
+ * skips the active chain's gate, never falls back to it, is counted in [up] / [down] (not proxy usage) and survives
+ * the active chain's rotations.
+ */
+interface RuleRoute {
+    /** null = no rule (the active chain); else `DIRECT`, `BLOCK` or a chain id. */
+    fun target(host: String): String?
+    /** Through rule chain [id] once its IP passed; [SocksRefusedException] (2) while it isn't built or is blocked. */
+    fun openChain(id: String, host: String, port: Int): Socket
+    val up: java.util.concurrent.atomic.AtomicLong
+    val down: java.util.concurrent.atomic.AtomicLong
+}
+
 interface TailnetRoute {
     /** Whether [host] (IP literal or name) is a tailnet target. */
     fun matches(host: String): Boolean

@@ -1,0 +1,112 @@
+{
+  "comment": "AppSettings.rulePlan() (shared/FORMAT.md → Rules): input settings (chains, activeChain, rules) and the plan. refused lists ids only (the reasons are UI text). match lists the matcher: host → target (null = no rule).",
+  "cases": [
+    {
+      "name": "direct, block, active chain, a proxy chain, a deleted chain, a disabled rule",
+      "settings": {"schema": 4,
+        "activeChain": "a",
+        "chains": [
+          {"id": "a", "name": "Main", "hops": [{"kind": "VPN", "vpn": "wg:1"}, {"kind": "PROXY"}]},
+          {"id": "b", "name": "Plain", "hops": [{"kind": "PROXY", "provider": "GEONODE"}]}
+        ],
+        "rules": [
+          {"id": "r1", "match": ["bank.example", "10.1.0.0/16"], "target": "DIRECT"},
+          {"id": "r2", "match": ["ads.example"], "target": "BLOCK"},
+          {"id": "r3", "match": ["mail.example"], "target": "a"},
+          {"id": "r4", "match": ["shop.example"], "target": "b"},
+          {"id": "r5", "match": ["gone.example"], "target": "zzz"},
+          {"id": "r6", "match": ["off.example"], "target": "BLOCK", "enabled": false},
+          {"id": "r7", "match": [], "target": "BLOCK"}
+        ]
+      },
+      "plan": {
+        "rules": [
+          {"match": ["bank.example", "10.1.0.0/16"], "target": "DIRECT"},
+          {"match": ["ads.example"], "target": "BLOCK"},
+          {"match": ["mail.example"], "target": "DEFAULT"},
+          {"match": ["shop.example"], "target": "b"}
+        ],
+        "chains": ["b"], "refused": [], "sharesVpn": [], "exitNode": null
+      },
+      "match": {
+        "bank.example": "DIRECT", "www.bank.example": "DIRECT", "notbank.example": null, "BANK.example.": "DIRECT",
+        "10.1.2.3": "DIRECT", "10.2.0.1": null, "ads.example": "BLOCK", "mail.example": "DEFAULT",
+        "shop.example": "b", "gone.example": null, "off.example": null
+      }
+    },
+    {
+      "name": "the active chain's VPN is shared, a second VPN is refused, VPN after an exit node is refused",
+      "settings": {"schema": 4,
+        "activeChain": "a",
+        "chains": [
+          {"id": "a", "name": "Main", "hops": [{"kind": "VPN", "vpn": "wg:1"}, {"kind": "PROXY"}]},
+          {"id": "b", "name": "Same VPN", "hops": [{"kind": "VPN", "vpn": "wg:1"}]},
+          {"id": "c", "name": "Other VPN", "hops": [{"kind": "VPN", "vpn": "mullvad:se"}]},
+          {"id": "d", "name": "Both", "hops": [{"kind": "EXIT", "exitNode": "n1"}, {"kind": "VPN", "vpn": "wg:1"}]}
+        ],
+        "rules": [
+          {"id": "r1", "match": ["b.example"], "target": "b"},
+          {"id": "r2", "match": ["c.example"], "target": "c"},
+          {"id": "r3", "match": ["d.example"], "target": "d"},
+          {"id": "r4", "match": ["b2.example"], "target": "b"}
+        ]
+      },
+      "plan": {
+        "rules": [
+          {"match": ["b.example"], "target": "b"},
+          {"match": ["c.example"], "target": "c"},
+          {"match": ["d.example"], "target": "d"},
+          {"match": ["b2.example"], "target": "b"}
+        ],
+        "chains": ["b"], "refused": ["c", "d"], "sharesVpn": ["b"], "exitNode": null
+      },
+      "match": {"c.example": "c", "x.d.example": "d"}
+    },
+    {
+      "name": "no VPN or exit node in the active chain: the first rule chain brings its own, a different one is refused",
+      "settings": {"schema": 4,
+        "activeChain": "a",
+        "chains": [
+          {"id": "a", "name": "Main", "hops": [{"kind": "PROXY"}]},
+          {"id": "b", "name": "Exit", "hops": [{"kind": "EXIT", "exitNode": "n1"}]},
+          {"id": "c", "name": "Exit 2", "hops": [{"kind": "EXIT", "exitNode": "n2"}, {"kind": "PROXY"}]},
+          {"id": "d", "name": "VPN", "hops": [{"kind": "VPN", "vpn": "mullvad:se"}]},
+          {"id": "e", "name": "VPN 2", "hops": [{"kind": "VPN", "vpn": "wg:9"}]},
+          {"id": "f", "name": "Exit again", "hops": [{"kind": "EXIT", "exitNode": "n1"}, {"kind": "PROXY"}]}
+        ],
+        "rules": [
+          {"id": "r1", "match": ["b.example"], "target": "b"},
+          {"id": "r2", "match": ["c.example"], "target": "c"},
+          {"id": "r3", "match": ["d.example"], "target": "d"},
+          {"id": "r4", "match": ["e.example"], "target": "e"},
+          {"id": "r5", "match": ["f.example"], "target": "f"}
+        ]
+      },
+      "plan": {
+        "rules": [
+          {"match": ["b.example"], "target": "b"},
+          {"match": ["c.example"], "target": "c"},
+          {"match": ["d.example"], "target": "d"},
+          {"match": ["e.example"], "target": "e"},
+          {"match": ["f.example"], "target": "f"}
+        ],
+        "chains": ["b", "d", "f"], "refused": ["c", "e"], "sharesVpn": [], "exitNode": "n1"
+      },
+      "match": {"2001:db8::1": null}
+    },
+    {
+      "name": "IPv6 and single addresses",
+      "settings": {"schema": 4,
+        "activeChain": "a",
+        "chains": [{"id": "a", "name": "Main", "hops": [{"kind": "PROXY"}]}],
+        "rules": [{"id": "r1", "match": ["2001:db8::/32", "192.0.2.7", "*.wild.example"], "target": "BLOCK"}]
+      },
+      "plan": {
+        "rules": [{"match": ["2001:db8::/32", "192.0.2.7", "*.wild.example"], "target": "BLOCK"}],
+        "chains": [], "refused": [], "sharesVpn": [], "exitNode": null
+      },
+      "match": {"2001:db8:1::5": "BLOCK", "[2001:db8::9]": "BLOCK", "2001:db9::1": null, "192.0.2.7": "BLOCK", "192.0.2.8": null,
+        "wild.example": "BLOCK", "a.wild.example": "BLOCK"}
+    }
+  ]
+}

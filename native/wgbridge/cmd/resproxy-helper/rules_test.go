@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -115,5 +117,45 @@ func TestRules(t *testing.T) {
 	s.ruleCommand(request{Cmd: "rules", Raw: []byte(`{"rules":[{"match":["example.com"],"target":"DIRECT"}]}`)})
 	if s.matchRule("a.b.example.com") != ruleDirect || s.matchRule("notexample.com") != "" || s.matchRule("Example.COM.") != ruleDirect {
 		t.Fatal("domain matching")
+	}
+}
+
+// shared/test-vectors/rules.json: the matcher agrees with Android's (DEFAULT and no rule are both "" here).
+func TestRulesSharedVector(t *testing.T) {
+	raw, err := os.ReadFile("../../../../shared/test-vectors/rules.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Cases []struct {
+			Name string `json:"name"`
+			Plan struct {
+				Rules []struct {
+					Match  []string `json:"match"`
+					Target string   `json:"target"`
+				} `json:"rules"`
+			} `json:"plan"`
+			Match map[string]*string `json:"match"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range v.Cases {
+		rs, err := compileRules(c.Plan.Rules)
+		if err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		s := &state{}
+		s.rules.rules = rs
+		for host, want := range c.Match {
+			w := ""
+			if want != nil && *want != ruleDefault {
+				w = *want
+			}
+			if got := s.matchRule(host); got != w {
+				t.Errorf("%s: %s → %q, want %q", c.Name, host, got, w)
+			}
+		}
 	}
 }

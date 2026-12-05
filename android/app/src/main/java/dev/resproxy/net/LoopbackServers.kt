@@ -1,5 +1,7 @@
 package dev.resproxy.net
 
+import dev.resproxy.data.Rule
+
 import android.util.Log
 import java.io.DataInputStream
 import java.io.IOException
@@ -223,6 +225,8 @@ class LocalSocksServer(
      * a proxy. Only tailnet addresses are routed into that TUN, so the only UDP arriving is DNS to [Tailnet.DNS].
      */
     private val localDns: ((ByteArray) -> ByteArray?)? = null,
+    /** Site rules while the proxy runs, else null. */
+    private val rules: () -> RuleRoute? = { null },
 ) : LoopbackServer("socks-relay") {
 
     override fun handle(client: Socket) {
@@ -282,6 +286,19 @@ class LocalSocksServer(
             relay(client, remote, inp)
             return
         }
+        val rr = rules()
+        val rule = rr?.target(host)
+        if (rr != null && rule != null) {
+            // Not the active chain: no gate of its, no health, kept across its rotations, counted apart.
+            val remote = try {
+                openRule(rr, rule, host, port)
+            } catch (e: IOException) {
+                out.write(reply((e as? SocksRefusedException)?.code ?: 5)); return
+            }
+            out.write(reply(0))
+            relayTailnet(client, remote, inp, rr.up, rr.down)
+            return
+        }
         if (gate != null && !gate.await(gateWaitMs)) { out.write(reply(2)); return } // 2 = not allowed by ruleset
         val up = upstream ?: run { out.write(reply(1)); return }
         val remote = try {
@@ -310,6 +327,9 @@ class LocalSocksServer(
     }
 
     private fun udpAssociate(client: Socket, inp: DataInputStream, out: OutputStream) {
+        // UDP has no target until the first datagram: with site rules it goes nowhere (apps fall back to TCP), as no
+        // rule could be applied to it.
+        if (rules() != null) { out.write(reply(7)); return }
         localDns?.let { return dnsAssociate(inp, out, it) }
         val up = upstream ?: run { out.write(reply(1)); return }
         if (gate != null && !gate.isOpen) { out.write(reply(2)); return }
@@ -390,6 +410,20 @@ class LocalSocksServer(
  * Used as the system HTTP proxy in proxy-only mode, and by the app itself for exit-IP and
  * health checks in every mode.
  */
+/** Opens a rule's target: BLOCK refused (2), DIRECT this device's own connection, else the rule chain. */
+internal fun openRule(rr: RuleRoute, rule: String, host: String, port: Int): Socket = when (rule) {
+    Rule.BLOCK -> throw SocksRefusedException("$host: blocked by a site rule", 2)
+    Rule.DIRECT -> Socket().also { s ->
+        try {
+            s.connect(InetSocketAddress(Resolver.resolve(host), port), 10_000)
+            s.tcpNoDelay = true
+        } catch (e: IOException) {
+            s.closeQuietly(); throw e
+        }
+    }
+    else -> rr.openChain(rule, host, port)
+}
+
 class LocalHttpProxy(
     private val upstream: Upstream,
     private val gate: TrafficGate? = null,
@@ -397,6 +431,8 @@ class LocalHttpProxy(
     private val tailnet: () -> TailnetRoute? = { null },
     private val tailnetUp: AtomicLong = AtomicLong(),
     private val tailnetDown: AtomicLong = AtomicLong(),
+    /** Proxy-only mode: site rules. */
+    private val rules: () -> RuleRoute? = { null },
 ) : LoopbackServer("http-proxy") {
 
     override fun handle(client: Socket) {
@@ -411,10 +447,20 @@ class LocalHttpProxy(
         if (method.equals("CONNECT", ignoreCase = true)) {
             val (host, port) = splitAuthority(target, 443) ?: return respond(out, 400, "Bad Request")
             val tn = tailnet()?.takeIf { it.matches(host) }
-            val remote = (if (tn != null) openTailnet(out, tn, host, port) else openOr502(out, host, port)) ?: return
+            val rr = if (tn == null) rules() else null
+            val rule = rr?.target(host)
+            val remote = (when {
+                tn != null -> openTailnet(out, tn, host, port)
+                rule != null -> openRuleOr502(out, rr, rule, host, port)
+                else -> openOr502(out, host, port)
+            }) ?: return
             out.write("$version 200 Connection established\r\n\r\n".toByteArray())
             out.flush()
-            if (tn != null) relayTailnet(client, remote, inp, tailnetUp, tailnetDown) else relay(client, remote, inp)
+            when {
+                tn != null -> relayTailnet(client, remote, inp, tailnetUp, tailnetDown)
+                rule != null -> relayTailnet(client, remote, inp, rr.up, rr.down)
+                else -> relay(client, remote, inp)
+            }
             return
         }
 
@@ -430,15 +476,32 @@ class LocalHttpProxy(
             append("Connection: close\r\n\r\n")
         }
         val tn = tailnet()?.takeIf { it.matches(uri.host) }
-        val remote = (if (tn != null) openTailnet(out, tn, uri.host, port) else openOr502(out, uri.host, port)) ?: return
+        val rr = if (tn == null) rules() else null
+        val rule = rr?.target(uri.host)
+        val remote = (when {
+            tn != null -> openTailnet(out, tn, uri.host, port)
+            rule != null -> openRuleOr502(out, rr, rule, uri.host, port)
+            else -> openOr502(out, uri.host, port)
+        }) ?: return
         remote.getOutputStream().apply { write(rewritten.toByteArray(Charsets.ISO_8859_1)); flush() }
-        if (tn != null) relayTailnet(client, remote, inp, tailnetUp, tailnetDown) else relay(client, remote, inp)
+        when {
+            tn != null -> relayTailnet(client, remote, inp, tailnetUp, tailnetDown)
+            rule != null -> relayTailnet(client, remote, inp, rr.up, rr.down)
+            else -> relay(client, remote, inp)
+        }
     }
 
     private fun openTailnet(out: OutputStream, tn: TailnetRoute, host: String, port: Int): Socket? = try {
         tn.open(host, port)
     } catch (e: IOException) {
         respond(out, 502, "Bad Gateway", "Tailnet: ${e.message ?: "device not reachable"}"); null
+    }
+
+    private fun openRuleOr502(out: OutputStream, rr: RuleRoute, rule: String, host: String, port: Int): Socket? = try {
+        openRule(rr, rule, host, port)
+    } catch (e: IOException) {
+        if (rule == Rule.BLOCK) respond(out, 403, "Forbidden", "Blocked by a site rule") else respond(out, 502, "Bad Gateway", e.message ?: "upstream error")
+        null
     }
 
     private fun openOr502(out: OutputStream, host: String, port: Int): Socket? = try {

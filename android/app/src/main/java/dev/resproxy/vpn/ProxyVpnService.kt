@@ -27,6 +27,7 @@ import dev.resproxy.data.DiagLog
 import dev.resproxy.data.HopKind
 import dev.resproxy.data.chain
 import dev.resproxy.data.dnsAddresses
+import dev.resproxy.data.rulePlan
 import dev.resproxy.data.Profile
 import dev.resproxy.data.ProxyType
 import dev.resproxy.data.StaticProxy
@@ -148,6 +149,8 @@ class ProxyVpnService : VpnService() {
     /** Tailnet bytes through the relays (apps' upload / download): not proxy traffic, kept out of the usage. */
     private val tailnetUp = java.util.concurrent.atomic.AtomicLong()
     private val tailnetDown = java.util.concurrent.atomic.AtomicLong()
+    /** Site rules: other chains, DIRECT / BLOCK (their traffic is counted apart, like the tailnet's). */
+    private val rules by lazy { RuleRunner(container, scope) }
     /** EWMA of proxy handshake round trips (ms). */
     @Volatile private var proxyRtt: Double? = null
     private var chainStartedAt = 0L
@@ -386,6 +389,7 @@ class ProxyVpnService : VpnService() {
             .collect {
                 val built = builtWith ?: return@collect
                 if (!TunnelState.status.value.isActive) return@collect
+                if (!tailnetOnly && profile != null) runCatching { rules.apply() }.onFailure { log("rules", it) }
                 val now = keys()
                 when {
                     now.tun != built.tun -> {
@@ -618,7 +622,8 @@ class ProxyVpnService : VpnService() {
         val exit = c.hop(HopKind.EXIT)
         exitNode = exit?.exitNode.orEmpty()
         if (exit == null) {
-            container.tailnet.useExit("")
+            // The rule chains may need one (only while this chain has none).
+            container.tailnet.useExit(s.rulePlan().exitNode.orEmpty())
             TunnelState.update { it.copy(exitName = null) }
         } else {
             val name = exit.exitNodeName.ifEmpty { exit.exitNode }
@@ -804,6 +809,7 @@ class ProxyVpnService : VpnService() {
         socksBridge?.stop(); socksBridge = null
         upstream = null
         ChainEngine.stop()
+        rules.stopNow()
         chainConfig = null
         chainBroken = false
         exitNode = ""
@@ -896,10 +902,13 @@ class ProxyVpnService : VpnService() {
             else socksBridge = LocalSocksServer(
                 up, relayHealth, gate, lanDirect = { bypassLan },
                 tailnet = container.tailnet::route, tailnetUp = tailnetUp, tailnetDown = tailnetDown,
+                rules = rules::route,
             ).also { it.start() }
         } else {
-            systemProxy = LocalHttpProxy(up, gate, container.tailnet::route, tailnetUp, tailnetDown).also { it.start() }
+            systemProxy = LocalHttpProxy(up, gate, container.tailnet::route, tailnetUp, tailnetDown, rules::route).also { it.start() }
         }
+        // Chains that share this chain's VPN tunnel lost it: the rules rebuild them (and apply any change).
+        scope.launch { runCatching { rules.apply(activeRebuilt = true) }.onFailure { log("rules", it) } }
     }
 
     private fun startHev() {
@@ -1100,7 +1109,8 @@ class ProxyVpnService : VpnService() {
     private fun counters(): Pair<Long, Long> {
         val (down, up) = engineCounters()
         if (profile?.tunnelMode != TunnelMode.FULL) return down to up
-        return (down - tailnetDown.get()) to (up - tailnetUp.get())
+        // Rule traffic (DIRECT, other chains) isn't this chain's either.
+        return (down - tailnetDown.get() - rules.down.get()) to (up - tailnetUp.get() - rules.up.get())
     }
 
     /** hev counters reset on restart, so we track deltas across restarts. */

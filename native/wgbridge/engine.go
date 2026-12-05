@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -109,6 +110,79 @@ func engineStop() {
 		engCh.Close()
 		engCh = nil
 	}
+}
+
+// Rule chains (site rules): built next to the default chain, dialled by the front under "<user>/<id>". shareVpn uses
+// the default chain's WireGuard tunnel (one key on one server works for one tunnel only); the app rebuilds those after
+// every default-chain rebuild, which closes that tunnel.
+var engRules = map[string]*chain.Chain{}
+
+// engineRuleChain: {id, shareVpn, hops, dns} → "" or the error.
+func engineRuleChain(raw string) string {
+	var a struct {
+		ID       string `json:"id"`
+		ShareVPN bool   `json:"shareVpn"`
+		chain.Spec
+	}
+	if err := json.Unmarshal([]byte(raw), &a); err != nil {
+		return err.Error()
+	}
+	if a.ID == "" || strings.Contains(a.ID, "/") {
+		return "bad chain id"
+	}
+	engMu.Lock()
+	defer engMu.Unlock()
+	if engFr == nil {
+		return "the engine isn't running"
+	}
+	ruleStopLocked(a.ID)
+	env := chain.Env{Exit: nodeExit{}}
+	if a.ShareVPN {
+		if engCh == nil || engCh.WG() == nil {
+			return "the active chain's VPN isn't running"
+		}
+		env.SharedWG = engCh.WG()
+	}
+	ch, err := chain.Build(a.Spec, env)
+	if err != nil {
+		return err.Error()
+	}
+	engRules[a.ID] = ch
+	engFr.SetNamed(a.ID, ch)
+	return ""
+}
+
+func ruleStopLocked(id string) {
+	if engFr != nil {
+		engFr.SetNamed(id, nil)
+	}
+	if ch := engRules[id]; ch != nil {
+		ch.Close()
+		delete(engRules, id)
+	}
+}
+
+// engineRuleStop stops rule chain id ("" = all).
+func engineRuleStop(id string) {
+	engMu.Lock()
+	defer engMu.Unlock()
+	if id != "" {
+		ruleStopLocked(id)
+		return
+	}
+	for id := range engRules {
+		ruleStopLocked(id)
+	}
+}
+
+//export Java_dev_resproxy_net_ChainEngine_nativeRuleChain
+func Java_dev_resproxy_net_ChainEngine_nativeRuleChain(env *C.JNIEnv, cls C.jclass, args C.jstring) C.jstring {
+	return jStr(env, engineRuleChain(goStr(env, args)))
+}
+
+//export Java_dev_resproxy_net_ChainEngine_nativeRuleStop
+func Java_dev_resproxy_net_ChainEngine_nativeRuleStop(env *C.JNIEnv, cls C.jclass, id C.jstring) {
+	engineRuleStop(goStr(env, id))
 }
 
 // engineStatus: {running, kinds, handshakeAt (unix s, 0 = none), rttMs, lastError, lastCode, lastErrorAt (unix ms)}.

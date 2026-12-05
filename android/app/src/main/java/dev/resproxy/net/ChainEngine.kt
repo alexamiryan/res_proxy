@@ -25,6 +25,8 @@ object ChainEngine {
         /** wg-quick text, endpoint already an IP. */
         data class Vpn(val wgQuick: String) : Hop()
         data class Proxy(val ep: Endpoint) : Hop()
+        /** A rule chain's VPN hop that is the active chain's: its tunnel is used. */
+        data object SharedVpn : Hop()
     }
 
     private val user = token(16)
@@ -54,6 +56,23 @@ object ChainEngine {
     fun stop() {
         if (WireGuard.available && running) nativeStop()
         running = false
+    }
+
+    /** Where rule chain [id]'s connections go (the same front, its own login name). */
+    fun ruleEndpoint(id: String): Endpoint = Endpoint("127.0.0.1", port, Protocol.SOCKS5, "$user/$id", pass)
+
+    /** Builds rule chain [id] next to the active one (replacing an older build); [shareVpn]: its VPN is the active chain's. */
+    fun ruleChain(id: String, hops: List<Hop>, dns: List<String>, shareVpn: Boolean) {
+        if (!WireGuard.available) throw IOException("The chain engine isn't included in this build")
+        val a = JSONObject().put("id", id).put("shareVpn", shareVpn).put("hops", JSONArray().apply { hops.forEach { put(it.json()) } })
+        if (dns.isNotEmpty()) a.put("dns", JSONArray(dns))
+        val err = nativeRuleChain(a.toString())
+        if (err.isNotEmpty()) throw ChainException(err)
+    }
+
+    /** Stops rule chain [id] ("" = all); their connections close. */
+    fun ruleStop(id: String = "") {
+        if (WireGuard.available) nativeRuleStop(id)
     }
 
     data class Status(
@@ -105,6 +124,7 @@ object ChainEngine {
 
     private fun Hop.json(): JSONObject = when (this) {
         is Hop.Exit -> JSONObject().put("kind", "EXIT").put("exitNode", node)
+        Hop.SharedVpn -> JSONObject().put("kind", "VPN")
         is Hop.Vpn -> JSONObject().put("kind", "VPN").put("wg", wgQuick)
         is Hop.Proxy -> JSONObject().put("kind", "PROXY").put(
             "proxy", JSONObject().put("host", ep.host).put("port", ep.port).put("protocol", ep.protocol.name)
@@ -122,6 +142,8 @@ object ChainEngine {
     @JvmStatic private external fun nativeStop()
     @JvmStatic private external fun nativeStatus(): String
     @JvmStatic private external fun nativePing(target: String): Int
+    @JvmStatic private external fun nativeRuleChain(args: String): String
+    @JvmStatic private external fun nativeRuleStop(id: String)
 }
 
 /** A hop of the chain failed; [code] is the engine's ("auth", "vpn", "exit", "unsupported", "" = other). */

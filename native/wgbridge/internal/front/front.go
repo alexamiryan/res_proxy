@@ -10,10 +10,15 @@
 //
 // The text of the last hop failure is kept for the app (LastError), SOCKS5 replies have no room for it. The port
 // stays across chain rebuilds; while no chain is set every CONNECT gets ReplyHop (never a direct connection).
+//
+// Site rules' chains (shared/FORMAT.md → Rules) are named dialers next to the default one: the username
+// "<user>/<id>" dials through chain id (ReplyHop while it isn't set, never the default chain). Their failures don't
+// count as the default chain's (LastError), and the app keeps their gates.
 package front
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"errors"
@@ -41,8 +46,8 @@ type Front struct {
 	user, pass string
 
 	mu      sync.Mutex
-	dialer  Dialer
-	conns   map[net.Conn]struct{}
+	dialers map[string]Dialer                // "" = the default chain, else a rule chain's id
+	conns   map[string]map[net.Conn]struct{} // per dialer name
 	lastErr string
 	lastAt  time.Time
 	code    string
@@ -54,7 +59,7 @@ func Start(user, pass string) (*Front, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &Front{ln: ln, user: user, pass: pass, conns: map[net.Conn]struct{}{}}
+	f := &Front{ln: ln, user: user, pass: pass, dialers: map[string]Dialer{}, conns: map[string]map[net.Conn]struct{}{}}
 	go f.serve()
 	return f, nil
 }
@@ -65,15 +70,35 @@ func (f *Front) Port() int { return f.ln.Addr().(*net.TCPAddr).Port }
 func (f *Front) Matches(user, pass string) bool { return f.user == user && f.pass == pass }
 
 // SetDialer swaps the chain (nil = refuse everything). Open connections of the old one are closed.
-func (f *Front) SetDialer(d Dialer) {
+func (f *Front) SetDialer(d Dialer) { f.SetNamed("", d) }
+
+// SetNamed sets rule chain name's dialer (nil = none: its connections get ReplyHop); its open connections are closed.
+func (f *Front) SetNamed(name string, d Dialer) {
 	f.mu.Lock()
-	f.dialer = d
-	conns := f.conns
-	f.conns = map[net.Conn]struct{}{}
+	if d == nil {
+		delete(f.dialers, name)
+	} else {
+		f.dialers[name] = d
+	}
+	conns := f.conns[name]
+	delete(f.conns, name)
 	f.mu.Unlock()
 	for c := range conns {
 		c.Close()
 	}
+}
+
+// Named lists the rule chains set now.
+func (f *Front) Named() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for n := range f.dialers {
+		if n != "" {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // LastError is the last hop failure's text and code ("auth", "vpn", "exit", …; "" = none) and when it happened.
@@ -85,6 +110,15 @@ func (f *Front) LastError() (string, string, time.Time) {
 
 func (f *Front) Close() {
 	f.ln.Close()
+	f.mu.Lock()
+	names := make([]string, 0, len(f.dialers))
+	for n := range f.dialers {
+		names = append(names, n)
+	}
+	f.mu.Unlock()
+	for _, n := range names {
+		f.SetNamed(n, nil)
+	}
 	f.SetDialer(nil)
 }
 
@@ -98,20 +132,35 @@ func (f *Front) serve() {
 	}
 }
 
-func (f *Front) track(c net.Conn, d Dialer) bool {
+func (f *Front) track(name string, c net.Conn, d Dialer) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.dialer != d {
+	if f.dialers[name] != d {
 		return false // the chain changed meanwhile
 	}
-	f.conns[c] = struct{}{}
+	if f.conns[name] == nil {
+		f.conns[name] = map[net.Conn]struct{}{}
+	}
+	f.conns[name][c] = struct{}{}
 	return true
 }
 
-func (f *Front) untrack(c net.Conn) {
+func (f *Front) untrack(name string, c net.Conn) {
 	f.mu.Lock()
-	delete(f.conns, c)
+	delete(f.conns[name], c)
 	f.mu.Unlock()
+}
+
+// failNamed: a rule chain's failure, kept out of the default chain's LastError.
+func failNamed(err error) byte {
+	var re *chain.RefusedError
+	if errors.As(err, &re) {
+		return 4
+	}
+	if chain.ErrorCode(err) == "auth" {
+		return ReplyAuth
+	}
+	return ReplyHop
 }
 
 func (f *Front) fail(err error) byte {
@@ -138,17 +187,19 @@ func (f *Front) handle(c net.Conn) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(20 * time.Second))
 	br := bufio.NewReader(c)
-	host, port, ok := f.handshake(c, br)
+	name, host, port, ok := f.handshake(c, br)
 	if !ok {
 		return
 	}
 	f.mu.Lock()
-	d := f.dialer
+	d := f.dialers[name]
 	f.mu.Unlock()
 	if d == nil {
-		f.mu.Lock()
-		f.lastErr, f.code, f.lastAt = "the chain isn't running", "", time.Now()
-		f.mu.Unlock()
+		if name == "" {
+			f.mu.Lock()
+			f.lastErr, f.code, f.lastAt = "the chain isn't running", "", time.Now()
+			f.mu.Unlock()
+		}
 		reply(c, ReplyHop)
 		return
 	}
@@ -156,15 +207,20 @@ func (f *Front) handle(c net.Conn) {
 	up, err := d.Dial(ctx, net.JoinHostPort(host, strconv.Itoa(port)))
 	cancel()
 	if err != nil {
-		reply(c, f.fail(err))
+		if name == "" {
+			reply(c, f.fail(err))
+		} else {
+			reply(c, failNamed(err))
+		}
 		return
 	}
 	defer up.Close()
-	if !f.track(c, d) {
+	if !f.track(name, c, d) {
 		reply(c, ReplyHop)
 		return
 	}
-	defer f.untrack(c)
+	defer f.untrack(name, c)
+
 	if reply(c, 0) != nil {
 		return
 	}
@@ -183,14 +239,14 @@ func closeWrite(c net.Conn) {
 }
 
 // handshake reads greeting, login and a CONNECT request. False if the client was turned away (answered already).
-func (f *Front) handshake(c net.Conn, br *bufio.Reader) (string, int, bool) {
+func (f *Front) handshake(c net.Conn, br *bufio.Reader) (string, string, int, bool) {
 	head := make([]byte, 2)
 	if _, err := io.ReadFull(br, head); err != nil || head[0] != 5 {
-		return "", 0, false
+		return "", "", 0, false
 	}
 	methods := make([]byte, head[1])
 	if _, err := io.ReadFull(br, methods); err != nil {
-		return "", 0, false
+		return "", "", 0, false
 	}
 	hasAuth := false
 	for _, m := range methods {
@@ -198,39 +254,43 @@ func (f *Front) handshake(c net.Conn, br *bufio.Reader) (string, int, bool) {
 	}
 	if !hasAuth {
 		c.Write([]byte{5, 0xff})
-		return "", 0, false
+		return "", "", 0, false
 	}
 	c.Write([]byte{5, 2})
 	ver := make([]byte, 2)
 	if _, err := io.ReadFull(br, ver); err != nil || ver[0] != 1 {
-		return "", 0, false
+		return "", "", 0, false
 	}
 	u := make([]byte, ver[1])
 	if _, err := io.ReadFull(br, u); err != nil {
-		return "", 0, false
+		return "", "", 0, false
 	}
 	pl, err := br.ReadByte()
 	if err != nil {
-		return "", 0, false
+		return "", "", 0, false
 	}
 	p := make([]byte, pl)
 	if _, err := io.ReadFull(br, p); err != nil {
-		return "", 0, false
+		return "", "", 0, false
+	}
+	name := ""
+	if i := bytes.IndexByte(u, '/'); i >= 0 {
+		name, u = string(u[i+1:]), u[:i]
 	}
 	okUser := subtle.ConstantTimeCompare(u, []byte(f.user)) == 1
 	okPass := subtle.ConstantTimeCompare(p, []byte(f.pass)) == 1
 	if !okUser || !okPass {
 		c.Write([]byte{1, 1})
-		return "", 0, false
+		return "", "", 0, false
 	}
 	c.Write([]byte{1, 0})
 	req := make([]byte, 4)
 	if _, err := io.ReadFull(br, req); err != nil || req[0] != 5 {
-		return "", 0, false
+		return "", "", 0, false
 	}
 	if req[1] != 1 {
 		reply(c, 7) // CONNECT only (UDP goes to a directly reached proxy, or nowhere)
-		return "", 0, false
+		return "", "", 0, false
 	}
 	var host string
 	switch req[3] {
@@ -241,26 +301,26 @@ func (f *Front) handshake(c net.Conn, br *bufio.Reader) (string, int, bool) {
 		}
 		a := make([]byte, n)
 		if _, err := io.ReadFull(br, a); err != nil {
-			return "", 0, false
+			return "", "", 0, false
 		}
 		host = net.IP(a).String()
 	case 3:
 		l, err := br.ReadByte()
 		if err != nil {
-			return "", 0, false
+			return "", "", 0, false
 		}
 		h := make([]byte, l)
 		if _, err := io.ReadFull(br, h); err != nil {
-			return "", 0, false
+			return "", "", 0, false
 		}
 		host = string(h)
 	default:
 		reply(c, 8)
-		return "", 0, false
+		return "", "", 0, false
 	}
 	pb := make([]byte, 2)
 	if _, err := io.ReadFull(br, pb); err != nil {
-		return "", 0, false
+		return "", "", 0, false
 	}
-	return host, int(pb[0])<<8 | int(pb[1]), true
+	return name, host, int(pb[0])<<8 | int(pb[1]), true
 }

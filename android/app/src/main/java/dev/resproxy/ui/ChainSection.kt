@@ -108,7 +108,7 @@ fun ChainStrip(s: AppSettings, onSwitch: (Chain) -> Unit) {
         AlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text("Delete “${ch.name}”?") },
-            text = { Text("Site rules that send sites to this chain block them until you change the rule.") },
+            text = { Text("Site rules that send sites to this chain stop applying: those sites use the active chain again.") },
             confirmButton = {
                 TextButton(onClick = {
                     deleting = null

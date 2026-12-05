@@ -40,6 +40,8 @@ data class TunnelStatus(
     val exitName: String? = null,
     /** Warn only: traffic goes although the exit IP didn't pass (what's wrong with it). */
     val ipWarning: String? = null,
+    /** Site rules' other chains (null = none). */
+    val ruleChains: List<RuleChainStatus>? = null,
     /** Apps' traffic is held back: the exit IP hasn't passed the reputation check (yet). */
     val trafficBlocked: Boolean = true,
 ) {

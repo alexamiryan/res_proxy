@@ -149,3 +149,60 @@ func TestFront(t *testing.T) {
 		t.Fatalf("refused: reply %d", code)
 	}
 }
+
+// Rule chains: "<user>/<id>" dials chain id only; unknown ids are refused (never the default chain), failures stay
+// out of the default chain's LastError, and SetNamed(id, nil) closes its connections.
+func TestFrontNamed(t *testing.T) {
+	echo := echoServer(t)
+	f, err := Start("u", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	direct, err := chain.Build(chain.Spec{}, chain.Env{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.SetDialer(direct)
+	if code, _ := socksConnect(t, f.Port(), "u/work", "secret", echo); code != ReplyHop {
+		t.Fatalf("unknown rule chain: reply %#x", code)
+	}
+	if msg, _, _ := f.LastError(); msg != "" {
+		t.Fatalf("rule chain failure reached LastError: %q", msg)
+	}
+	f.SetNamed("work", errDialer{errors.New("vpn down")})
+	if code, _ := socksConnect(t, f.Port(), "u/work", "secret", echo); code != ReplyHop {
+		t.Fatalf("failing rule chain: reply %#x", code)
+	}
+	if msg, _, _ := f.LastError(); msg != "" {
+		t.Fatalf("rule chain failure reached LastError: %q", msg)
+	}
+	other, _ := chain.Build(chain.Spec{}, chain.Env{})
+	f.SetNamed("work", other)
+	code, c := socksConnect(t, f.Port(), "u/work", "secret", echo)
+	if code != 0 {
+		t.Fatalf("rule chain: reply %#x", code)
+	}
+	c.Write([]byte("hi"))
+	b := make([]byte, 2)
+	if _, err := io.ReadFull(c, b); err != nil || string(b) != "hi" {
+		t.Fatalf("echo %q %v", b, err)
+	}
+	if code, _ := socksConnect(t, f.Port(), "x/work", "secret", echo); code != 0xff {
+		t.Fatalf("wrong user accepted: %#x", code)
+	}
+	if got := f.Named(); len(got) != 1 || got[0] != "work" {
+		t.Fatalf("named %v", got)
+	}
+	f.SetNamed("work", nil)
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Read(b); err == nil {
+		t.Fatal("connection survived its chain's removal")
+	}
+	// The default chain still works.
+	if code, c2 := socksConnect(t, f.Port(), "u", "secret", echo); code != 0 {
+		t.Fatalf("default: %#x", code)
+	} else {
+		c2.Close()
+	}
+}

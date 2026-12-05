@@ -76,6 +76,14 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   built or whose gate is closed = refused. Rule traffic is counted in `rulesUp/Down`, subtracted from usage like tailnet
   bytes (rule-chain proxy traffic isn't attributed to a provider), kept out of `conns`/`connFails` and the default
   chain's `closeConns`, but counted in `socksAccepted` (engine-stall check). Rule edits don't rebuild the active chain.
+- Site rules (Android): `data/Rules.kt` (`rulePlan()`, `RuleMatcher`; shared vector `shared/test-vectors/rules.json`,
+  also run by Swift and by Go's matcher test) and `vpn/RuleRunner.kt` (the relays' `RuleRoute`; one gate and one
+  check proxy per rule chain, no rotation). Both relays (`LocalSocksServer`, proxy-only `LocalHttpProxy`) ask it after
+  tailnet / fake-IP / LAN and before the gate: BLOCK = reply 2 (HTTP 403), DIRECT = the app's own socket, a chain =
+  the engine's front with login `<user>/<id>` (`internal/front` named dialers, `ChainEngine.ruleChain` / `ruleStop`;
+  never the active chain). Rule bytes are counted apart (`rules.up/down`, out of usage, kept across rotations). While
+  any rule applies, UDP ASSOCIATE is refused (no target to match). Rule chains sharing the active VPN are rebuilt after
+  every active rebuild (`apply(activeRebuilt)`); the exit-node pref is the rule chains' while the active chain has none.
 - Plan (Dec 2026): iOS first in device-tested slices (one active chain + home redesign + warn-only; then exit nodes incl.
   Mullvad ones, DNS, per-hop latency; then rules, imports, widgets / Shortcuts / pause, copying chains over the tailnet;
   VPN → tailnet last, it needs a patched tailscale), then Android. Exit nodes: `internal/tailnet/exitnode_test.go`
