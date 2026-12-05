@@ -340,6 +340,7 @@ struct WelcomeCard: View {
 
 struct ConnectionCard: View {
     let status: TunnelStatus
+    @State private var showSpeed = false
     var body: some View {
         let st = status
         Card(spacing: 4) {
@@ -371,7 +372,12 @@ struct ConnectionCard: View {
                 if (st.chainName == nil || !proxy) && st.repairs == 0 { Spacer() }
             }
             .padding(.top, 6)
+            Button { showSpeed = true } label: {
+                Label("Speed test", systemImage: "speedometer").font(.subheadline.weight(.medium))
+            }
+            .padding(.top, 8)
         }
+        .sheet(isPresented: $showSpeed) { NavigationStack { SpeedTestView() } }
     }
 }
 

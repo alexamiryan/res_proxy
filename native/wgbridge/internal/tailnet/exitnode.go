@@ -177,3 +177,42 @@ func (n *Node) limitNetstack(send, recv int) bool {
 	}
 	return good
 }
+
+// PingExit measures the round trip to the exit node (ms): disco for Tailscale devices, ICMP for WireGuard-only ones
+// (Mullvad's), which don't speak disco.
+func (n *Node) PingExit(ctx context.Context) (int, error) {
+	id := n.ExitNodeID()
+	if id == "" {
+		return 0, errNoExit
+	}
+	lc, err := n.srv.LocalClient()
+	if err != nil {
+		return 0, err
+	}
+	st, err := lc.Status(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var ip netip.Addr
+	mullvad := false
+	for _, p := range st.Peer {
+		if string(p.ID) == id && len(p.TailscaleIPs) > 0 {
+			ip, mullvad = pickIP(p.TailscaleIPs), p.Location != nil
+		}
+	}
+	if !ip.IsValid() {
+		return 0, errors.New("the exit node isn't in the tailnet")
+	}
+	kind := tailcfg.PingDisco
+	if mullvad {
+		kind = tailcfg.PingICMP
+	}
+	r, err := lc.Ping(ctx, ip, kind)
+	if err != nil {
+		return 0, err
+	}
+	if r.Err != "" {
+		return 0, errors.New(r.Err)
+	}
+	return int(r.LatencySeconds*1000 + 0.5), nil
+}

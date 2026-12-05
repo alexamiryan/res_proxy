@@ -14,6 +14,7 @@ package main
 //	tailnetNetworkChanged    re-check interfaces and paths now (network switch)
 //	tailnetLog               the node's last log lines (diagnostics)
 //	tailnetExitNodes         {nodes: [ExitNode]} devices that can be the exit node (own devices, Mullvad's)
+//	tailnetPingExit          {ms} round trip to the exit node
 //	tailnetSetExit {id}      use that exit node ("" = none): this node's own pref, nothing in the tailnet changes
 //
 // No inbound: iOS apps rarely listen and are suspended in the background, so peers' connections to this device are
@@ -247,6 +248,19 @@ func init() {
 			return nil, errors.New("tailnet is not running")
 		}
 		return nil, n.SetExitNode(a.ID)
+	}
+	extraCmds["tailnetPingExit"] = func(st *state, req request) (map[string]any, error) {
+		n := currentNode()
+		if n == nil {
+			return nil, errors.New("tailnet is not running")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ms, err := n.PingExit(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ms": ms}, nil
 	}
 	extraCmds["tailnetLog"] = func(st *state, req request) (map[string]any, error) {
 		return map[string]any{"text": tsLog.text()}, nil

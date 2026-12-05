@@ -28,6 +28,8 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     public var vpnPingMs: Int?
     /// Round trip to the proxy gateway (through the VPN when chaining).
     public var proxyPingMs: Int?
+    /// Round trip to the tailnet exit node, when the chain starts with one.
+    public var exitPingMs: Int?
     /// Times the connection was found not to be working and was rebuilt automatically.
     public var repairs = 0
     /// Apps' traffic is held back: the exit IP hasn't passed the reputation check (yet).
@@ -67,6 +69,8 @@ public enum TunnelCommand: String, Codable, Sendable {
     case proxyOn
     /// The devices that can be the exit node (needs the tailnet running).
     case exitNodes
+    /// Latency, download and upload through the whole chain (uses up to ~35 MB of the exit's traffic).
+    case speedTest
 }
 
 public struct TunnelMessage: Codable, Sendable {
@@ -83,10 +87,26 @@ public struct TunnelReply: Codable, Sendable {
     public var text: String?
     /// exitNodes' answer (nil with `text` = why there is none).
     public var exitNodes: [TailnetExitNode]?
+    public var speed: SpeedResult?
     public init(status: TunnelStatus? = nil, pings: [String: Int]? = nil, tailnet: TailnetInfo? = nil, text: String? = nil,
-                exitNodes: [TailnetExitNode]? = nil) {
+                exitNodes: [TailnetExitNode]? = nil, speed: SpeedResult? = nil) {
         self.status = status; self.pings = pings; self.tailnet = tailnet; self.text = text; self.exitNodes = exitNodes
+        self.speed = speed
     }
+}
+
+/// A speed test through the chain (the bridge's speedTest).
+public struct SpeedResult: Codable, Equatable, Sendable {
+    public var latencyMs = 0
+    public var downMbps = 0.0
+    public var upMbps = 0.0
+    public var downBytes: Int64 = 0
+    public var upBytes: Int64 = 0
+    public var error: String?
+    /// When it ran (unix ms) and through which chain.
+    public var at: Int64 = 0
+    public var chainName = ""
+    public init() {}
 }
 
 /// Darwin notification names (no payload) between app and tunnel.

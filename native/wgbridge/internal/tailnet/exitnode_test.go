@@ -125,6 +125,9 @@ func TestExitNodeTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "exit route", func() bool { return a.ExitReady(ctx) })
+	if ms, err := a.PingExit(ctx); err != nil || ms < 0 {
+		t.Fatalf("ping exit: %d %v", ms, err)
+	}
 	a.refresh()
 	if st := a.Status(); st.ExitNode != exits[0].ID || !st.ExitReady {
 		t.Fatalf("status: exit %q ready %v", st.ExitNode, st.ExitReady)

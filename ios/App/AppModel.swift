@@ -56,6 +56,8 @@ final class AppModel: ObservableObject {
     /// Devices that can be the exit node (from the running tunnel, else the last list) and why the list may be old.
     @Published var exitNodes: [TailnetExitNode] = []
     @Published var exitNodesNote: String?
+    /// The last speed test (this run of the app only).
+    @Published var speed: SpeedResult?
 
     private var manager: NETunnelProviderManager?
     private var poller: Task<Void, Never>?
@@ -113,7 +115,7 @@ final class AppModel: ObservableObject {
         var st = TunnelStatus(phase: .CONNECTED)
         st.exitIp = "78.242.143.169"; st.trafficBlocked = false; st.chainName = "Mullvad Sofia · bg-sof-wg-003"
         st.downBps = 182_000; st.upBps = 12_400; st.sessionDown = 48_300_000; st.sessionUp = 3_100_000
-        st.vpnPingMs = 41; st.proxyPingMs = 118; st.repairs = 1
+        st.vpnPingMs = 41; st.proxyPingMs = 118; st.exitPingMs = 23; st.repairs = 1
         st.chainId = settings.chains[0].id; st.hops = ["VPN", "PROXY"]
         var geo = SourceResult(source: .IP_API, ok: true)
         geo.country = "France"; geo.countryCode = "FR"; geo.region = "Île-de-France"; geo.city = "Paris"
@@ -328,6 +330,19 @@ final class AppModel: ObservableObject {
                 : nil
         }
         exitNodes = store.exitNodes()
+    }
+
+    func runSpeedTest() async {
+        if demo {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            var r = SpeedResult(); r.latencyMs = 142; r.downMbps = 38.4; r.upMbps = 11.2; r.downBytes = 25 << 20; r.upBytes = 10 << 20
+            r.at = nowMs(); r.chainName = settings.chain.name
+            speed = r
+            return
+        }
+        if let r = await send(TunnelMessage(.speedTest)) {
+            if let sp = r.speed { speed = sp } else { var e = SpeedResult(); e.error = r.text ?? "Not connected"; speed = e }
+        }
     }
 
     /// Sets (or removes) the active chain's exit node. It always goes first; a VPN can't follow it yet.

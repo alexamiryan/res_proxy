@@ -187,6 +187,9 @@ struct RouteCard: View {
                         }
                     }
                     Spacer()
+                    if let ms = latency(h.kind) {
+                        Text(verbatim: "\(ms) ms").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
                 }
                 .contentShape(Rectangle())
@@ -199,6 +202,17 @@ struct RouteCard: View {
             .accessibilityLabel("Remove \(kindLabel(h.kind))")
         }
         .padding(.vertical, 2)
+    }
+
+    /// The hop's round trip, while this chain runs (the proxy's is measured through the hops before it).
+    private func latency(_ k: HopKind) -> Int? {
+        let st = model.status
+        guard model.isActive, st.phase == .CONNECTED, st.chainId == chain.id else { return nil }
+        switch k {
+        case .EXIT: return st.exitPingMs
+        case .VPN: return st.vpnPingMs
+        case .PROXY: return st.proxyPingMs
+        }
     }
 
     /// A hop whose VPN is gone (removed elsewhere, e.g. by a backup import): the tunnel refuses it, tap to choose.

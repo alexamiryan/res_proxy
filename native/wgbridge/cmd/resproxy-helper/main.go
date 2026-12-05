@@ -257,6 +257,14 @@ func (s *server) dispatch(req request) (map[string]any, error) {
 			return nil, withCode("net", err)
 		}
 		return map[string]any{"status": status, "body": body}, nil
+	case "speedTest":
+		var a speedArgs
+		json.Unmarshal(req.Raw, &a)
+		r := st.speedTest(a)
+		b, _ := json.Marshal(r)
+		out := map[string]any{}
+		json.Unmarshal(b, &out)
+		return out, nil
 	case "lookup":
 		var a struct {
 			Name string `json:"name"`

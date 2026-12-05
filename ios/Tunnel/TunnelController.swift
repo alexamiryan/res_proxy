@@ -975,6 +975,7 @@ final class TunnelController {
         var deadExitProbes = 0
         var lastProbe = Date()
         var lastPing = Date.distantPast
+        var lastExitPing = Date.distantPast
         var seenOk = 0, seenFail = 0
         var failingSince: Date?
         var failsInStreak = 0
@@ -1073,6 +1074,11 @@ final class TunnelController {
                 }
             }
             if let rtt = st["rttMs"] as? Double { update { $0.proxyPingMs = Int(rtt) } }
+            if upstreamUp, store.settings().chain.hop(.EXIT) != nil, now.timeIntervalSince(lastExitPing) > 10 {
+                lastExitPing = now
+                let ms = (try? await Bridge.call("tailnetPingExit"))?["ms"] as? Int
+                update { $0.exitPingMs = ms }
+            }
             if now.timeIntervalSince(summaryAt) > 15 * 60 {
                 summaryAt = now
                 log.info("health: relay ok \(ok) failed \(failed), open \(st["socksOpen"] as? Int ?? 0)" + (chainParsed != nil ? "; VPN handshakes \(handshakes)" : ""))
@@ -1479,6 +1485,16 @@ final class TunnelController {
         case .proxyOn:
             store.updateSettings(notify: false) { $0.wasConnected = true }
             await connect()
+        case .speedTest:
+            guard upstreamUp else { return TunnelReply(status: status, text: "Not connected") }
+            log.info("speed test through “\(store.settings().chain.name)”")
+            var r = SpeedResult()
+            if let out = try? await Bridge.call("speedTest"),
+               let data = try? JSONSerialization.data(withJSONObject: out),
+               let decoded = try? JSONDecoder().decode(SpeedResult.self, from: data) { r = decoded } else { r.error = "The speed test didn't run" }
+            r.at = nowMs(); r.chainName = store.settings().chain.name
+            log.info("speed test: \(r.latencyMs) ms, ↓ \(String(format: "%.1f", r.downMbps)) ↑ \(String(format: "%.1f", r.upMbps)) Mbit/s" + (r.error.map { "; \($0)" } ?? ""))
+            return TunnelReply(status: status, speed: r)
         case .exitNodes:
             let (nodes, why) = await tailnet.exitNodes()
             return TunnelReply(status: status, tailnet: tailnet.info, text: why, exitNodes: nodes)
