@@ -13,6 +13,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.resproxy.data.AccountRepository
 import dev.resproxy.data.AppSettings
+import dev.resproxy.data.HopKind
+import dev.resproxy.data.chain
 import dev.resproxy.data.normalizeChains
 import dev.resproxy.data.reconcile
 import dev.resproxy.data.BackupPayload
@@ -210,6 +212,8 @@ class AppContainer(context: Context) {
     /** Connection spec for the selected provider and proxy type, or null when that isn't set up. */
     suspend fun connectionProfile(sessionId: String? = null): Profile? {
         val s = settings.current()
+        val c = s.chain
+        if (c.hop(HopKind.PROXY) == null) return Profile.chainOnly(c, s)
         val account = accounts.get(s.provider)?.takeIf { it.ready(s.proxyType) } ?: return null
         return Profile.from(account, s, sessionId ?: s.sessionId)
     }

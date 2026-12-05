@@ -32,14 +32,12 @@ var (
 // nodeExit dials through whichever tailnet node runs now (it restarts on its own).
 type nodeExit struct{}
 
-func (nodeExit) DialExit(ctx context.Context, node, network, addr string) (net.Conn, error) {
-	tsMu.Lock()
-	n := tsNode
-	tsMu.Unlock()
+func (nodeExit) DialExit(ctx context.Context, exitNode, network, addr string) (net.Conn, error) {
+	n := node()
 	if n == nil {
 		return nil, chain.WithCode("exit", errors.New("the tailnet isn't running"))
 	}
-	c, err := n.DialExit(ctx, node, network, addr)
+	c, err := n.DialExit(ctx, exitNode, network, addr)
 	if err != nil {
 		return nil, chain.WithCode("exit", err)
 	}

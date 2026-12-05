@@ -92,6 +92,11 @@ class TailnetController(
 
     private val lock = Mutex()
     private var job: Job? = null
+    /**
+     * The exit node the service wants (an EXIT hop of the chain it runs; "" = none). Only this node's own setting: re-applied
+     * whenever the node (re)starts, cleared when the service tears down or runs without an exit node.
+     */
+    @Volatile private var desiredExit = ""
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var enabled = false
 
@@ -194,9 +199,38 @@ class TailnetController(
             settleJob?.cancel()
             settleJob = job?.let { j -> CoroutineScope(j).launch { delay(SETTLE_MS); startingMarker.delete() } }
             DiagLog.log("tailnet: started as $host (" + (spec.s.controlUrl.trim().ifEmpty { "Tailscale" }) + ")")
+            // The pref lives in the node's state: a node that ran with an exit node before keeps it unless told otherwise.
+            Tailnet.setExitNode(desiredExit)?.let { DiagLog.log("tailnet: exit node ${desiredExit.ifEmpty { "none" }}: $it") }
             _ui.update { it.copy(running = true, error = null) }
         }
     }
+
+    /**
+     * Makes [id] this node's exit node ("" = none), now if the node runs and again whenever it restarts. Returns an error
+     * message when the node runs and refused it.
+     */
+    suspend fun useExit(id: String): String? = lock.withLock {
+        val changed = id != desiredExit
+        desiredExit = id
+        if (!Tailnet.running) return@withLock null
+        val err = Tailnet.setExitNode(id)
+        if (changed || err != null) DiagLog.log("tailnet: exit node " + id.ifEmpty { "none" } + (err?.let { ": $it" } ?: ""))
+        err
+    }
+
+    /** Waits up to [timeoutMs] for internet traffic to go through exit node [id]; false when it doesn't. */
+    suspend fun waitExit(id: String, timeoutMs: Long = EXIT_WAIT_MS): Boolean {
+        val until = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < until) {
+            if (desiredExit != id) return false
+            if (Tailnet.running && Tailnet.exitReady()) return true
+            delay(500)
+        }
+        return false
+    }
+
+    /** Exit nodes this node can use (throws with the reason). */
+    fun exitNodes() = Tailnet.exitNodes()
 
     private fun stopLocked() {
         settleJob?.cancel()
@@ -299,6 +333,7 @@ class TailnetController(
         private const val SUMMARY_MS = 15 * 60_000L
         /** A node that ran this long without taking the app down is considered fine. */
         private const val SETTLE_MS = 60_000L
+        private const val EXIT_WAIT_MS = 25_000L
         private val TUN_ADDRESSES = setOf(HevConfig.TUN_V4, HevConfig.TUN_V6)
 
         /** `resproxy-<model>`, plus the Android user on secondary users, so every profile is its own device. */

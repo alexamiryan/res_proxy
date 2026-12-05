@@ -36,6 +36,10 @@ data class TunnelStatus(
     val proxyPingMs: Long? = null,
     /** Times the connection was found not to be working and was rebuilt automatically. */
     val repairs: Int = 0,
+    /** The tailnet exit node the chain starts with (its name), if any. */
+    val exitName: String? = null,
+    /** Warn only: traffic goes although the exit IP didn't pass (what's wrong with it). */
+    val ipWarning: String? = null,
     /** Apps' traffic is held back: the exit IP hasn't passed the reputation check (yet). */
     val trafficBlocked: Boolean = true,
 ) {

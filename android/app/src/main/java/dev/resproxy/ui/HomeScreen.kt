@@ -58,6 +58,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.resproxy.container
 import dev.resproxy.data.VpnExit
+import dev.resproxy.data.HopKind
+import dev.resproxy.data.chain
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.text.style.TextAlign
@@ -100,7 +103,8 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
     /** A change of a kept IP waiting for its two confirmations: (description, action). */
     var confirming by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     val proxyType = settings?.proxyType ?: ProxyType.RESIDENTIAL
-    val ready = account?.ready(proxyType) == true
+    val hasProxy = settings?.chain?.hop(HopKind.PROXY) != null
+    val ready = !hasProxy || account?.ready(proxyType) == true
 
     /** Runs [action] right away, or after two confirmations when it changes a kept IP of a running tunnel. */
     fun guarded(what: String, action: () -> Unit) {
@@ -151,12 +155,19 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
             }
             Spacer(Modifier.height(20.dp))
 
-            if (loadedAccounts?.isEmpty() == true) {
+            if (loadedAccounts?.isEmpty() == true && hasProxy) {
                 WelcomeCard(onAccount)
+                TextButton(onClick = {
+                    scope.launch { c.settings.update { it.editChain(it.chain.id) { ch -> ch.copy(hops = ch.hops.filter { h -> h.hopKind != HopKind.PROXY }) } } }
+                }) { Text("Use a VPN or tailnet exit node without a proxy") }
                 return@Column
             }
             settings?.let { s ->
-                ProxyCard(s, accounts, balances, onPickProduct = { pickingProduct = true }, onPickIp = { pickingIp = true })
+                ChainStrip(s) { ch -> guarded("Switch to the chain “${ch.name}”") { scope.launch { c.settings.update { it.copy(activeChain = ch.id) } } } }
+                Spacer(Modifier.height(8.dp))
+                RouteCard(s, status, vpnProfiles, relays, onPickVpn = { pickingVpn = true }, onPickProxy = { pickingProduct = true })
+                Spacer(Modifier.height(12.dp))
+                if (hasProxy) ProxyCard(s, accounts, balances, onPickProduct = { pickingProduct = true }, onPickIp = { pickingIp = true })
                 if (pickingProduct) ProductPickerDialog(s, accounts, balances, onDismiss = { pickingProduct = false }) { p, t ->
                     pickingProduct = false
                     if (p == s.provider && t == s.proxyType) return@ProductPickerDialog
@@ -201,7 +212,8 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
                 }
                 val freeText = catalog.source == CatalogSource.BUILT_IN
                 // Geonode targets states in every country; IPRoyal only in the US (built-in list).
-                if (proxyType == ProxyType.RESIDENTIAL) {
+                if (!hasProxy) Unit
+                else if (proxyType == ProxyType.RESIDENTIAL) {
                     LocationCard(s.location, catalog, hint, freeTextCities = freeText,
                         freeTextStates = freeText && provider == Provider.GEONODE, onChange = ::setLocation)
                     Spacer(Modifier.height(12.dp))
@@ -209,22 +221,21 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
                     Text(hint.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(12.dp))
                 }
-                Card(Modifier.fillMaxWidth()) {
+                if (s.chainEnabled) Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                        PickerRow("VPN before proxy", vpnLabel(s, vpnProfiles, relays)) { pickingVpn = true }
                         val device = mullvadAccount?.device?.name?.takeIf { it.isNotBlank() }
                         val mullvadLine = when {
                             device != null -> "Mullvad device: $device"
                             mullvadAccount?.signedOut == true -> "Signed out of Mullvad — log in in Settings → VPN"
                             else -> null
                         }
-                        if (s.chainEnabled && VpnExit.parse(s.vpnExit) is VpnExit.Mullvad && mullvadLine != null) {
+                        if (VpnExit.parse(s.vpnExit) is VpnExit.Mullvad && mullvadLine != null) {
                             Text(mullvadLine, style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 8.dp))
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 8.dp))
                         }
                     }
                 }
-                Spacer(Modifier.height(12.dp))
+                if (s.chainEnabled) Spacer(Modifier.height(12.dp))
                 TailnetCard(s.tailnet, onOpen = onTailnetSettings)
                 if (pickingVpn) VpnPickerDialog(
                     s,
@@ -249,7 +260,7 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     FilledTonalButton(
                         onClick = { guarded("Get a new IP") { TunnelController.rotate(ctx) } },
-                        enabled = status.phase == Phase.CONNECTED || status.phase == Phase.PROXY_DOWN,
+                        enabled = hasProxy && (status.phase == Phase.CONNECTED || status.phase == Phase.PROXY_DOWN),
                         modifier = Modifier.weight(1f),
                     ) { Icon(Icons.Default.Shuffle, null); Spacer(Modifier.width(8.dp)); Text("New IP") }
                     FilledTonalButton(
@@ -392,6 +403,12 @@ private fun ConnectionCard(s: TunnelStatus) {
                 val net = listOfNotNull(g.isp, g.asn, g.connectionType).joinToString(" · ")
                 if (net.isNotEmpty()) Text(net, style = MaterialTheme.typography.bodySmall)
             }
+            s.ipWarning?.let {
+                Text("$it — traffic goes anyway (warn only)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            s.exitName?.let {
+                Text("Through exit node: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            }
             s.chainName?.let {
                 Text("Through VPN: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
             }
@@ -404,7 +421,7 @@ private fun ConnectionCard(s: TunnelStatus) {
             Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 if (s.chainName != null) Stat("Ping to VPN", s.vpnPingMs?.let { "$it ms" } ?: "—")
-                Stat(if (s.chainName != null) "Ping to proxy (via VPN)" else "Ping to proxy", s.proxyPingMs?.let { "$it ms" } ?: "—")
+                if (s.proxyPingMs != null || s.exitName == null) Stat(if (s.chainName != null) "Ping to proxy (via VPN)" else "Ping to proxy", s.proxyPingMs?.let { "$it ms" } ?: "—")
                 if (s.repairs > 0) Stat("Auto-repairs", s.repairs.toString())
             }
         }

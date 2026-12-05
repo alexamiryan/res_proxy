@@ -58,6 +58,14 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   nodes via `TunnelCommand.exitNodes` (cached in `exit-nodes.json`); Mullvad ones are those with a `Location`. Only this
   node's own pref changes, nothing in the tailnet. Not on a device yet; UDP and a big upload through it untested. Data usage counts toward the current proxy hop's provider (none without a
   proxy); changing `badIpAction` while connected re-checks the current IP.
+- Android (Dec 2026): the service runs the active chain through the Go engine (`ChainEngine`): `connectionProfile()` gives
+  a `Profile.chainOnly` (`proxy = false`, routing settings only) when the chain has no PROXY hop; `reloadChain()` reads the
+  chain's EXIT hop, DNS (`AppSettings.dnsAddresses`) and warn-only, and owns the node's exit-node pref through
+  `TailnetController.useExit` / `waitExit` (25 s; re-applied when the node restarts; cleared by chains without one,
+  tailnet-only and stop). An EXIT hop with the tailnet off or not reachable is a broken chain (`chainBroken`, never
+  direct). Warn only opens the gate with `ipWarning`; changing it re-checks (`Keys.check`). No proxy: New IP explains,
+  usage isn't counted for a provider. UI: `ui/ChainSection.kt` (chips + ⋮ menu, route card with hop rows / Add a hop /
+  Block or Warn only, `ExitNodePickerDialog`); proxy, location and IP cards show only when the chain has a proxy.
 - Site rules (iOS): `AppSettings.rulePlan()` (ResProxyCore `Chains.swift`, tested) decides the table and which other
   chains to build (one WireGuard tunnel and one exit node at a time: share the active chain's or bring the only one;
   others are refused, never rerouted). `Tunnel/RuleRunner.swift` sends `rules`, builds each chain with `ruleChain`

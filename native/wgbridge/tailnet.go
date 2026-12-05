@@ -10,12 +10,14 @@ static void rp_ts_log(const char* s) { __android_log_write(ANDROID_LOG_DEBUG, "R
 import "C"
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"resproxy/wgbridge/internal/tailnet"
@@ -182,4 +184,71 @@ func Java_dev_resproxy_net_Tailnet_nativeNetworkChanged(env *C.JNIEnv, cls C.jcl
 	if n := node(); n != nil {
 		n.NetworkChanged()
 	}
+}
+
+// Exit nodes (shared/FORMAT.md → Chains, EXIT hops): the list, this node's own exit-node setting (nothing in the
+// tailnet changes), whether the route is up, and the round trip. The service owns the setting.
+
+// nativeExitNodes: JSON {nodes: [...]} or {error}.
+//
+//export Java_dev_resproxy_net_Tailnet_nativeExitNodes
+func Java_dev_resproxy_net_Tailnet_nativeExitNodes(env *C.JNIEnv, cls C.jclass) C.jstring {
+	n := node()
+	if n == nil {
+		return jStr(env, `{"error":"The tailnet isn't running"}`)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	list, err := n.ExitNodes(ctx)
+	if err != nil {
+		b, _ := json.Marshal(map[string]string{"error": err.Error()})
+		return jStr(env, string(b))
+	}
+	b, _ := json.Marshal(map[string]any{"nodes": list})
+	return jStr(env, string(b))
+}
+
+// nativeSetExitNode sets the node's exit node ("" = none); returns the error text or "".
+//
+//export Java_dev_resproxy_net_Tailnet_nativeSetExitNode
+func Java_dev_resproxy_net_Tailnet_nativeSetExitNode(env *C.JNIEnv, cls C.jclass, id C.jstring) C.jstring {
+	n := node()
+	if n == nil {
+		return jStr(env, "The tailnet isn't running")
+	}
+	if err := n.SetExitNode(goStr(env, id)); err != nil {
+		return jStr(env, err.Error())
+	}
+	return jStr(env, "")
+}
+
+//export Java_dev_resproxy_net_Tailnet_nativeExitReady
+func Java_dev_resproxy_net_Tailnet_nativeExitReady(env *C.JNIEnv, cls C.jclass) C.jboolean {
+	n := node()
+	if n == nil {
+		return C.JNI_FALSE
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if n.ExitReady(ctx) {
+		return C.JNI_TRUE
+	}
+	return C.JNI_FALSE
+}
+
+// nativePingExit: the round trip to the exit node in ms, -1 = none.
+//
+//export Java_dev_resproxy_net_Tailnet_nativePingExit
+func Java_dev_resproxy_net_Tailnet_nativePingExit(env *C.JNIEnv, cls C.jclass) C.jint {
+	n := node()
+	if n == nil {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ms, err := n.PingExit(ctx)
+	if err != nil {
+		return -1
+	}
+	return C.jint(ms)
 }

@@ -47,7 +47,32 @@ data class DnsServer(
     val id: String = chainId(),
     val name: String = "",
     val address: String = "",
-)
+) {
+    enum class Kind { DOH, DOT, TCP }
+
+    val kind: Kind? get() = kind(address)
+
+    companion object {
+        /** What an address is, null if none of them (a bare hostname would need DNS itself). */
+        fun kind(a: String): Kind? {
+            if (a.startsWith("https://") && a.length > 8) return Kind.DOH
+            if (a.startsWith("tls://")) {
+                val host = a.removePrefix("tls://").split('/').first()
+                return if (host.isEmpty() || host.contains(' ')) null else Kind.DOT
+            }
+            return if (isIpServer(a)) Kind.TCP else null
+        }
+
+        fun isIpServer(s: String): Boolean {
+            var host = s
+            if (s.startsWith("[") && s.contains(']')) host = s.substring(1, s.indexOf(']'))
+            else if (s.count { it == ':' } == 1) host = s.substringBefore(':')
+            val v4 = host.split('.')
+            if (v4.size == 4 && v4.all { it.toIntOrNull()?.let { n -> n in 0..255 && it.isNotEmpty() && it.all(Char::isDigit) } == true }) return true
+            return host.contains(':') && host.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' || it == ':' || it == '.' }
+        }
+    }
+}
 
 @Serializable
 data class Chain(
@@ -105,6 +130,16 @@ fun chainId(): String = (1..8).map { "abcdefghijklmnopqrstuvwxyz0123456789"[rng.
 
 /** The chain in use ([AppSettings.activeChain], else the first). */
 val AppSettings.chain: Chain get() = chains.firstOrNull { it.id == activeChain } ?: chains.firstOrNull() ?: legacyChain()
+
+/** The DNS addresses the engine gets for [c] (empty = automatic: the last hop resolves). */
+fun AppSettings.dnsAddresses(c: Chain): List<String> {
+    val d = if (c.dns.mode == "DEFAULT") dns else c.dns
+    if (d.mode != "CUSTOM") return emptyList()
+    return d.servers.mapNotNull { e ->
+        val saved = dnsServers.firstOrNull { it.id == e }
+        if (saved != null) saved.address.takeIf { saved.kind != null } else e.takeIf { DnsServer.kind(it) != null }
+    }
+}
 
 /** The chain the legacy fields describe: VPN (when chained) then the proxy. */
 fun AppSettings.legacyChain(): Chain {

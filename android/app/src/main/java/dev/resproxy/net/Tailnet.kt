@@ -38,10 +38,36 @@ data class TailnetStatus(
     val error: String = "",
     val inboundConns: Long = 0,
     val outboundConns: Long = 0,
+    /** The exit node this node uses ("" = none) and whether internet traffic would go through it now. */
+    val exitNode: String = "",
+    val exitReady: Boolean = false,
 ) {
     val running: Boolean get() = state == "Running"
     val needsLogin: Boolean get() = state == "NeedsLogin" || state == "NeedsMachineAuth"
 }
+
+/** A device that can be the exit node (an EXIT hop): own devices, or Mullvad's with the tailnet's Mullvad add-on. */
+@Serializable
+data class TailnetExitNode(
+    val id: String = "",
+    val name: String = "",
+    val dnsName: String = "",
+    val online: Boolean = false,
+    val os: String = "",
+    val selected: Boolean = false,
+    val mullvad: Boolean = false,
+    val country: String = "",
+    val countryCode: String = "",
+    val city: String = "",
+    val cityCode: String = "",
+    val priority: Int = 0,
+) {
+    val label: String get() = if (mullvad) listOf(city, country).filter { it.isNotEmpty() }.joinToString(", ").ifEmpty { name }
+        else dnsName.substringBefore('.').ifEmpty { name }
+}
+
+@Serializable
+private data class ExitNodeList(val nodes: List<TailnetExitNode> = emptyList(), val error: String = "")
 
 @Serializable
 data class TailnetPeer(
@@ -108,6 +134,26 @@ object Tailnet : TailnetRoute {
     }
 
     override fun matches(host: String): Boolean = running && nativeIsTailnetHost(host)
+
+    /** Devices that can be the exit node; throws with the reason when there's no list. */
+    fun exitNodes(): List<TailnetExitNode> {
+        if (!available || !running) throw IOException("The tailnet isn't running")
+        val r = json.decodeFromString(ExitNodeList.serializer(), nativeExitNodes())
+        if (r.error.isNotEmpty()) throw IOException(r.error)
+        return r.nodes
+    }
+
+    /** Sets this node's exit node ("" = none); only this node's own setting. Returns an error message or null. */
+    fun setExitNode(id: String): String? {
+        if (!available || !running) return "The tailnet isn't running"
+        return nativeSetExitNode(id).ifEmpty { null }
+    }
+
+    /** Internet traffic would go through the exit node now. */
+    fun exitReady(): Boolean = available && running && nativeExitReady()
+
+    /** Round trip to the exit node (ms), or null. */
+    fun pingExit(): Long? = if (available && running) nativePingExit().takeIf { it >= 0 }?.toLong() else null
 
     /** For DNS: a tailnet name's IPs (empty: no such device), or null when [name] isn't a tailnet name. */
     fun lookup(name: String): List<InetAddress>? {
@@ -197,4 +243,8 @@ object Tailnet : TailnetRoute {
     @JvmStatic private external fun nativeLookup(name: String): String
     @JvmStatic private external fun nativeSetInterfaces(spec: String)
     @JvmStatic private external fun nativeNetworkChanged()
+    @JvmStatic private external fun nativeExitNodes(): String
+    @JvmStatic private external fun nativeSetExitNode(id: String): String
+    @JvmStatic private external fun nativeExitReady(): Boolean
+    @JvmStatic private external fun nativePingExit(): Int
 }

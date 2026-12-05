@@ -1,0 +1,292 @@
+package dev.resproxy.ui
+
+// Home's chains (shared/FORMAT.md → Chains), as on iOS (ios/App/ChainViews.swift): the saved chains as chips (switch,
+// new, rename, duplicate, delete) and the active chain's route, Phone → hops → Internet, each hop editable and
+// removable, with what a bad IP does. Hops edited through the legacy pickers (proxy, location, VPN) reach the active
+// chain through SettingsRepository's reconcile.
+
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import dev.resproxy.container
+import dev.resproxy.data.AppSettings
+import dev.resproxy.data.Chain
+import dev.resproxy.data.Hop
+import dev.resproxy.data.HopKind
+import dev.resproxy.net.MullvadRelay
+import dev.resproxy.data.ProxyType
+import dev.resproxy.data.VpnProfile
+import dev.resproxy.data.chain
+import dev.resproxy.net.TailnetExitNode
+import dev.resproxy.vpn.TunnelStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Saved chains: tap to switch (through [onSwitch], which may ask first when the IP is kept), ⋮ for the rest. */
+@Composable
+fun ChainStrip(s: AppSettings, onSwitch: (Chain) -> Unit) {
+    val c = LocalContext.current.container
+    val scope = rememberCoroutineScope()
+    var menu by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf<Chain?>(null) }
+    var deleting by remember { mutableStateOf<Chain?>(null) }
+    val active = s.chain
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            s.chains.forEach { ch ->
+                FilterChip(selected = ch.id == active.id, onClick = { if (ch.id != active.id) onSwitch(ch) },
+                    label = { Text(ch.name.ifEmpty { "Unnamed" }) })
+            }
+        }
+        Column {
+            IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Chains") }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text("New chain") }, onClick = {
+                    menu = false
+                    scope.launch { c.settings.update { it.addChain(null) } }
+                })
+                DropdownMenuItem(text = { Text("Duplicate “${active.name}”") }, onClick = {
+                    menu = false
+                    scope.launch { c.settings.update { it.addChain(active.id) } }
+                })
+                DropdownMenuItem(text = { Text("Rename…") }, onClick = { menu = false; renaming = active })
+                if (s.chains.size > 1) DropdownMenuItem(text = { Text("Delete…") }, onClick = { menu = false; deleting = active })
+            }
+        }
+    }
+    renaming?.let { ch ->
+        var name by remember(ch.id) { mutableStateOf(ch.name) }
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text("Rename chain") },
+            text = { OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name") }) },
+            confirmButton = {
+                TextButton(enabled = name.isNotBlank(), onClick = {
+                    renaming = null
+                    scope.launch { c.settings.update { it.editChain(ch.id) { x -> x.copy(name = name.trim()) } } }
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } },
+        )
+    }
+    deleting?.let { ch ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("Delete “${ch.name}”?") },
+            text = { Text("Site rules that send sites to this chain block them until you change the rule.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleting = null
+                    scope.launch { c.settings.update { it.deleteChain(ch.id) } }
+                }) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+/**
+ * The active chain's route: Phone → hops → Internet. Tapping a hop opens its picker ([onPickVpn], [onPickProxy]; exit
+ * nodes here), × removes it, "Add a hop" offers the kinds that fit.
+ */
+@Composable
+fun RouteCard(
+    s: AppSettings,
+    status: TunnelStatus,
+    profiles: List<VpnProfile>,
+    relays: List<MullvadRelay>,
+    onPickVpn: () -> Unit,
+    onPickProxy: () -> Unit,
+) {
+    val c = LocalContext.current.container
+    val scope = rememberCoroutineScope()
+    val chain = s.chain
+    var adding by remember { mutableStateOf(false) }
+    var pickingExit by remember { mutableStateOf(false) }
+
+    fun edit(f: (Chain) -> Chain) = scope.launch { c.settings.update { it.editChain(it.chain.id, f) } }
+    fun remove(k: HopKind) = edit { ch -> ch.copy(hops = ch.hops.filter { it.hopKind != k }) }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+            Text("Route", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 8.dp))
+            Text("Phone", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(vertical = 4.dp))
+            chain.hops.forEach { h ->
+                when (h.hopKind) {
+                    HopKind.EXIT -> HopRow("↓ Exit node", h.exitNodeName.ifEmpty { h.exitNode },
+                        missing = !s.tailnet.enabled, onClick = { pickingExit = true }, onRemove = { remove(HopKind.EXIT) })
+                    HopKind.VPN -> {
+                        val label = vpnLabel(s, profiles, relays)
+                        HopRow("↓ VPN", label, missing = label == "Removed profile", onClick = onPickVpn, onRemove = { remove(HopKind.VPN) })
+                    }
+                    HopKind.PROXY -> {
+                        val place = if (h.proxyType == ProxyType.RESIDENTIAL) " · " + h.location.label else ""
+                        HopRow("↓ Proxy", productLabel(h.provider, h.proxyType) + place, missing = false, onClick = onPickProxy,
+                            onRemove = { remove(HopKind.PROXY) })
+                    }
+                    null -> Unit
+                }
+            }
+            Text(if (chain.hops.isEmpty()) "↓ Internet (direct, this phone's own IP)" else "↓ Internet",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(vertical = 4.dp))
+            val kinds = addable(chain)
+            if (kinds.isNotEmpty()) Column {
+                TextButton(onClick = { adding = true }) { Icon(Icons.Default.Add, null); Text(" Add a hop") }
+                DropdownMenu(expanded = adding, onDismissRequest = { adding = false }) {
+                    kinds.forEach { k ->
+                        DropdownMenuItem(text = { Text(hopKindLabel(k)) }, onClick = {
+                            adding = false
+                            when (k) {
+                                HopKind.EXIT -> pickingExit = true
+                                HopKind.VPN -> onPickVpn()
+                                HopKind.PROXY -> edit { ch -> ch.copy(hops = ch.hops + Hop.proxy(s.provider, s.proxyType, s.proxyId, s.location)) }
+                            }
+                        })
+                    }
+                }
+            }
+            if (chain.hops.lastOrNull()?.hopKind == HopKind.PROXY) {
+                Text("If the IP fails the check", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 4.dp))
+                Choice(listOf("BLOCK", "WARN"), chain.badIpAction.ifEmpty { "BLOCK" },
+                    label = { if (it == "WARN") "Warn only" else "Block traffic" }) { a -> edit { it.copy(badIpAction = a) } }
+            } else {
+                Text("Nothing here can change this exit's IP, so a bad IP only shows a warning.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 8.dp))
+            }
+            if (chain.hop(HopKind.EXIT) != null && !s.tailnet.enabled) {
+                Text("Turn the tailnet on (Settings → Tailnet) to use an exit node.", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 8.dp))
+            }
+        }
+    }
+    if (pickingExit) ExitNodePickerDialog(chain.hop(HopKind.EXIT)?.exitNode.orEmpty(), onDismiss = { pickingExit = false }) { n ->
+        pickingExit = false
+        // VPN + exit node isn't supported yet: an exit node replaces the VPN hop.
+        edit { ch -> ch.copy(hops = listOf(Hop.exit(n.id, n.label)) + ch.hops.filter { it.hopKind != HopKind.EXIT && it.hopKind != HopKind.VPN }) }
+    }
+}
+
+@Composable
+private fun HopRow(title: String, value: String, missing: Boolean, onClick: () -> Unit, onRemove: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            PickerRow(title, value, onClick = onClick)
+        }
+        IconButton(onClick = onRemove) {
+            Icon(Icons.Default.Close, "Remove", tint = if (missing) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+private fun hopKindLabel(k: HopKind) = when (k) {
+    HopKind.EXIT -> "Tailnet exit node"
+    HopKind.VPN -> "VPN"
+    HopKind.PROXY -> "Proxy"
+}
+
+/** Kinds that can be added: each once, exit node and VPN not together (not supported yet). */
+private fun addable(c: Chain): List<HopKind> = HopKind.entries.filter { k ->
+    c.hop(k) == null && when (k) {
+        HopKind.EXIT -> c.hop(HopKind.VPN) == null
+        HopKind.VPN -> c.hop(HopKind.EXIT) == null
+        HopKind.PROXY -> true
+    }
+}
+
+/** Devices this node can use as its exit node: own devices, then Mullvad's by country. */
+@Composable
+fun ExitNodePickerDialog(selected: String, onDismiss: () -> Unit, onPick: (TailnetExitNode) -> Unit) {
+    val c = LocalContext.current.container
+    var nodes by remember { mutableStateOf<List<TailnetExitNode>?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { runCatching { c.tailnet.exitNodes() } }
+            .onSuccess { nodes = it }
+            .onFailure { error = (it.message ?: "Couldn't list exit nodes") + if (!c.tailnet.ui.value.running) ". Turn the tailnet on in Settings → Tailnet." else "" }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Exit node") },
+        text = {
+            val list = nodes
+            when {
+                error != null -> Text(error.orEmpty())
+                list == null -> CircularProgressIndicator()
+                list.isEmpty() -> Text("No device in your tailnet offers itself as an exit node.")
+                else -> LazyColumn {
+                    val own = list.filter { !it.mullvad }
+                    val mullvad = list.filter { it.mullvad }.sortedWith(compareBy({ it.country }, { it.city }, { -it.priority }))
+                    if (own.isNotEmpty()) item { GroupLabel("Your devices") }
+                    items(own, key = { it.id }) { n ->
+                        PickRow(n.label, if (n.online) n.os.ifEmpty { null } else "Offline", selected = n.id == selected) { onPick(n) }
+                    }
+                    mullvad.groupBy { it.country }.forEach { (country, ns) ->
+                        item { GroupLabel("Mullvad · " + country.ifEmpty { "Other" }) }
+                        items(ns, key = { it.id }) { n ->
+                            PickRow(n.label, n.name.takeIf { it != n.label }, selected = n.id == selected) { onPick(n) }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
+}
+
+/** Applies [f] to chain [id], hops re-validated (each kind once, nothing after the proxy). */
+fun AppSettings.editChain(id: String, f: (Chain) -> Chain): AppSettings =
+    copy(chains = chains.map { if (it.id == id) f(it).let { n -> n.copy(hops = Chain.valid(n.hops)) } else it })
+
+/** A copy of [id] (or a new chain like the active one when null), selected. */
+fun AppSettings.addChain(id: String?): AppSettings {
+    val src = chains.firstOrNull { it.id == id } ?: chain
+    var n = 1
+    while (chains.any { it.name == "Chain ${chains.size + n}" }) n++
+    val c = Chain(name = if (id == null) "Chain ${chains.size + n}" else src.name + " copy", hops = src.hops, dns = src.dns,
+        badIpAction = src.badIpAction)
+    return copy(chains = chains + c, activeChain = c.id)
+}
+
+/** Never the last one. */
+fun AppSettings.deleteChain(id: String): AppSettings {
+    if (chains.size <= 1) return this
+    val rest = chains.filter { it.id != id }
+    return copy(chains = rest, activeChain = if (activeChain == id) rest[0].id else activeChain)
+}

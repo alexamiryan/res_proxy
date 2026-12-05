@@ -24,6 +24,9 @@ import dev.resproxy.App
 import dev.resproxy.MainActivity
 import dev.resproxy.R
 import dev.resproxy.data.DiagLog
+import dev.resproxy.data.HopKind
+import dev.resproxy.data.chain
+import dev.resproxy.data.dnsAddresses
 import dev.resproxy.data.Profile
 import dev.resproxy.data.ProxyType
 import dev.resproxy.data.StaticProxy
@@ -153,7 +156,7 @@ class ProxyVpnService : VpnService() {
     private var netCallback: ConnectivityManager.NetworkCallback? = null
 
     /** What the running tunnel was built from; a change while connected rebuilds the affected part. */
-    private data class Keys(val tun: String, val upstream: String)
+    private data class Keys(val tun: String, val upstream: String, val check: String = "")
     private var builtWith: Keys? = null
 
     private val configFile by lazy { File(filesDir, "hev.yml") }
@@ -317,6 +320,7 @@ class ProxyVpnService : VpnService() {
         userStopped = true
         DeadManAlarm.disarm(this)
         lock.withLock { teardown() }
+        container.tailnet.useExit("")
         stopService()
     }
 
@@ -366,9 +370,11 @@ class ProxyVpnService : VpnService() {
             upstream = listOf(
                 s.provider, cs.protocol, cs.sticky, cs.lifetimeMinutes, cs.gateways, acc?.username, acc?.password,
                 s.chainEnabled, s.vpnExit, vpn, s.proxyType,
+                s.chain.id, s.chain.hops.map { it.kind + it.exitNode }, s.dnsAddresses(s.chain),
                 // Endpoint only: the hourly balance refresh updates names and expiry dates.
                 s.selectedProxy(acc)?.let { listOf(it.id, it.host, it.httpPort, it.socksPort, it.username, it.password) },
             ).toString(),
+            check = s.chain.warnOnly.toString(),
         )
     }
 
@@ -395,6 +401,12 @@ class ProxyVpnService : VpnService() {
                             TunnelState.update { it.copy(phase = Phase.CONNECTING, exitIp = null, report = null, message = "Applying new settings…") }
                             if (reloadChain() && rebuild()) TunnelState.update { it.copy(phase = Phase.CONNECTED, message = null) }
                         }
+                        launchCheck(force = false)
+                    }
+                    now.check != built.check -> {
+                        // Block / Warn only changed: the current IP's verdict decides again.
+                        builtWith = now
+                        log("bad-IP action changed, re-checking")
                         launchCheck(force = false)
                     }
                 }
@@ -461,10 +473,11 @@ class ProxyVpnService : VpnService() {
             if (!s.wasConnected) {
                 if (s.tailnet.enabled) return connectTailnetOnly()
                 log("neither the proxy nor the tailnet is on: stopping")
+                container.tailnet.useExit("")
                 userStopped = true
                 return stopService()
             }
-            if (s.connection.sticky && s.proxyType == ProxyType.RESIDENTIAL) {
+            if (s.connection.sticky && s.proxyType == ProxyType.RESIDENTIAL && s.chain.hop(HopKind.PROXY) != null) {
                 // Remember the session for this provider + location (new one if none), so switching back reuses it.
                 container.settings.update { it.withSession(it.sessionId.ifEmpty { Presets.newSessionId() }) }
                 s = container.settings.current()
@@ -504,7 +517,7 @@ class ProxyVpnService : VpnService() {
                 }
                 builtWith = keys()
             }
-            workers = listOf(scope.launch { statsLoop(p.id) }, scope.launch { healthLoop() })
+            workers = listOf(scope.launch { statsLoop(if (p.proxy) p.id else "") }, scope.launch { healthLoop() })
             registerNetworkCallback()
             if (!reloadChain()) return
             try {
@@ -531,7 +544,8 @@ class ProxyVpnService : VpnService() {
      * direct; no proxy, gate, checks or repairs. DNS goes to [Tailnet.DNS] (routed into the TUN), which the relay answers:
      * tailnet names from the node, the rest from the network's resolver.
      */
-    private fun connectTailnetOnly() {
+    private suspend fun connectTailnetOnly() {
+        container.tailnet.useExit("")
         tailnetOnly = true
         TunnelState.update { TunnelStatus(phase = Phase.CONNECTING, trafficBlocked = false) }
         tun = buildTailnetTun() ?: return fail("VPN permission not granted")
@@ -598,7 +612,29 @@ class ProxyVpnService : VpnService() {
         ChainEngine.stop()
         chainConfig = null
         val s = container.settings.current()
-        if (!s.chainEnabled) {
+        val c = s.chain
+        chainDns = s.dnsAddresses(c)
+        warnOnly = c.warnOnly
+        val exit = c.hop(HopKind.EXIT)
+        exitNode = exit?.exitNode.orEmpty()
+        if (exit == null) {
+            container.tailnet.useExit("")
+            TunnelState.update { it.copy(exitName = null) }
+        } else {
+            val name = exit.exitNodeName.ifEmpty { exit.exitNode }
+            TunnelState.update { it.copy(exitName = name) }
+            val err = when {
+                !s.tailnet.enabled -> "Turn the tailnet on to use the exit node $name"
+                else -> container.tailnet.useExit(exit.exitNode)
+            }
+            // Never without the exit node: that would send the traffic out of this phone's own connection.
+            if (err != null || !container.tailnet.waitExit(exit.exitNode)) {
+                chainBroken = true
+                return onProxyFailure(IOException("Exit node $name: " + (err ?: "not reachable")))
+            }
+            log("exit node: $name")
+        }
+        if (s.chain.hop(HopKind.VPN) == null) {
             TunnelState.update { it.copy(chainName = null, vpnPingMs = null) }
             return true
         }
@@ -620,6 +656,10 @@ class ProxyVpnService : VpnService() {
 
     /** The VPN couldn't be set up; the upstream must not start without it. */
     private var chainBroken = false
+    /** The active chain's exit node ("" = none), DNS for the engine, and whether a bad IP only warns. */
+    private var exitNode = ""
+    private var chainDns: List<String> = emptyList()
+    private var warnOnly = false
 
     /**
      * "New IP" by the user: residential gets a new sticky session, ISP the account's next ISP proxy, mobile a new IP
@@ -627,6 +667,10 @@ class ProxyVpnService : VpnService() {
      */
     private suspend fun newIp(): Boolean {
         val p = profile ?: return false
+        if (!p.proxy) {
+            TunnelState.update { it.copy(message = "This chain ends without a proxy, so its IP can't be changed here") }
+            return false
+        }
         waitingForUser = false
         val st = p.static ?: run { switchSession(Presets.newSessionId()); return true }
         if (st.type == ProxyType.MOBILE && st.rotateUrl.isNotBlank()) return rotateMobile(st)
@@ -762,6 +806,8 @@ class ProxyVpnService : VpnService() {
         ChainEngine.stop()
         chainConfig = null
         chainBroken = false
+        exitNode = ""
+        chainDns = emptyList()
         configFile.delete()
         profile = null
         builtWith = null
@@ -823,19 +869,24 @@ class ProxyVpnService : VpnService() {
      * every build (repairs re-resolve); behind the VPN its DNS resolves the proxy's.
      */
     private fun startUpstream(p: Profile) {
-        val direct = Presets.build(p)
-        require(direct.host.isNotBlank()) { "Proxy host is empty" }
-        require(direct.username.isNotBlank()) { "Username is empty" }
+        val direct = if (p.proxy) Presets.build(p) else null
+        if (direct != null) {
+            require(direct.host.isNotBlank()) { "Proxy host is empty" }
+            require(direct.username.isNotBlank()) { "Username is empty" }
+        }
         val resolve = { h: String -> Resolver.resolve(h).hostAddress ?: h }
         val vpn = chainConfig
+        val exit = exitNode
         val hops = buildList {
-            if (vpn != null) add(ChainEngine.Hop.Vpn(vpn.toWgQuick(resolve)))
-            add(ChainEngine.Hop.Proxy(if (vpn == null) direct.copy(host = resolve(direct.host)) else direct))
+            if (exit.isNotEmpty()) add(ChainEngine.Hop.Exit(exit))
+            // Only the first hop's names are resolved here; behind an exit node or VPN the chain resolves them.
+            if (vpn != null) add(ChainEngine.Hop.Vpn(vpn.toWgQuick(if (exit.isEmpty()) resolve else { h -> h })))
+            if (direct != null) add(ChainEngine.Hop.Proxy(if (vpn == null && exit.isEmpty()) direct.copy(host = resolve(direct.host)) else direct))
         }
-        ChainEngine.start(hops)
+        ChainEngine.start(hops, chainDns)
         if (vpn != null) chainStartedAt = System.currentTimeMillis()
         // UDP can't go through the engine: only straight to a SOCKS5 proxy that is the whole chain.
-        val up = Upstream(ChainEngine.endpoint, udpEndpoint = if (vpn == null) direct else null)
+        val up = Upstream(ChainEngine.endpoint, udpEndpoint = if (vpn == null && exit.isEmpty()) direct else null)
         upstream = up
         httpProxy = LocalHttpProxy(up).also { it.start() }
         // hev always goes through our relay: fresh DNS per connection and visibility into whether app traffic works.
@@ -903,7 +954,7 @@ class ProxyVpnService : VpnService() {
         waitingForUser = false
         socksBridge?.closeConnections()
         systemProxy?.closeConnections()
-        TunnelState.update { it.copy(trafficBlocked = true) }
+        TunnelState.update { it.copy(trafficBlocked = true, ipWarning = null) }
     }
 
     private fun allowTraffic(ip: String?) {
@@ -1032,13 +1083,13 @@ class ProxyVpnService : VpnService() {
                 if (tick % 2 == 0) nm.notify(NOTIFICATION_ID, buildNotification())
                 if (tick % 10 == 0) {
                     val s = TunnelState.status.value
-                    container.stats.add(statsKey, s.sessionDown - savedDown, s.sessionUp - savedUp)
+                    if (statsKey.isNotEmpty()) container.stats.add(statsKey, s.sessionDown - savedDown, s.sessionUp - savedUp)
                     savedDown = s.sessionDown; savedUp = s.sessionUp
                 }
             }
         } finally {
             val s = TunnelState.status.value
-            container.appScope.launch { container.stats.add(statsKey, s.sessionDown - savedDown, s.sessionUp - savedUp) }
+            container.appScope.launch { if (statsKey.isNotEmpty()) container.stats.add(statsKey, s.sessionDown - savedDown, s.sessionUp - savedUp) }
         }
     }
 
@@ -1296,6 +1347,15 @@ class ProxyVpnService : VpnService() {
                     return@launch
                 }
                 TunnelState.update { it.copy(report = report, checking = false) }
+                val warn = container.settings.current().chain.warnOnly
+                if (warn && (report.verdict == Verdict.UNKNOWN || report.verdict.severity >= s.rotateThreshold.severity)) {
+                    // Warn only (or nothing here can change this exit's IP): traffic goes, with a warning.
+                    allowTraffic(report.ip)
+                    val w = if (report.verdict == Verdict.UNKNOWN) "No reputation source answered" else "IP is ${verdictWord(report.verdict)}"
+                    log("exit IP ${report.ip}: $w, warn only: traffic allowed")
+                    TunnelState.update { it.copy(message = null, ipWarning = w) }
+                    break
+                }
                 if (report.verdict == Verdict.UNKNOWN) {
                     TunnelState.update { it.copy(message = "No reputation source answered — traffic blocked, retrying") }
                     return@launch
@@ -1305,7 +1365,7 @@ class ProxyVpnService : VpnService() {
                 if (report.verdict.severity < s.rotateThreshold.severity) {
                     allowTraffic(report.ip)
                     log("exit IP ${report.ip} is ${verdictWord(report.verdict)}: traffic allowed")
-                    TunnelState.update { it.copy(message = null) }
+                    TunnelState.update { it.copy(message = null, ipWarning = null) }
                     if (attempt > 0) notifyRotation("Found ${verdictWord(report.verdict)} IP ${report.ip} after $attempt rotation(s)")
                     break
                 }

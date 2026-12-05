@@ -147,11 +147,19 @@ data class Profile(
     val proxyType: ProxyType = ProxyType.RESIDENTIAL,
     /** Set for ISP / mobile: the endpoint is used verbatim, no targeting or sessions. */
     val static: StaticProxy? = null,
+    /** False for a chain that doesn't end in a proxy (exit node / VPN / direct): the fields above are unused. */
+    val proxy: Boolean = true,
 ) {
     /** A static IP or a modem: no sticky sessions to switch. */
     val isStatic: Boolean get() = static != null
 
     companion object {
+        /** The active chain without a proxy hop: only the routing settings matter. */
+        fun chainOnly(c: Chain, s: AppSettings) = Profile(
+            id = "chain:${c.id}", name = c.name.ifEmpty { "My chain" }, sticky = false, proxy = false,
+            tunnelMode = s.connection.tunnelMode, splitMode = s.connection.splitMode, apps = s.connection.apps,
+        )
+
         fun from(account: Account, s: AppSettings, sessionId: String): Profile {
             val st = if (s.proxyType == ProxyType.RESIDENTIAL) null else s.selectedProxy(account)
             val base = residential(account, s, sessionId)
