@@ -63,7 +63,7 @@ struct VpnPicker: View {
         List {
             if q.isEmpty {
                 Section {
-                    PickRow(title: "Off", subtitle: "Connect to the proxy directly", bold: true, selected: !s.chainEnabled) {
+                    PickRow(title: "No VPN", subtitle: "Remove the VPN from this chain", bold: true, selected: !s.chainEnabled) {
                         model.updateSettings { $0.chainEnabled = false }; dismiss()
                     }
                 }

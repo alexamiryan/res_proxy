@@ -1,6 +1,6 @@
-// Home: same arrangement as android/.../ui/HomeScreen.kt — power button, status, proxy (provider · type) with its
-// balance, location card (residential) or IP card (ISP / mobile), VPN card, then while connected the connection and
-// reputation cards and New IP / Re-check.
+// Home: power button and status, saved chains (pills) and the active chain's route (ChainViews.swift), then for a chain
+// ending in a proxy its provider (with balance) and location (residential) or IP (ISP / mobile); while connected the
+// connection and reputation cards and New IP / Re-check.
 
 import ResProxyCore
 import SwiftUI
@@ -30,6 +30,8 @@ struct HomeView: View {
     }
     /// The proxy is on (the tunnel may also run for the tailnet alone: TAILNET_ONLY, power button off).
     private var active: Bool { phase != .DISCONNECTED && phase != .ERROR && phase != .TAILNET_ONLY }
+    /// The active chain ends in a proxy (account, location, New IP apply).
+    private var hasProxy: Bool { s.chain.hop(.PROXY) != nil }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -44,23 +46,33 @@ struct HomeView: View {
                         .foregroundStyle(phase == .CONNECTED && model.error == nil ? Color.accentColor : Brand.down)
                         .padding(.top, 4)
                 }
+                if active, let w = st.ipWarning {
+                    Label("\(w) — traffic is not blocked", systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline.weight(.medium)).foregroundStyle(Brand.pending)
+                        .padding(.top, 4)
+                }
                 Spacer().frame(height: 20)
 
-                if !model.hasAccount {
+                if !model.hasAccount && hasProxy && model.vpnProfiles.isEmpty && model.mullvad == nil {
                     WelcomeCard { open(account: $0) }
                     TailnetHomeCard().padding(.top, 12)
                 } else {
                     VStack(spacing: 12) {
-                        proxyCard
-                        if s.proxyType == .RESIDENTIAL { locationCard } else { ipCard }
-                        vpnCard
+                        ChainStrip()
+                        RouteCard(onVpn: { showVpn = true }, onProxy: { showProxyPicker = true })
+                        mullvadNote
+                        if hasProxy {
+                            if s.proxyType == .RESIDENTIAL { locationCard } else { ipCard }
+                        }
                         TailnetHomeCard()
                         if active {
                             ConnectionCard(status: st)
                             ReputationCard(status: st)
                             HStack(spacing: 12) {
-                                Button { tapNewIp() } label: { Label("New IP", systemImage: "shuffle").frame(maxWidth: .infinity) }
-                                    .disabled(!(phase == .CONNECTED || phase == .PROXY_DOWN) || !canChangeIp)
+                                if hasProxy {
+                                    Button { tapNewIp() } label: { Label("New IP", systemImage: "shuffle").frame(maxWidth: .infinity) }
+                                        .disabled(!(phase == .CONNECTED || phase == .PROXY_DOWN) || !canChangeIp)
+                                }
                                 Button { model.recheck() } label: { Label("Re-check", systemImage: "arrow.clockwise").frame(maxWidth: .infinity) }
                                     .disabled(st.checking || phase != .CONNECTED)
                             }
@@ -127,7 +139,7 @@ struct HomeView: View {
         case .CONNECTING: return "Connecting…"
         case .CONNECTED: return !st.trafficBlocked ? "Connected" : st.checking ? "Checking IP · traffic blocked" : "Traffic blocked"
         case .ROTATING: return "Getting a new IP…"
-        case .PROXY_DOWN: return "Proxy down · traffic blocked"
+        case .PROXY_DOWN: return hasProxy ? "Proxy down · traffic blocked" : "Connection down · traffic blocked"
         case .ERROR: return "Connection failed"
         }
     }
@@ -136,7 +148,7 @@ struct HomeView: View {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         if active {
             Task { await model.disconnect() }
-        } else if !model.account(s.provider).ready(s.proxyType) {
+        } else if hasProxy && !model.account(s.provider).ready(s.proxyType) {
             open(account: s.provider)
         } else {
             Task { await model.connect() }
@@ -167,19 +179,6 @@ struct HomeView: View {
     }
 
     // MARK: proxy
-
-    private var proxyCard: some View {
-        let types = s.provider.types
-        return Card(spacing: 0) {
-            PickerRow(label: "Proxy", value: types.count > 1 ? "\(s.provider.label) · \(s.proxyType.shortLabel)" : s.provider.label) { showProxyPicker = true }
-            if let b = model.balances[s.provider.rawValue] {
-                let line = b.summary()
-                if !line.isEmpty {
-                    Text(line).font(.caption).foregroundStyle(b.errors.isEmpty ? Color.secondary : Brand.down).padding(.bottom, 4)
-                }
-            }
-        }
-    }
 
     private var ipCard: some View {
         let a = model.account(s.provider)
@@ -274,22 +273,10 @@ struct HomeView: View {
 
     // MARK: VPN
 
-    private var vpnCard: some View {
-        Card(spacing: 0) {
-            PickerRow(label: "VPN before proxy", value: vpnLabel) { showVpn = true }
-            if s.chainEnabled, case .mullvad = VpnExit.parse(s.vpnExit), let m = model.mullvad {
-                Text(m.device.map { "Mullvad device: \($0.name)" } ?? (m.signedOut ? "Signed out of Mullvad — log in in Settings → VPN" : "Mullvad: signs in on first connect"))
-                    .font(.caption).foregroundStyle(.secondary).padding(.bottom, 4)
-            }
-        }
-    }
-
-    private var vpnLabel: String {
-        guard s.chainEnabled else { return "Off" }
-        switch VpnExit.parse(s.vpnExit) {
-        case .imported(let id): return model.vpnProfiles.first { $0.id == id }?.name ?? "Removed profile"
-        case .mullvad(let code): return "Mullvad · " + Mullvad.relayLabel(code, model.relays)
-        case nil: return "Not chosen"
+    @ViewBuilder private var mullvadNote: some View {
+        if s.chainEnabled, case .mullvad = VpnExit.parse(s.vpnExit), let m = model.mullvad, m.device == nil {
+            Text(m.signedOut ? "Signed out of Mullvad — log in in Settings → VPN" : "Mullvad: signs in on first connect")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 }
@@ -365,7 +352,7 @@ struct ConnectionCard: View {
                 let net = [g.isp, g.asn, g.connectionType].compactMap { $0 }.filter { !$0.isEmpty }
                 if !net.isEmpty { Text(net.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
             }
-            if let c = st.chainName { Text("Through VPN: \(c)").font(.caption).foregroundStyle(Color.accentColor) }
+            if let c = st.chainName { Text((st.hops?.last == HopKind.VPN.rawValue ? "Exit: VPN " : "Through VPN: ") + c).font(.caption).foregroundStyle(Color.accentColor) }
             Divider().padding(.vertical, 8)
             HStack {
                 Stat(label: "↓ Down", value: "\(formatBytes(st.downBps))/s")
@@ -375,10 +362,13 @@ struct ConnectionCard: View {
                 Stat(label: "Session", value: formatBytes(st.sessionDown + st.sessionUp))
             }
             HStack {
+                let proxy = st.hops?.contains(HopKind.PROXY.rawValue) ?? true
                 if st.chainName != nil { Stat(label: "Ping to VPN", value: st.vpnPingMs.map { "\($0) ms" } ?? "—"); Spacer() }
-                Stat(label: st.chainName != nil ? "Ping to proxy (via VPN)" : "Ping to proxy", value: st.proxyPingMs.map { "\($0) ms" } ?? "—")
+                if proxy {
+                    Stat(label: st.chainName != nil ? "Ping to proxy (via VPN)" : "Ping to proxy", value: st.proxyPingMs.map { "\($0) ms" } ?? "—")
+                }
                 if st.repairs > 0 { Spacer(); Stat(label: "Auto-repairs", value: "\(st.repairs)") }
-                if st.chainName == nil && st.repairs == 0 { Spacer() }
+                if (st.chainName == nil || !proxy) && st.repairs == 0 { Spacer() }
             }
             .padding(.top, 6)
         }

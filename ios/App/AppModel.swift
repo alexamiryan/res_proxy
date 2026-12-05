@@ -94,12 +94,17 @@ final class AppModel: ObservableObject {
         settings.location = Location(country: "FR", countryName: "France", city: "paris", cityName: "Paris")
         settings.chainEnabled = true
         settings.vpnExit = VpnExit.mullvad(code: "bg-sof-wg-003").stringValue
+        settings.reconcile(before: AppSettings())
+        settings.chains[0].name = "Home"
+        settings.chains.append(Chain(name: "Travel", hops: [.vpn(VpnExit.mullvad(code: "se-sto").stringValue)]))
+        settings.chains.append(Chain(name: "Proxy only", hops: [.proxy(.GEONODE, location: settings.location)]))
         mullvad = MullvadAccount(number: "1234567890123456", expiry: "2027-01-31T00:00:00Z", device: nil, signedOut: false)
         vpnState = .connected
         var st = TunnelStatus(phase: .CONNECTED)
         st.exitIp = "78.242.143.169"; st.trafficBlocked = false; st.chainName = "Mullvad Sofia · bg-sof-wg-003"
         st.downBps = 182_000; st.upBps = 12_400; st.sessionDown = 48_300_000; st.sessionUp = 3_100_000
         st.vpnPingMs = 41; st.proxyPingMs = 118; st.repairs = 1
+        st.chainId = settings.chains[0].id; st.hops = ["VPN", "PROXY"]
         var geo = SourceResult(source: .IP_API, ok: true)
         geo.country = "France"; geo.countryCode = "FR"; geo.region = "Île-de-France"; geo.city = "Paris"
         geo.isp = "Free SAS"; geo.asn = "AS12322"; geo.connectionType = "residential"
@@ -379,6 +384,9 @@ final class AppModel: ObservableObject {
 
     func updateSettings(_ f: (inout AppSettings) -> Void) {
         let before = settings
+        #if DEBUG
+        if demo { f(&settings); settings.reconcile(before: before); return } // nothing saved
+        #endif
         settings = store.updateSettings(f)
         // Kill switch / LAN bypass / auto-connect live on the VPN configuration too. Saving it can restart a running
         // tunnel, so only when one of those changed.
@@ -386,6 +394,50 @@ final class AppModel: ObservableObject {
             let onDemand = settings.autoConnect && isActive
             let proxy = !tailnetOnly
             Task { try? await saveManager(onDemand: onDemand, proxy: proxy) }
+        }
+    }
+
+    // MARK: chains
+
+    /// Switches to a saved chain; a running tunnel rebuilds on the settings change.
+    func selectChain(_ id: String) {
+        guard id != settings.activeChain else { return }
+        updateSettings { $0.activeChain = id }
+    }
+
+    /// Edits the active chain (hops are re-validated: each kind once, nothing after the proxy).
+    func updateActiveChain(_ f: (inout Chain) -> Void) {
+        updateSettings { s in
+            guard let i = s.chains.firstIndex(where: { $0.id == s.activeChain }) else { return }
+            f(&s.chains[i])
+            s.chains[i].hops = Chain.valid(s.chains[i].hops)
+        }
+    }
+
+    /// A copy of `id` (or of the active chain) under a new name, selected.
+    func addChain(copying id: String? = nil, name: String? = nil) {
+        updateSettings { s in
+            let src = s.chains.first { $0.id == (id ?? s.activeChain) } ?? s.chain
+            var n = 1
+            while s.chains.contains(where: { $0.name == "Chain \(s.chains.count + n)" }) { n += 1 }
+            let c = Chain(name: name ?? (id == nil ? "Chain \(s.chains.count + n)" : src.name + " copy"), hops: src.hops, dns: src.dns)
+            s.chains.append(c)
+            s.activeChain = c.id
+        }
+    }
+
+    func renameChain(_ id: String, _ name: String) {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        guard !n.isEmpty else { return }
+        updateSettings { s in if let i = s.chains.firstIndex(where: { $0.id == id }) { s.chains[i].name = n } }
+    }
+
+    /// Never the last one.
+    func deleteChain(_ id: String) {
+        updateSettings { s in
+            guard s.chains.count > 1 else { return }
+            s.chains.removeAll { $0.id == id }
+            if s.activeChain == id { s.activeChain = s.chains[0].id }
         }
     }
 

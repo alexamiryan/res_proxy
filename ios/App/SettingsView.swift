@@ -27,7 +27,7 @@ struct SettingsView: View {
                 }
                 NavigationLink { ReputationView() } label: {
                     SettingLabel(title: "IP reputation",
-                                 subtitle: !s.autoRotate ? "Check only" : s.rotateThreshold == .SUSPICIOUS ? "Auto-rotate until clean" : "Auto-rotate until not bad",
+                                 subtitle: s.badIpAction == .WARN ? "Warn only" : !s.autoRotate ? "Check only" : s.rotateThreshold == .SUSPICIOUS ? "Auto-rotate until clean" : "Auto-rotate until not bad",
                                  icon: "checkmark.shield.fill")
                 }
                 NavigationLink { BackupView() } label: {
@@ -189,6 +189,14 @@ struct ReputationView: View {
                     Text("ISP IPs are often listed as hosting (suspicious): choose Not bad to use them.").font(.caption).foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 4)
+            }
+            Section {
+                Picker("When an IP doesn't pass", selection: settingBinding(model, \.badIpAction)) {
+                    Text("Block traffic").tag(BadIpAction.BLOCK)
+                    Text("Warn only").tag(BadIpAction.WARN)
+                }
+            } footer: {
+                Text("Warn only lets traffic through and shows a warning. Chains that end in a VPN or exit node always only warn: their IP can't be changed here.")
             }
             Section {
                 SecretField(title: "AbuseIPDB", text: $k.abuseIpDb, secure: true)
