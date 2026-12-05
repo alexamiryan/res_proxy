@@ -18,7 +18,7 @@ tailnet itself (Tailscale's tsnet), with the proxy on or off, so the Tailscale a
 | `chrome/` | Chrome MV3 extension (TypeScript + Preact, esbuild). Works in Edge/Brave/Chromium too |
 | `native/wgbridge/` | Go: Android WireGuard + tailnet JNI lib (root package, `internal/tailnet`), `cmd/resproxy-helper` (native-messaging helper for the extension, and the iOS tunnel's data plane as a C archive), `cmd/wgtestserver` / `cmd/testproxy` / `cmd/tailnettest` (test peers) |
 | `shared/` | `FORMAT.md` (backup, settings schema, presets, verdict rules) + `test-vectors/` that every platform's tests read |
-| `ios/` | iOS app + packet tunnel extension (Swift/SwiftUI). Bundle `dev.resproxy` (+ `.tunnel`), iOS 16+, team DK366LFCDT |
+| `ios/` | iOS app + packet tunnel extension + widget extension (Swift/SwiftUI). Bundle `dev.resproxy` (+ `.tunnel`, `.widget`), iOS 17+, team DK366LFCDT |
 
 **Cross-platform rule:** anything in `shared/FORMAT.md` (backup format, settings fields and defaults, preset
 syntax, verdict rules) changes on every platform in the same commit, with the vectors regenerated. New settings
@@ -216,6 +216,15 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 - Not on iOS: per-app split (needs MDM), proxy-only mode, site split, tailnet inbound (`acceptInbound`,
   `loopbackPorts`: iOS apps rarely listen and are suspended in the background; peers' connections are refused, ping
   answers). Their fields stay in settings for round trips.
+- **Pause** (Home → Pause, widget, Control Center, Shortcuts): proxy off for 5 / 15 / 60 min (1 min … 24 h), traffic
+  direct with the real IP, the tailnet keeps its routes (tailnet-only settings; without the tailnet `capture: false`),
+  phase `PAUSED` (not `isActive`, so repairs / path monitor / settings rebuilds do nothing), `status.pausedUntil`. The
+  end time is stored in the App Group (`pause.json`, `SharedStore.pausedUntil`), not in settings; every `connect()`
+  (retries, extension restarts, on-demand) re-enters the pause until then, and the tunnel's `pauseTask` connects when
+  it ends. Resume / Connect / `proxyOn` end it; Disconnect, `proxyOff` and a user stop clear it. Kill switch on:
+  `includeAllNetworks` would block the direct traffic and can't be changed from inside the tunnel, so `VpnSwitch.pause`
+  restarts the tunnel with it off; it is set again only at the next connect from the app or a widget / intent (a pause
+  that ends by itself keeps it off until then; the tunnel's own routes still capture everything).
 - **Tailnet** (`Tunnel/TailnetNode.swift`, `ResProxyCore/Tailnet.swift`, Go `cmd/resproxy-helper/tailnet_ios.go` +
   `tailnet.go`, `internal/tailnet` with `NoSocks`): tsnet runs inside the packet tunnel (only the iOS build links
   tailscale; the Chrome helper doesn't). The relay asks the tailnet router first (`tailnetRoute` in `serveSocks`),
@@ -361,6 +370,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 | `App/DnsViews.swift` | Settings → DNS (default DNS, saved servers: presets or custom, swipe to delete with the chains that use it), `DnsServerEditor`, `DnsPicker` (default or a chain: Default / Automatic / ordered saved servers) |
 | `App/ImportViews.swift` | Settings → Import (QR scanner, paste, file; preview then save a VPN profile / add proxies / add a chain / open the backup import), `ShareChainView` (chain strip → Share…: link + QR, VPN profile only when ticked), `onOpenURL` for `resproxy://` links and `.conf` files (`AppModel.incoming`). Core: `ResProxyCore/Imports.swift` (`Importer.classify`, `ChainShare`, `shareChain` / `importChain`) |
 | `App/TailnetView.swift` | Tailnet page (setup: auth key or browser sign-in, then "Add this iPhone"; joined: on/off, finish sign-in, expiry, devices, Advanced = name / coordination server, remove) and `TailnetHomeCard` |
+| `Shared/` | Compiled into the app and the widget: `VpnSwitch` (connect / disconnect / pause / chain switch, the one copy of the on-demand, includeAllNetworks and tailnet-only rules; only the app creates the VPN configuration) and `Intents.swift` (App Intents, `LiveActivityIntent` so iOS runs them in the app's process; `ChainEntity`) |
+| `Widget/` | Widget extension: home / lock screen widget (status, on / off, pause, up to three chains) and iOS 18 Control Center controls (on / off toggle, Pause 15 min). Reads `status.json` / `settings.json` only (no Keychain); the tunnel reloads timelines and controls when phase, chain, IP or pause change (`reloadWidgets`). `App/Shortcuts.swift`: `AppShortcutsProvider` and `NewIpIntent` (asks twice, app only) |
 | `scripts/gen-project.py` | Writes `ResProxy.xcodeproj` (no XcodeGen). Re-run after adding/removing files; don't hand-edit the pbxproj. On Windows it writes CRLF (convert to LF) and stamps the version with the commit count |
 | `scripts/build-native.sh` | Builds `build/native/<sdk>/libhev.a` + `libresproxy.a` (Go) and headers; the tunnel target runs it as a build phase |
 
@@ -373,6 +384,9 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   only; the tunnel won't link).
 - Install/launch on the phone: `xcrun devicectl device install app --device <udid> build/dd/Build/Products/Debug-iphoneos/ResProxy.app`.
   Logs: `xcrun devicectl device …` or Console.app, subsystem `dev.resproxy.tunnel`.
+- Signing the widget (`dev.resproxy.widget`, with the App Group and Network Extension capabilities) needs an Apple ID in
+  Xcode → Settings → Accounts once, for `-allowProvisioningUpdates` to create its profile. Without one,
+  `RP_NO_WIDGET=1 python3 scripts/gen-project.py` writes the project without the widget target (re-run without it after).
 - Packet tunnels don't run in the Simulator; test the VPN on a device. The UI does: Debug builds take launch env
   `RP_DEMO=1` (sample account + connected status in memory, nothing saved), `RP_SCREEN=settings|import|share|vpn|protection|reputation|advanced|backup|account|vpnpicker|exitpicker|dns|rules|providers|proxypicker|tailnet|tailnetsetup`
   (`import` shows the text in `RP_IMPORT`) and `RP_SCROLL=1` (Home scrolled to the bottom), e.g. `SIMCTL_CHILD_RP_DEMO=1 xcrun simctl launch <sim> dev.resproxy`,

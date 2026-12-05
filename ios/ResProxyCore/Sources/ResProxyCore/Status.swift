@@ -4,7 +4,7 @@
 import Foundation
 
 /// TAILNET_ONLY: the proxy is off and the tunnel runs for the tailnet alone (only Tailscale's ranges are routed).
-public enum Phase: String, Codable, Sendable { case DISCONNECTED, CONNECTING, CONNECTED, ROTATING, PROXY_DOWN, ERROR, TAILNET_ONLY }
+public enum Phase: String, Codable, Sendable { case DISCONNECTED, CONNECTING, CONNECTED, ROTATING, PROXY_DOWN, ERROR, TAILNET_ONLY, PAUSED }
 
 public struct TunnelStatus: Codable, Equatable, Sendable {
     public var phase: Phase = .DISCONNECTED
@@ -41,11 +41,13 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     public var ipWarning: String?
     /// The chains site rules send traffic through, besides the active one.
     public var ruleChains: [RuleChainStatus]?
+    /// PAUSED: when the proxy comes back by itself (ms). Traffic goes direct (the real IP) until then.
+    public var pausedUntil: Int64?
 
     public init(phase: Phase = .DISCONNECTED, message: String? = nil) { self.phase = phase; self.message = message }
 
     /// The proxy tunnel runs (connecting, up, down and retrying). Not in tailnet-only mode.
-    public var isActive: Bool { phase != .DISCONNECTED && phase != .ERROR && phase != .TAILNET_ONLY }
+    public var isActive: Bool { phase != .DISCONNECTED && phase != .ERROR && phase != .TAILNET_ONLY && phase != .PAUSED }
 }
 
 /// A chain that site rules use (it runs next to the active chain, with its own IP check and gate).
@@ -86,12 +88,18 @@ public enum TunnelCommand: String, Codable, Sendable {
     case exitNodes
     /// Latency, download and upload through the whole chain (uses up to ~35 MB of the exit's traffic).
     case speedTest
+    /// Proxy off for `minutes` (traffic direct, the tailnet stays), then back by itself.
+    case pause
+    /// End a pause now.
+    case resume
 }
 
 public struct TunnelMessage: Codable, Sendable {
     public var cmd: TunnelCommand
     public var targets: [String]?
-    public init(_ cmd: TunnelCommand, targets: [String]? = nil) { self.cmd = cmd; self.targets = targets }
+    /// pause: for how long.
+    public var minutes: Int?
+    public init(_ cmd: TunnelCommand, targets: [String]? = nil, minutes: Int? = nil) { self.cmd = cmd; self.targets = targets; self.minutes = minutes }
 }
 
 public struct TunnelReply: Codable, Sendable {
@@ -154,4 +162,20 @@ public func formatBytes(_ b: Int64) -> String {
     var v = Double(b), i = 0
     while v >= 1024 && i < units.count - 1 { v /= 1024; i += 1 }
     return i == 0 ? "\(b) B" : String(format: v >= 100 ? "%.0f %@" : "%.1f %@", v, units[i])
+}
+
+/// Pause (Home, widget, Control Center, Shortcuts): the proxy off for a while, traffic direct, then back by itself.
+public struct PauseRecord: Codable, Equatable, Sendable {
+    public var until: Int64
+    public init(until: Int64) { self.until = until }
+
+    public static let choices = [5, 15, 60]
+    /// 1 minute … 24 hours.
+    public static func until(minutes: Int, now: Int64 = nowMs()) -> Int64 { now + Int64(clamp(minutes, 1, 1440)) * 60_000 }
+
+    /// What a (re)connect does: stay paused for the ms left, or connect (nil).
+    public static func remaining(_ until: Int64?, now: Int64 = nowMs()) -> Int64? {
+        guard let until, until > now else { return nil }
+        return until - now
+    }
 }

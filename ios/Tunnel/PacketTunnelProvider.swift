@@ -32,6 +32,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             log.info("stop: reason \(reason.rawValue)")
             if reason == .userInitiated || reason == .configurationDisabled || reason == .configurationRemoved {
                 SharedStore.shared.updateSettings(notify: false) { $0.wasConnected = false }
+                SharedStore.shared.setPausedUntil(nil)
             }
             await controller.disconnect()
             completionHandler()

@@ -10,6 +10,7 @@ import Network
 import NetworkExtension
 import ResProxyCore
 import UserNotifications
+import WidgetKit
 import os
 
 private let osLog = Logger(subsystem: "dev.resproxy.tunnel", category: "tunnel")
@@ -53,7 +54,27 @@ final class TunnelController {
     /// Repair reasons starting with this restart hev; no other repair does.
     private static let engineReason = "tunnel engine"
 
-    private(set) var status = TunnelStatus()
+    private(set) var status = TunnelStatus() { didSet { reloadWidgets() } }
+    private var widgetKey = ""
+
+    /// The widget and the Control Center control show phase, chain, IP and pause: reload them when those change
+    /// (not on every byte count).
+    private func reloadWidgets() {
+        let s = status
+        let key = "\(s.phase)|\(s.chainId ?? "")|\(s.trafficBlocked)|\(s.exitIp ?? "")|\(s.report?.verdict.rawValue ?? "")|\(s.pausedUntil ?? 0)"
+        guard key != widgetKey else { return }
+        widgetKey = key
+        // After status.json is written (update() saves right after changing the status).
+        widgetReload?.cancel()
+        widgetReload = Task {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            store.saveStatus(status)
+            WidgetCenter.shared.reloadAllTimelines()
+            if #available(iOS 18.0, *) { ControlCenter.shared.reloadAllControls() }
+        }
+    }
+    private var widgetReload: Task<Void, Never>?
     /// The proxy hop's profile; nil when the active chain doesn't end in a proxy.
     private var profile: Profile?
     /// connect() set up a chain (with or without a proxy); false after teardown.
@@ -148,18 +169,84 @@ final class TunnelController {
             }
             started?(nil)
             startPathMonitor()
-            do {
-                if !hev.running { socksUser = randomId(16); socksPass = randomId(24) }
-                let socks = try await Bridge.call("socks", ["user": socksUser, "pass": socksPass, "lanDirect": false])
-                guard let port = socks["port"] as? Int else { throw UserError("Relay didn't start") }
-                if !(hev.running && hev.socksPort == port) {
-                    guard tunFd >= 0 else { throw UserError("Couldn't find the tunnel interface") }
-                    hev.start(fd: tunFd, socksPort: port, user: socksUser, pass: socksPass)
-                }
-            } catch {
-                log.warning("tailnet-only: \(error.localizedDescription)")
-                update { $0.message = "Tailnet: \(error.localizedDescription)" }
+            await startTailnetRelay()
+        }
+    }
+
+    /// Hev + the relay's SOCKS front with no upstream, for tailnet targets only (tailnet-only mode, a pause).
+    private func startTailnetRelay() async {
+        do {
+            if !hev.running { socksUser = randomId(16); socksPass = randomId(24) }
+            let socks = try await Bridge.call("socks", ["user": socksUser, "pass": socksPass, "lanDirect": false])
+            guard let port = socks["port"] as? Int else { throw UserError("Relay didn't start") }
+            if !(hev.running && hev.socksPort == port) {
+                guard tunFd >= 0 else { throw UserError("Couldn't find the tunnel interface") }
+                hev.start(fd: tunFd, socksPort: port, user: socksUser, pass: socksPass)
             }
+        } catch {
+            log.warning("tailnet relay: \(error.localizedDescription)")
+            update { $0.message = "Tailnet: \(error.localizedDescription)" }
+        }
+    }
+
+    // MARK: pause
+
+    private var pauseTask: Task<Void, Never>?
+
+    /// The user paused the proxy (Home, widget, Control Center, Shortcuts) until `until`: no chain, traffic goes
+    /// direct with the real IP, the tailnet keeps its routes. The proxy comes back by itself (`pauseTask`, and every
+    /// (re)connect checks the stored pause, so an extension restart stays paused until then).
+    func pause(until: Int64) async {
+        store.setPausedUntil(until)
+        store.updateSettings(notify: false) { $0.wasConnected = true }
+        retryTask?.cancel(); retryTask = nil; retries = 0
+        await lock.run { await enterPause(until, started: nil) }
+    }
+
+    /// Ends a pause now and connects.
+    func resume() async {
+        pauseTask?.cancel(); pauseTask = nil
+        store.setPausedUntil(nil)
+        store.updateSettings(notify: false) { $0.wasConnected = true }
+        log.info("pause ended by the user")
+        await connect()
+    }
+
+    /// Inside the lock.
+    private func enterPause(_ until: Int64, started: ((Error?) -> Void)?) async {
+        await teardown(keepTun: true)
+        await tailnet.useExit("")
+        let s = store.settings()
+        do {
+            if s.tailnet.enabled {
+                tailnetOnly = true
+                try await applyTailnetOnlySettings()
+            } else {
+                try await applyNetworkSettings(bypassLan: s.bypassLan, capture: false)
+            }
+        } catch {
+            tailnetOnly = false
+            log.warning("pause: \(error.localizedDescription)")
+        }
+        status = TunnelStatus(phase: .PAUSED)
+        status.trafficBlocked = false
+        status.pausedUntil = until
+        store.saveStatus(status)
+        log.info("paused until \(Date(timeIntervalSince1970: Double(until) / 1000).formatted(date: .omitted, time: .shortened)): traffic goes direct" + (s.tailnet.enabled ? ", tailnet stays" : ""))
+        started?(nil)
+        if tailnetOnly {
+            startPathMonitor()
+            await startTailnetRelay()
+        }
+        pauseTask?.cancel()
+        pauseTask = Task { [weak self] in
+            let left = PauseRecord.remaining(until) ?? 0
+            try? await Task.sleep(nanoseconds: UInt64(left) * 1_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.pauseTask = nil
+            self.store.setPausedUntil(nil)
+            log.info("pause over: connecting")
+            await self.connect()
         }
     }
 
@@ -230,6 +317,11 @@ final class TunnelController {
             }
             return
         }
+        if !tailnet.enabled, let until = store.pausedUntil() {
+            // Paused: still paused, now without the tailnet's routes.
+            Task { await lock.run { await enterPause(until, started: nil) } }
+            return
+        }
         if !tailnet.enabled {
             // Proxy off and now the tailnet too: nothing left to run.
             log.info("tailnet turned off with the proxy off: stopping")
@@ -249,6 +341,8 @@ final class TunnelController {
     /// The user turned the proxy off: the tailnet keeps the tunnel up on its own, or the tunnel stops.
     func proxyOff() async {
         retryTask?.cancel(); retryTask = nil; retries = 0
+        pauseTask?.cancel(); pauseTask = nil
+        store.setPausedUntil(nil)
         store.updateSettings(notify: false) { $0.wasConnected = false }
         await tailnet.useExit("") // no chain uses an exit node now
         if store.settings().tailnet.enabled {
@@ -386,6 +480,11 @@ final class TunnelController {
     /// Connects (or reconnects). `started` is the startTunnel completion: called once the tunnel's network settings
     /// are applied (traffic captured) or with the error that stopped it.
     func connect(started: ((Error?) -> Void)? = nil) async {
+        if let until = store.pausedUntil() {
+            // Paused (a retry, an extension restart, on-demand): stay paused until it ends by itself.
+            await lock.run { await enterPause(until, started: started) }
+            return
+        }
         await lock.run {
             // Network settings stay applied (same utun) across a reconnect, so nothing leaks meanwhile.
             await teardown(keepTun: true)
@@ -458,6 +557,7 @@ final class TunnelController {
         // A deliberate stop is never a crash: the marker goes before anything that could hang until iOS kills us.
         tailnet.stopping()
         retryTask?.cancel(); retryTask = nil; retries = 0
+        pauseTask?.cancel(); pauseTask = nil
         await lock.run { await teardown(keepTun: false) }
         await tailnet.unbind()
     }
@@ -1493,9 +1593,9 @@ final class TunnelController {
         case .tailnetLogout: return TunnelReply(status: status, tailnet: tailnet.info, text: await tailnet.logout())
         case .tailnetLog: return TunnelReply(status: status, tailnet: tailnet.info, text: await tailnet.recentLog())
         case .proxyOff: await proxyOff()
-        case .proxyOn:
-            store.updateSettings(notify: false) { $0.wasConnected = true }
-            await connect()
+        case .proxyOn: await resume()
+        case .pause: await pause(until: PauseRecord.until(minutes: msg.minutes ?? 15))
+        case .resume: await resume()
         case .speedTest:
             guard upstreamUp else { return TunnelReply(status: status, text: "Not connected") }
             log.info("speed test through “\(store.settings().chain.name)”")

@@ -31,7 +31,11 @@ struct RootView: View {
         NavigationStack { start }
             .tint(Brand.green)
             // resproxy://chain?d=… links and files (.conf, proxy lists) opened with the app.
-            .onOpenURL { url in model.incoming = AppModel.importText(url) }
+            .onOpenURL { url in
+                // resproxy://open (the widget) only opens the app.
+                if url.scheme?.lowercased() == "resproxy" && url.host?.lowercased() != "chain" { return }
+                model.incoming = AppModel.importText(url)
+            }
             .sheet(item: $model.incoming) { i in
                 NavigationStack {
                     ImportView(initial: i)

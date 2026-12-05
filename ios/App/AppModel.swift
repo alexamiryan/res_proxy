@@ -7,7 +7,6 @@ import ResProxyCore
 import SwiftUI
 import UserNotifications
 
-let tunnelBundleId = (Bundle.main.bundleIdentifier ?? "dev.resproxy") + ".tunnel"
 
 /// URLSession-based fetcher for the app's own API calls (Mullvad, location catalogs). While the tunnel is up these go
 /// through it like every other app's traffic.
@@ -61,7 +60,8 @@ final class AppModel: ObservableObject {
     /// The last speed test (this run of the app only).
     @Published var speed: SpeedResult?
 
-    private var manager: NETunnelProviderManager?
+    private let vpn = VpnSwitch.shared
+    private var manager: NETunnelProviderManager? { vpn.manager }
     private var poller: Task<Void, Never>?
     private var observer: NSObjectProtocol?
 
@@ -89,6 +89,14 @@ final class AppModel: ObservableObject {
             }
         }
         #endif
+        // Settings changed elsewhere (Shortcuts, the widget, Control Center switching chains or the proxy).
+        Notify.observe(Notify.settingsChanged) { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                let fresh = self.store.settings()
+                if fresh != self.settings { self.settings = fresh }
+            }
+        }
         Task { await loadManager() }
     }
 
@@ -158,9 +166,7 @@ final class AppModel: ObservableObject {
     // MARK: VPN manager
 
     func loadManager() async {
-        let list = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
-        manager = list.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == tunnelBundleId } ?? list.first
-        if let m = manager {
+        if let m = await vpn.load() {
             vpnState = m.connection.status
             observe(m)
         }
@@ -181,27 +187,9 @@ final class AppModel: ObservableObject {
     /// Creates or updates the VPN configuration from the current settings.
     @discardableResult
     func saveManager(onDemand: Bool? = nil, proxy: Bool = true) async throws -> NETunnelProviderManager {
-        let m = manager ?? NETunnelProviderManager()
-        let proto = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
-        proto.providerBundleIdentifier = tunnelBundleId
-        proto.serverAddress = "ResProxy"
-        // Kill switch: with includeAllNetworks iOS sends nothing outside the tunnel, even while it (re)connects. Not for
-        // the tailnet alone (proxy off): everything but the tailnet goes direct there.
-        proto.includeAllNetworks = settings.killSwitch && proxy
-        proto.excludeLocalNetworks = settings.bypassLan
-        proto.disconnectOnSleep = false
-        m.protocolConfiguration = proto
-        m.localizedDescription = "ResProxy"
-        m.isEnabled = true
-        let wantOnDemand = onDemand ?? (settings.autoConnect && m.isOnDemandEnabled)
-        let rule = NEOnDemandRuleConnect()
-        rule.interfaceTypeMatch = .any
-        m.onDemandRules = [rule]
-        m.isOnDemandEnabled = wantOnDemand
-        try await m.saveToPreferences()
-        try await m.loadFromPreferences()
-        if manager == nil { observe(m) }
-        manager = m
+        let had = manager
+        let m = try await vpn.save(onDemand: onDemand, proxy: proxy)
+        if had !== m { observe(m) }
         return m
     }
 
@@ -210,7 +198,9 @@ final class AppModel: ObservableObject {
     /// The tailnet switch: on while the setting is on and the tunnel runs (with the VPN off, turning it on starts it).
     var tailnetOn: Bool { settings.tailnet.enabled && isActive }
     /// The proxy (the home power button) is on: the tunnel runs in proxy mode.
-    var proxyActive: Bool { isActive && status.phase != .TAILNET_ONLY }
+    var proxyActive: Bool { isActive && status.phase != .TAILNET_ONLY && status.phase != .PAUSED }
+    /// The proxy is paused: traffic goes direct until `status.pausedUntil`.
+    var paused: Bool { isActive && status.phase == .PAUSED }
     /// The tunnel runs for the tailnet alone.
     var tailnetOnly: Bool { isActive && status.phase == .TAILNET_ONLY }
 
@@ -226,13 +216,9 @@ final class AppModel: ObservableObject {
             return
         }
         do {
-            if tailnetOnly && !settings.killSwitch {
-                _ = await send(TunnelMessage(.proxyOn))
-            } else {
-                if tailnetOnly { await stopAndWait() }
-                let m = try await saveManager(onDemand: settings.autoConnect, proxy: true)
-                try m.connection.startVPNTunnel(options: ["mode": "proxy" as NSString])
-            }
+            let had = manager
+            try await vpn.connect()
+            if let m = manager, had !== m { observe(m) }
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
             startPolling()
         } catch {
@@ -240,45 +226,33 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Turns the proxy off. With the tailnet on, the tunnel keeps running for it alone.
-    func disconnect() async {
-        updateSettings { $0.wasConnected = false }
-        guard let m = manager else { return }
-        if settings.tailnet.enabled && isActive {
-            if settings.killSwitch {
-                // includeAllNetworks would keep sending everything into a tunnel that routes only the tailnet.
-                await stopAndWait()
-                await startTailnetOnly()
-            } else {
-                _ = await send(TunnelMessage(.proxyOff))
-            }
-            return
+    /// Proxy off for a while (traffic direct, the tailnet stays), back by itself.
+    func pause(minutes: Int) async {
+        error = nil
+        do {
+            try await vpn.pause(minutes: minutes)
+            startPolling()
+        } catch {
+            self.error = "Couldn't pause: \(error.localizedDescription)"
         }
-        // On-demand would bring it right back.
-        if m.isOnDemandEnabled {
-            m.isOnDemandEnabled = false
-            try? await m.saveToPreferences()
-        }
-        m.connection.stopVPNTunnel()
     }
 
-    /// Stops the tunnel and waits (up to 5 s) until iOS reports it down, keeping on-demand from restarting it meanwhile.
-    private func stopAndWait() async {
-        guard let m = manager else { return }
-        if m.isOnDemandEnabled {
-            m.isOnDemandEnabled = false
-            try? await m.saveToPreferences()
-        }
-        m.connection.stopVPNTunnel()
-        for _ in 0..<50 where m.connection.status != .disconnected && m.connection.status != .invalid {
-            try? await Task.sleep(nanoseconds: 100_000_000)
-        }
+    /// Turns the proxy off. With the tailnet on, the tunnel keeps running for it alone.
+    func disconnect() async {
+        #if DEBUG
+        if demo { return }
+        #endif
+        await vpn.disconnect()
+        settings = store.settings()
     }
+
+    private func stopAndWait() async { await vpn.stopAndWait() }
 
     private func startTailnetOnly() async {
         do {
-            let m = try await saveManager(onDemand: settings.autoConnect, proxy: false)
-            try m.connection.startVPNTunnel(options: ["mode": "tailnet" as NSString])
+            let had = manager
+            try await vpn.startTailnetOnly()
+            if let m = manager, had !== m { observe(m) }
             startPolling()
         } catch {
             self.error = "Couldn't start the VPN: \(error.localizedDescription)"
@@ -366,17 +340,8 @@ final class AppModel: ObservableObject {
     // MARK: tunnel messages
 
     func send(_ msg: TunnelMessage) async -> TunnelReply? {
-        guard let session = manager?.connection as? NETunnelProviderSession, isActive,
-              let data = try? JSONEncoder().encode(msg) else { return nil }
-        return await withCheckedContinuation { cont in
-            do {
-                try session.sendProviderMessage(data) { reply in
-                    cont.resume(returning: reply.flatMap { try? JSONDecoder().decode(TunnelReply.self, from: $0) })
-                }
-            } catch {
-                cont.resume(returning: nil)
-            }
-        }
+        guard isActive else { return nil }
+        return await vpn.send(msg)
     }
 
     #if DEBUG
@@ -450,7 +415,7 @@ final class AppModel: ObservableObject {
         // tunnel, so only when one of those changed.
         if manager != nil && (before.killSwitch != settings.killSwitch || before.bypassLan != settings.bypassLan || before.autoConnect != settings.autoConnect) {
             let onDemand = settings.autoConnect && isActive
-            let proxy = !tailnetOnly
+            let proxy = !tailnetOnly && !paused
             Task { try? await saveManager(onDemand: onDemand, proxy: proxy) }
         }
     }

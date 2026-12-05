@@ -194,6 +194,15 @@ public final class SharedStore: @unchecked Sendable {
     }
 
     /// Last status the tunnel wrote (the app reads it when the tunnel isn't answering messages).
+    /// A pause in progress (ms; nil = none). Not a setting: never in backups, never synced.
+    public func pausedUntil(now: Int64 = nowMs()) -> Int64? {
+        guard let p = readJSON("pause.json", PauseRecord.self), p.until > now else { return nil }
+        return p.until
+    }
+    public func setPausedUntil(_ until: Int64?) {
+        if let until { writeJSON("pause.json", PauseRecord(until: until)) } else { try? FileManager.default.removeItem(at: file("pause.json")) }
+    }
+
     public func lastStatus() -> TunnelStatus? { readJSON("status.json", TunnelStatus.self) }
     public func saveStatus(_ s: TunnelStatus) { writeJSON("status.json", s) }
 

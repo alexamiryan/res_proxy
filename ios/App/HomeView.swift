@@ -29,7 +29,7 @@ struct HomeView: View {
         }
     }
     /// The proxy is on (the tunnel may also run for the tailnet alone: TAILNET_ONLY, power button off).
-    private var active: Bool { phase != .DISCONNECTED && phase != .ERROR && phase != .TAILNET_ONLY }
+    private var active: Bool { phase != .DISCONNECTED && phase != .ERROR && phase != .TAILNET_ONLY && phase != .PAUSED }
     /// The active chain ends in a proxy (account, location, New IP apply).
     private var hasProxy: Bool { s.chain.hop(.PROXY) != nil }
 
@@ -41,6 +41,19 @@ struct HomeView: View {
                 PowerButton(color: stateColor, busy: phase == .CONNECTING || phase == .ROTATING) { tapPower() }
                 Spacer().frame(height: 16)
                 Text(phaseLabel).font(.title2.weight(.semibold)).multilineTextAlignment(.center)
+                if phase == .PAUSED, let until = st.pausedUntil {
+                    let d = Date(timeIntervalSince1970: Double(until) / 1000)
+                    Text("Apps use your real IP. The proxy comes back at \(d.formatted(date: .omitted, time: .shortened)) (in \(Text(d, style: .relative))). Tap the button to resume now.")
+                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 4)
+                }
+                if active {
+                    Menu {
+                        ForEach(PauseRecord.choices, id: \.self) { m in
+                            Button("\(m) minutes") { Task { await model.pause(minutes: m) } }
+                        }
+                    } label: { Label("Pause", systemImage: "pause.circle").font(.subheadline) }
+                    .padding(.top, 4)
+                }
                 if let m = st.message ?? model.error {
                     Text(m).font(.subheadline).multilineTextAlignment(.center)
                         .foregroundStyle(phase == .CONNECTED && model.error == nil ? Color.accentColor : Brand.down)
@@ -129,6 +142,7 @@ struct HomeView: View {
         case .CONNECTING, .ROTATING: return Brand.pending
         case .PROXY_DOWN, .ERROR: return Brand.down
         case .DISCONNECTED, .TAILNET_ONLY: return Brand.idle
+        case .PAUSED: return Brand.pending
         }
     }
 
@@ -141,6 +155,7 @@ struct HomeView: View {
         case .ROTATING: return "Getting a new IP…"
         case .PROXY_DOWN: return hasProxy ? "Proxy down · traffic blocked" : "Connection down · traffic blocked"
         case .ERROR: return "Connection failed"
+        case .PAUSED: return "Paused · traffic goes direct"
         }
     }
 

@@ -3,8 +3,9 @@
 
     python3 ios/scripts/gen-project.py
 
-Targets: ResProxy (app, ios/App) and ResProxyTunnel (packet tunnel extension, ios/Tunnel), both using the local
-Swift package ios/ResProxyCore. The tunnel links the native libs built by ios/scripts/build-native.sh (run as a
+Targets: ResProxy (app, ios/App), ResProxyTunnel (packet tunnel extension, ios/Tunnel) and ResProxyWidget (widget and
+Control Center control, ios/Widget), all using the local Swift package ios/ResProxyCore; ios/Shared is compiled into
+the app and the widget. The tunnel links the native libs built by ios/scripts/build-native.sh (run as a
 build phase). IDs are derived from names, so the output is stable and diffs stay small.
 """
 import hashlib
@@ -16,7 +17,9 @@ ROOT = os.path.dirname(IOS)
 TEAM = os.environ.get("RP_TEAM", "DK366LFCDT")
 BUNDLE = os.environ.get("RP_BUNDLE", "dev.resproxy")
 GROUP = "group." + BUNDLE
-MIN_IOS = "16.0"
+MIN_IOS = "17.0"
+# RP_NO_WIDGET=1 leaves the widget target out (e.g. no signing profile for <bundle>.widget yet).
+WIDGET = os.environ.get("RP_NO_WIDGET", "") == ""
 
 try:
     COUNT = subprocess.check_output(["git", "-C", ROOT, "rev-list", "--count", "HEAD"], text=True).strip()
@@ -61,7 +64,7 @@ def ftype(name):
 
 # ---------- groups and file references ----------
 groups = {}
-for folder in ["App", "Tunnel"]:
+for folder in ["App", "Tunnel", "Shared", "Widget"]:
     children = []
     for name in sorted(os.listdir(os.path.join(IOS, folder))):
         if name.startswith("."):
@@ -73,13 +76,14 @@ for folder in ["App", "Tunnel"]:
 pkg_ref = obj(uid("pkgref"), "XCLocalSwiftPackageReference", relativePath="ResProxyCore")
 core_folder = obj(uid("file", "ResProxyCore"), "PBXFileReference", lastKnownFileType="wrapper", path="ResProxyCore", sourceTree="<group>")
 app_product = obj(uid("product", "app"), "PBXFileReference", explicitFileType="wrapper.application", includeInIndex=0, path="ResProxy.app", sourceTree="BUILT_PRODUCTS_DIR")
+widget_product = obj(uid("product", "widget"), "PBXFileReference", explicitFileType="wrapper.app-extension", includeInIndex=0, path="ResProxyWidget.appex", sourceTree="BUILT_PRODUCTS_DIR")
 ext_product = obj(uid("product", "ext"), "PBXFileReference", explicitFileType="wrapper.app-extension", includeInIndex=0, path="ResProxyTunnel.appex", sourceTree="BUILT_PRODUCTS_DIR")
-products = obj(uid("group", "Products"), "PBXGroup", children=[app_product, ext_product], name="Products", sourceTree="<group>")
+products = obj(uid("group", "Products"), "PBXGroup", children=[app_product, ext_product, widget_product], name="Products", sourceTree="<group>")
 fw = []
-for lib in ["NetworkExtension.framework"]:
+for lib in ["NetworkExtension.framework", "WidgetKit.framework", "SwiftUI.framework"]:
     fw.append(obj(uid("fw", lib), "PBXFileReference", lastKnownFileType="wrapper.framework", name=lib, path="System/Library/Frameworks/" + lib, sourceTree="SDKROOT"))
 frameworks = obj(uid("group", "Frameworks"), "PBXGroup", children=fw, name="Frameworks", sourceTree="<group>")
-main_group = obj(uid("group", "main"), "PBXGroup", children=[core_folder, groups["App"], groups["Tunnel"], frameworks, products], sourceTree="<group>")
+main_group = obj(uid("group", "main"), "PBXGroup", children=[core_folder, groups["App"], groups["Shared"], groups["Tunnel"], groups["Widget"], frameworks, products], sourceTree="<group>")
 
 
 def build_files(target, folder, exts):
@@ -131,6 +135,25 @@ ext_settings = {
     "DEAD_CODE_STRIPPING": "YES", "ENABLE_BITCODE": "NO",
 }
 
+widget_settings = {
+    "PRODUCT_NAME": "ResProxyWidget", "PRODUCT_BUNDLE_IDENTIFIER": BUNDLE + ".widget", "INFOPLIST_FILE": "Widget/Info.plist",
+    "CODE_SIGN_ENTITLEMENTS": "Widget/ResProxyWidget.entitlements", "SKIP_INSTALL": "YES", "APPLICATION_EXTENSION_API_ONLY": "YES",
+    "LD_RUNPATH_SEARCH_PATHS": "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks", "RP_APP_GROUP": GROUP,
+    "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor", "ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME": "WidgetBackground",
+}
+
+# ---------- widget target ----------
+widget_dep, widget_core_bf = core_dep("widget")
+widget_sources = obj(uid("phase", "widget", "sources"), "PBXSourcesBuildPhase", buildActionMask=2147483647,
+                     files=build_files("widget", "Widget", {".swift"}) + build_files("widget", "Shared", {".swift"}), runOnlyForDeploymentPostprocessing=0)
+widget_resources = obj(uid("phase", "widget", "resources"), "PBXResourcesBuildPhase", buildActionMask=2147483647, files=build_files("widget", "Widget", {".xcassets"}), runOnlyForDeploymentPostprocessing=0)
+widget_fw = [obj(uid("bf", "widget", f), "PBXBuildFile", fileRef=f) for f in fw]
+widget_frameworks = obj(uid("phase", "widget", "frameworks"), "PBXFrameworksBuildPhase", buildActionMask=2147483647, files=[widget_core_bf] + widget_fw, runOnlyForDeploymentPostprocessing=0)
+widget_target = obj(uid("target", "widget"), "PBXNativeTarget", buildConfigurationList=config_list("widget", widget_settings),
+                    buildPhases=[widget_sources, widget_frameworks, widget_resources], buildRules=[], dependencies=[], name="ResProxyWidget",
+                    packageProductDependencies=[widget_dep], productName="ResProxyWidget", productReference=widget_product,
+                    productType="com.apple.product-type.app-extension")
+
 # ---------- tunnel target ----------
 ext_dep, ext_core_bf = core_dep("ext")
 ext_sources = obj(uid("phase", "ext", "sources"), "PBXSourcesBuildPhase", buildActionMask=2147483647, files=build_files("ext", "Tunnel", {".swift", ".c"}), runOnlyForDeploymentPostprocessing=0)
@@ -146,27 +169,32 @@ ext_target = obj(uid("target", "ext"), "PBXNativeTarget", buildConfigurationList
 
 # ---------- app target ----------
 app_dep, app_core_bf = core_dep("app")
-app_sources = obj(uid("phase", "app", "sources"), "PBXSourcesBuildPhase", buildActionMask=2147483647, files=build_files("app", "App", {".swift"}), runOnlyForDeploymentPostprocessing=0)
+app_sources = obj(uid("phase", "app", "sources"), "PBXSourcesBuildPhase", buildActionMask=2147483647,
+                  files=build_files("app", "App", {".swift"}) + build_files("app", "Shared", {".swift"}), runOnlyForDeploymentPostprocessing=0)
 app_resources = obj(uid("phase", "app", "resources"), "PBXResourcesBuildPhase", buildActionMask=2147483647, files=build_files("app", "App", {".xcassets"}), runOnlyForDeploymentPostprocessing=0)
 ne_bf_app = obj(uid("bf", "app", "NE"), "PBXBuildFile", fileRef=fw[0])
 app_frameworks = obj(uid("phase", "app", "frameworks"), "PBXFrameworksBuildPhase", buildActionMask=2147483647, files=[app_core_bf, ne_bf_app], runOnlyForDeploymentPostprocessing=0)
+embed_widget_bf = obj(uid("bf", "app", "embedwidget"), "PBXBuildFile", fileRef=widget_product, settings={"ATTRIBUTES": ["RemoveHeadersOnCopy"]})
 embed_bf = obj(uid("bf", "app", "embed"), "PBXBuildFile", fileRef=ext_product, settings={"ATTRIBUTES": ["RemoveHeadersOnCopy"]})
 embed = obj(uid("phase", "app", "embed"), "PBXCopyFilesBuildPhase", buildActionMask=2147483647, dstPath="", dstSubfolderSpec=13,
-            files=[embed_bf], name="Embed App Extensions", runOnlyForDeploymentPostprocessing=0)
+            files=[embed_bf] + ([embed_widget_bf] if WIDGET else []), name="Embed App Extensions", runOnlyForDeploymentPostprocessing=0)
 proxy = obj(uid("proxy", "ext"), "PBXContainerItemProxy", containerPortal=uid("project"), proxyType=1, remoteGlobalIDString=ext_target, remoteInfo="ResProxyTunnel")
 dep = obj(uid("dep", "ext"), "PBXTargetDependency", target=ext_target, targetProxy=proxy)
+wproxy = obj(uid("proxy", "widget"), "PBXContainerItemProxy", containerPortal=uid("project"), proxyType=1, remoteGlobalIDString=widget_target, remoteInfo="ResProxyWidget")
+wdep = obj(uid("dep", "widget"), "PBXTargetDependency", target=widget_target, targetProxy=wproxy)
 app_target = obj(uid("target", "app"), "PBXNativeTarget", buildConfigurationList=config_list("app", app_settings),
-                 buildPhases=[app_sources, app_frameworks, app_resources, embed], buildRules=[], dependencies=[dep], name="ResProxy",
+                 buildPhases=[app_sources, app_frameworks, app_resources, embed], buildRules=[], dependencies=[dep] + ([wdep] if WIDGET else []), name="ResProxy",
                  packageProductDependencies=[app_dep], productName="ResProxy", productReference=app_product,
                  productType="com.apple.product-type.application")
 
 obj(uid("project"), "PBXProject",
     attributes={"BuildIndependentTargetsInParallel": 1, "LastSwiftUpdateCheck": 1600, "LastUpgradeCheck": 1600,
-                "TargetAttributes": {app_target: {"CreatedOnToolsVersion": "16.0"}, ext_target: {"CreatedOnToolsVersion": "16.0"}}},
+                "TargetAttributes": {app_target: {"CreatedOnToolsVersion": "16.0"}, ext_target: {"CreatedOnToolsVersion": "16.0"},
+                                     widget_target: {"CreatedOnToolsVersion": "16.0"}}},
     buildConfigurationList=config_list("project", project_settings, proj_debug, proj_release),
     compatibilityVersion="Xcode 14.0", developmentRegion="en", hasScannedForEncodings=0, knownRegions=["en", "Base"],
     mainGroup=main_group, packageReferences=[pkg_ref], productRefGroup=products, projectDirPath="", projectRoot="",
-    targets=[app_target, ext_target])
+    targets=[app_target, ext_target] + ([widget_target] if WIDGET else []))
 
 
 # ---------- serialize ----------

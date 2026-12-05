@@ -295,3 +295,22 @@ final class LocationTests: XCTestCase {
         XCTAssertEqual(Locations.flag("us"), "🇺🇸")
     }
 }
+
+final class PauseTests: XCTestCase {
+    func testPause() {
+        XCTAssertEqual(PauseRecord.until(minutes: 15, now: 1000), 1000 + 15 * 60_000)
+        XCTAssertEqual(PauseRecord.until(minutes: 0, now: 0), 60_000)
+        XCTAssertEqual(PauseRecord.until(minutes: 99999, now: 0), 1440 * 60_000)
+        XCTAssertEqual(PauseRecord.remaining(5000, now: 1000), 4000)
+        XCTAssertNil(PauseRecord.remaining(1000, now: 1000))
+        XCTAssertNil(PauseRecord.remaining(nil))
+        var st = TunnelStatus(phase: .PAUSED)
+        XCTAssertFalse(st.isActive)
+        st.phase = .CONNECTED
+        XCTAssertTrue(st.isActive)
+        // Old apps' messages decode; minutes travel.
+        let m = try! JSONDecoder().decode(TunnelMessage.self, from: Data(#"{"cmd":"pause","minutes":15}"#.utf8))
+        XCTAssertEqual(m.cmd, .pause)
+        XCTAssertEqual(m.minutes, 15)
+    }
+}
