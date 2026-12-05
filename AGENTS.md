@@ -359,6 +359,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 | `App/SpeedViews.swift` | `SpeedTestView` (home → Exit IP card → Speed test): the bridge's `speedTest` (`cmd/resproxy-helper/speedtest.go`, Cloudflare `__down` / `__up`, ≤ 25 MB down + 10 MB up, 8 s each, through the chain outside the gate) and per-hop latency (`exitPingMs` from `tailnetPingExit`: disco, ICMP for Mullvad nodes; `vpnPingMs`; `proxyPingMs`), also shown on the route card's hop rows |
 | `App/RulesViews.swift` | Settings → Site rules: list (toggle, reorder, delete), the rule chains' status from the tunnel, `RuleEditor` (sites one per line, target Direct / Blocked / a chain) |
 | `App/DnsViews.swift` | Settings → DNS (default DNS, saved servers: presets or custom, swipe to delete with the chains that use it), `DnsServerEditor`, `DnsPicker` (default or a chain: Default / Automatic / ordered saved servers) |
+| `App/ImportViews.swift` | Settings → Import (QR scanner, paste, file; preview then save a VPN profile / add proxies / add a chain / open the backup import), `ShareChainView` (chain strip → Share…: link + QR, VPN profile only when ticked), `onOpenURL` for `resproxy://` links and `.conf` files (`AppModel.incoming`). Core: `ResProxyCore/Imports.swift` (`Importer.classify`, `ChainShare`, `shareChain` / `importChain`) |
 | `App/TailnetView.swift` | Tailnet page (setup: auth key or browser sign-in, then "Add this iPhone"; joined: on/off, finish sign-in, expiry, devices, Advanced = name / coordination server, remove) and `TailnetHomeCard` |
 | `scripts/gen-project.py` | Writes `ResProxy.xcodeproj` (no XcodeGen). Re-run after adding/removing files; don't hand-edit the pbxproj. On Windows it writes CRLF (convert to LF) and stamps the version with the commit count |
 | `scripts/build-native.sh` | Builds `build/native/<sdk>/libhev.a` + `libresproxy.a` (Go) and headers; the tunnel target runs it as a build phase |
@@ -373,8 +374,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 - Install/launch on the phone: `xcrun devicectl device install app --device <udid> build/dd/Build/Products/Debug-iphoneos/ResProxy.app`.
   Logs: `xcrun devicectl device …` or Console.app, subsystem `dev.resproxy.tunnel`.
 - Packet tunnels don't run in the Simulator; test the VPN on a device. The UI does: Debug builds take launch env
-  `RP_DEMO=1` (sample account + connected status in memory, nothing saved), `RP_SCREEN=settings|vpn|protection|reputation|advanced|backup|account|vpnpicker|exitpicker|dns|rules|providers|proxypicker|tailnet|tailnetsetup`
-  and `RP_SCROLL=1` (Home scrolled to the bottom), e.g. `SIMCTL_CHILD_RP_DEMO=1 xcrun simctl launch <sim> dev.resproxy`,
+  `RP_DEMO=1` (sample account + connected status in memory, nothing saved), `RP_SCREEN=settings|import|share|vpn|protection|reputation|advanced|backup|account|vpnpicker|exitpicker|dns|rules|providers|proxypicker|tailnet|tailnetsetup`
+  (`import` shows the text in `RP_IMPORT`) and `RP_SCROLL=1` (Home scrolled to the bottom), e.g. `SIMCTL_CHILD_RP_DEMO=1 xcrun simctl launch <sim> dev.resproxy`,
   then `xcrun simctl io <sim> screenshot x.png`. Demo edits (chain switches etc.) stay in memory.
 - Tunnel log: Settings → Diagnostics (`diag.log` in the App Group, written by `TunnelController`'s `log`, also to the
   unified log at notice level). devicectl can't read the App Group, so Debug builds copy `diag.log`, `status.json` and

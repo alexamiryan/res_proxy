@@ -40,6 +40,8 @@ final class AppModel: ObservableObject {
     @Published var accounts: [Account]
     @Published var apiKeys: ApiKeys
     @Published var vpnProfiles: [VpnProfile]
+    /// A link or file opened with the app, shown on the Import page.
+    @Published var incoming: IncomingImport?
     @Published var mullvad: MullvadAccount?
     @Published var status = TunnelStatus()
     @Published var vpnState: NEVPNStatus = .invalid

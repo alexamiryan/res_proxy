@@ -161,3 +161,71 @@ final class ChainsTests: XCTestCase {
         XCTAssertNil(DnsServer.kind("dns.google"))
     }
 }
+
+final class ImportsTests: XCTestCase {
+    let wg = """
+    [Interface]
+    PrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=
+    Address = 10.64.0.2/32
+    DNS = 10.64.0.1
+
+    [Peer]
+    PublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=
+    AllowedIPs = 0.0.0.0/0
+    Endpoint = nl-ams-wg-001.relays.mullvad.net:51820
+    """
+
+    func testClassify() {
+        guard case .wireguard(_, let name) = Importer.classify(wg) else { return XCTFail("wg") }
+        XCTAssertEqual(name, "nl-ams-wg-001")
+        if case .wireguard(_, let n) = Importer.classify(wg, name: "home") { XCTAssertEqual(n, "home") } else { XCTFail() }
+        guard case .proxies(_, let n) = Importer.classify("1.2.3.4:8080:u:p\n5.6.7.8:9090:u2:p2") else { return XCTFail("proxies") }
+        XCTAssertEqual(n, 2)
+        XCTAssertEqual(Importer.classify("resproxy-backup-v1:abc"), .backup("resproxy-backup-v1:abc"))
+        XCTAssertEqual(Importer.classify("hello there"), .unknown)
+        XCTAssertEqual(Importer.classify("  "), .unknown)
+        XCTAssertEqual(Importer.classify("resproxy://chain?d=!!!"), .unknown)
+    }
+
+    func testShareLinkRoundTrip() {
+        var s = AppSettings()
+        let p = VpnProfile(id: "p1", name: "Home WG", config: wg)
+        s.dnsServers = [DnsServer(id: "d1", name: "Quad9", address: "https://dns.quad9.net/dns-query")]
+        var c = Chain(id: "c1", name: "Work", hops: [.vpn("wg:p1"), .proxy(.IPROYAL, .ISP, proxyId: "x9")])
+        c.dns = ChainDns(mode: .CUSTOM, servers: ["d1", "1.1.1.1"])
+        s.chains = [c]
+        let share = s.shareChain(c, profile: p)
+        XCTAssertEqual(share.chain.hops[1].proxyId, "")
+        XCTAssertEqual(share.chain.dns.servers, ["https://dns.quad9.net/dns-query", "1.1.1.1"])
+        XCTAssertNotNil(share.chain.badIpAction)
+        let link = share.link
+        XCTAssertTrue(link.hasPrefix(ChainShare.prefix))
+        let payload = link.dropFirst(ChainShare.prefix.count)
+        XCTAssertFalse(payload.contains("+") || payload.contains("/") || payload.contains("="))
+        XCTAssertEqual(ChainShare.parse(link), share)
+        XCTAssertEqual(ChainShare.parse(link + "&x=1"), share)
+        guard case .chain(let got) = Importer.classify(link) else { return XCTFail("chain") }
+        XCTAssertEqual(got.vpnProfile?.config, wg)
+        // Without the profile only the hop's reference travels.
+        XCTAssertNil(s.shareChain(c).vpnProfile)
+        XCTAssertNil(s.shareChain(Chain(name: "x", hops: [.vpn("mullvad:se")]), profile: p).vpnProfile)
+
+        // Importing: new id, free name, profile added once, DNS back to the saved server.
+        var r = AppSettings()
+        r.dnsServers = s.dnsServers
+        r.chains = [Chain(id: "z", name: "Work", hops: [])]
+        let (id, profiles) = r.importChain(got, profiles: [])
+        XCTAssertNotEqual(id, "c1")
+        let imported = r.chains.first { $0.id == id }!
+        XCTAssertEqual(imported.name, "Work 2")
+        XCTAssertEqual(profiles.count, 1)
+        XCTAssertNotEqual(profiles[0].id, "p1")
+        XCTAssertEqual(imported.hops[0].vpn, "wg:" + profiles[0].id)
+        XCTAssertEqual(imported.dns.servers, ["d1", "1.1.1.1"])
+        // The same config again: reuses the profile.
+        let (id2, profiles2) = r.importChain(got, profiles: profiles)
+        XCTAssertEqual(profiles2.count, 1)
+        XCTAssertEqual(r.chains.first { $0.id == id2 }!.name, "Work 3")
+        XCTAssertEqual(r.chains.first { $0.id == id2 }!.hops[0].vpn, "wg:" + profiles[0].id)
+    }
+}

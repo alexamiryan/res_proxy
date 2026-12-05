@@ -24,10 +24,21 @@ struct ResProxyApp: App {
 }
 
 struct RootView: View {
+    @EnvironmentObject var model: AppModel
+
     var body: some View {
         // First run shows the welcome card inline on Home, like Android.
         NavigationStack { start }
             .tint(Brand.green)
+            // resproxy://chain?d=… links and files (.conf, proxy lists) opened with the app.
+            .onOpenURL { url in model.incoming = AppModel.importText(url) }
+            .sheet(item: $model.incoming) { i in
+                NavigationStack {
+                    ImportView(initial: i)
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { model.incoming = nil } } }
+                }
+                .tint(Brand.green)
+            }
     }
 
     @ViewBuilder var start: some View {
@@ -47,6 +58,8 @@ struct RootView: View {
         case "exitpicker": ExitNodePicker()
         case "dns": DnsSettingsView()
         case "rules": NavigationStack { RulesView() }
+        case "share": ShareChainView(chain: model.settings.chain)
+        case "import": ImportView(initial: IncomingImport(text: ProcessInfo.processInfo.environment["RP_IMPORT"] ?? ""))
         case "tailnet", "tailnetsetup": TailnetView()
         default: HomeView()
         }

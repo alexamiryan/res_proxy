@@ -8,6 +8,7 @@ import SwiftUI
 struct ChainStrip: View {
     @EnvironmentObject var model: AppModel
     @State private var renaming: Chain?
+    @State private var sharing: Chain?
     @State private var newName = ""
     @State private var deleting: Chain?
 
@@ -31,6 +32,7 @@ struct ChainStrip: View {
                     .contextMenu {
                         Button { newName = c.name; renaming = c } label: { Label("Rename", systemImage: "pencil") }
                         Button { model.addChain(copying: c.id) } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
+                        Button { sharing = c } label: { Label("Share…", systemImage: "qrcode") }
                         if s.chains.count > 1 {
                             Button(role: .destructive) { deleting = c } label: { Label("Delete", systemImage: "trash") }
                         }
@@ -48,6 +50,7 @@ struct ChainStrip: View {
             .padding(.horizontal, 16)
         }
         .padding(.horizontal, -16)
+        .sheet(item: $sharing) { c in ShareChainView(chain: c) }
         .alert("Rename chain", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $newName)
             Button("Save") { if let c = renaming { model.renameChain(c.id, newName) } }

@@ -177,6 +177,23 @@ match a rule). A rule's chain runs next to the active one with its own reputatio
 exit IP passes (or the chain's `badIpAction` is `WARN`); rule chains never rotate. Android and Chrome store them for
 round trips (iOS runs them).
 
+### Chain links
+
+A chain to copy to another device: `resproxy://chain?d=<base64url(JSON), no padding>` (anything after `&` is ignored),
+shown as a link and a QR code. JSON: `{v: 1, chain: Chain, vpnProfile?: VpnProfile}`.
+
+- Sender: static proxy picks (`proxyId`) are dropped (the receiver uses its own account's proxies), saved DNS server ids
+  become their addresses, a missing `badIpAction` gets the settings-wide one. `vpnProfile` (with its private key) only
+  when the user ticks it, and only for the chain's own `wg:` hop. Mullvad hops carry the place only, never a device;
+  accounts and passwords never travel.
+- Receiver: shows the chain first; adds it under a new id, a free name (`Work`, `Work 2`, …); an included profile is
+  added under a new id unless the same config already exists (then the hop points at that one); DNS addresses equal to
+  a saved server's address become that server again. Hops the device can't use yet show as missing.
+
+The Import page (iOS: Settings → Import, Android to follow) takes a QR code, pasted text, a file or such a link and
+classifies it: a chain link, a backup (`resproxy-backup-v1:`), a WireGuard config (`[Interface]` that parses; named after
+the endpoint's first label or the file name), proxy lines (the pasted-list parser), else nothing.
+
 ## Provider presets
 
 Given a profile (account + settings + session), each preset builds the upstream endpoint. Targeting values are

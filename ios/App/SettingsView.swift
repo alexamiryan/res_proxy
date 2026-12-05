@@ -33,6 +33,9 @@ struct SettingsView: View {
                 NavigationLink { BackupView() } label: {
                     SettingLabel(title: "Backup & transfer", subtitle: "Copy this setup to other phones or browsers", icon: "arrow.up.doc.fill")
                 }
+                NavigationLink { ImportView() } label: {
+                    SettingLabel(title: "Import", subtitle: "QR code, link or file: VPN configs, proxies, chains", icon: "qrcode.viewfinder")
+                }
                 NavigationLink { UsageView() } label: { SettingLabel(title: "Data usage", subtitle: "Traffic per provider", icon: "chart.pie.fill") }
                 NavigationLink { RulesView() } label: {
                     SettingLabel(title: "Site rules", subtitle: s.rules.isEmpty ? "Send sites direct, block them or use another chain"

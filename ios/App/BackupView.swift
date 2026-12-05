@@ -101,9 +101,10 @@ private struct ExportSheet: View {
     }
 }
 
-private struct ImportSheet: View {
+struct ImportSheet: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    var initial = ""
     let done: (String) -> Void
     @State private var text = ""
     @State private var pass = ""
@@ -132,6 +133,7 @@ private struct ImportSheet: View {
             }
             .navigationTitle("Import backup")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { if text.isEmpty && !initial.isEmpty { text = initial; check() } }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.plainText, .text, .data]) { r in
                 if case .success(let url) = r {
