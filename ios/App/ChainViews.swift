@@ -66,6 +66,7 @@ struct RouteCard: View {
     let onVpn: () -> Void
     let onProxy: () -> Void
     @State private var showDns = false
+    @State private var confirmDirect: HopKind?
 
     private var s: AppSettings { model.settings }
     private var chain: Chain { s.chain }
@@ -112,6 +113,12 @@ struct RouteCard: View {
             .buttonStyle(.plain)
         }
         .sheet(isPresented: $showDns) { NavigationStack { DnsEditor() } }
+        .confirmationDialog("Remove the last hop?", isPresented: Binding(get: { confirmDirect != nil }, set: { if !$0 { confirmDirect = nil } }),
+                            titleVisibility: .visible) {
+            Button("Remove", role: .destructive) { if let k = confirmDirect { remove(k, confirmed: true) } }
+        } message: {
+            Text("“\(chain.name)” will then connect directly: sites see your real IP.")
+        }
     }
 
     private var exitNote: String {
@@ -199,7 +206,8 @@ struct RouteCard: View {
         }
     }
 
-    private func remove(_ k: HopKind) {
+    private func remove(_ k: HopKind, confirmed: Bool = false) {
+        if !confirmed && chain.hops.count == 1 { confirmDirect = k; return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         model.updateActiveChain { $0.hops.removeAll { $0.kind == k } }
     }

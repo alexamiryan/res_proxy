@@ -144,7 +144,7 @@ after a `PROXY` hop or a repeated kind.
 
 `dns.mode`: `AUTO` (default) or `CUSTOM`. `AUTO`: a proxy exit resolves names itself; a VPN exit uses the DNS of its
 config; an exit node gets 1.1.1.1 through it; no hops = the network's resolver. `CUSTOM`: `servers` in order, each an IP
-(DNS over TCP, port 53, through the chain) or an `https://` DoH URL (through the chain); with a proxy exit names are
+(DNS over TCP through the chain; port 53 unless given as `ip:port` or `[ipv6]:port`) or an `https://` DoH URL (through the chain); with a proxy exit names are
 then resolved first and the proxy is given the IP. Names are never resolved outside the chain.
 
 Legacy fields: the active chain is mirrored into `provider`, `proxyType`, `proxyId`, `location` (from its `PROXY` hop,

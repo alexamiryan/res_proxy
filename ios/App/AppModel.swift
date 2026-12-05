@@ -199,7 +199,8 @@ final class AppModel: ObservableObject {
     /// restarting it in proxy mode.
     func connect() async {
         error = nil
-        guard account(settings.provider).ready(settings.proxyType) else {
+        // Only a chain ending in a proxy needs a provider account (a VPN-only chain doesn't).
+        guard settings.chain.hop(.PROXY) == nil || account(settings.provider).ready(settings.proxyType) else {
             error = settings.proxyType == .RESIDENTIAL
                 ? "Add your \(settings.provider.label) account first (Settings → Providers)"
                 : "Add your \(settings.provider.label) \(settings.proxyType.shortLabel) proxies first (Settings → Providers)"

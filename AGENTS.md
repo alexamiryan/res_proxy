@@ -38,7 +38,8 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   save (straight on a decoded struct) is undone by the next decode.
 - iOS tunnel (slice 1): starts the active chain with the bridge's `chain` command; `profile` exists only when the chain
   ends in a proxy (`running` = a chain is up); no rotation for other exits; EXIT hops fail with a message for now.
-  Status has `chainId`, `hops`, `ipWarning`.
+  Status has `chainId`, `hops`, `ipWarning`. Data usage counts toward the current proxy hop's provider (none without a
+  proxy); changing `badIpAction` while connected re-checks the current IP.
 - Plan (Dec 2026): iOS first in device-tested slices (one active chain + home redesign + warn-only; then exit nodes incl.
   Mullvad ones, DNS, per-hop latency; then rules, imports, widgets / Shortcuts / pause, copying chains over the tailnet;
   VPN → tailnet last, it needs a patched tailscale), then Android. Exit nodes: `internal/tailnet/exitnode_test.go`

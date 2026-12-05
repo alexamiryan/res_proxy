@@ -90,6 +90,7 @@ final class TunnelController {
     /// What the running tunnel was built from; a change while connected rebuilds the affected part.
     private struct Keys: Equatable { var tun: String; var upstream: String }
     private var builtWith: Keys?
+    private var builtBadIpAction: BadIpAction = .BLOCK
 
     init(provider: NEPacketTunnelProvider) {
         self.provider = provider
@@ -341,6 +342,16 @@ final class TunnelController {
 
     private func applySettings() async {
         guard let built = builtWith, status.isActive else { return }
+        let action = store.settings().badIpAction
+        if action != builtBadIpAction {
+            builtBadIpAction = action
+            // Warn only ↔ block decides whether the current IP's traffic goes through: check again now.
+            if built.upstream == keys().upstream && built.tun == keys().tun {
+                log.info("bad-IP action is now \(action.rawValue), re-checking")
+                launchCheck(force: false)
+                return
+            }
+        }
         let now = keys()
         if now.tun != built.tun {
             log.info("routing settings changed, reapplying")
@@ -399,6 +410,7 @@ final class TunnelController {
             let hops = chain.hops.map(\.kind.rawValue)
             log.info("connect: chain “\(chain.name)” [\(hops.isEmpty ? "direct" : hops.joined(separator: " → "))]\(p.map { ", " + displayName($0, s) } ?? ""), VPN \(s.chainEnabled ? s.vpnExit : "off"), DNS \(chain.dns.mode == .CUSTOM ? chain.dns.servers.joined(separator: ", ") : "auto"), kill switch \(s.killSwitch ? "on" : "off")\(s.ipLocked ? ", IP kept" : "")\(s.badIpAction == .WARN ? ", bad IPs warn only" : "")")
             builtWith = keys()
+            builtBadIpAction = s.badIpAction
             status = TunnelStatus(phase: .CONNECTING)
             update {
                 $0.profileId = p.map(profileKey) ?? "chain:" + chain.id
@@ -415,7 +427,7 @@ final class TunnelController {
                 return fail("Couldn't set up the VPN interface: \(error.localizedDescription)", started)
             }
             started?(nil)
-            workers = [Task { await self.statsLoop(p?.provider.rawValue ?? "chain:" + chain.id) }, Task { await self.healthLoop() }, Task { await self.balanceLoop() }]
+            workers = [Task { await self.statsLoop() }, Task { await self.healthLoop() }, Task { await self.balanceLoop() }]
             startPathMonitor()
             guard await reloadChain() else { return }
             do {
@@ -789,6 +801,7 @@ final class TunnelController {
         gateOpen = false
         cleanIp = nil
         waitingForUser = false
+        update { $0.ipWarning = nil }
         _ = try? await Bridge.call("gate", ["open": false])
         if status.trafficBlocked != true { log.info("gate closed") }
         update { $0.trafficBlocked = true }
@@ -896,7 +909,9 @@ final class TunnelController {
         return (Int64(st["tailnetDown"] as? Int ?? 0), Int64(st["tailnetUp"] as? Int ?? 0))
     }
 
-    private func statsLoop(_ key: String) async {
+    /// Usage goes to the current proxy hop's provider (it follows chain switches while connected); a chain without a
+    /// proxy isn't provider traffic.
+    private func statsLoop() async {
         var last: (Int64, Int64) = (0, 0)
         var lastTs: (Int64, Int64)?
         var saved: (Int64, Int64) = (0, 0)
@@ -914,12 +929,12 @@ final class TunnelController {
             update { $0.downBps = dDown; $0.upBps = dUp; $0.sessionDown += dDown; $0.sessionUp += dUp }
             tick += 1
             if tick % 10 == 0 {
-                store.addUsage(key, down: status.sessionDown - saved.0, up: status.sessionUp - saved.1)
+                if let key = profile?.provider.rawValue { store.addUsage(key, down: status.sessionDown - saved.0, up: status.sessionUp - saved.1) }
                 saved = (status.sessionDown, status.sessionUp)
                 store.saveStatus(status)
             }
         }
-        store.addUsage(key, down: status.sessionDown - saved.0, up: status.sessionUp - saved.1)
+        if let key = profile?.provider.rawValue { store.addUsage(key, down: status.sessionDown - saved.0, up: status.sessionUp - saved.1) }
     }
 
     /// About hourly: providers' balances (traffic / time / money left) into the App Group, and low-balance alerts
