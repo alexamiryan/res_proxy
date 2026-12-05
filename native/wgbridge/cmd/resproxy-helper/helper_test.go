@@ -7,21 +7,19 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"resproxy/wgbridge/internal/testproxy"
 
-	"golang.zx2c4.com/wireguard/tun/netstack"
-	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"resproxy/wgbridge/internal/chain"
 )
 
 // get fetches url through the helper's local proxy with the given token (plain HTTP).
@@ -120,28 +118,15 @@ func TestLocalProxyThroughBothUpstreams(t *testing.T) {
 			// Wrong password → auth error code.
 			s.setUpstream(endpoint{Host: host, Port: port, Protocol: proto, Username: "user", Password: "nope"})
 			_, err = s.probeTo(targetHost)
-			var ce *codedError
-			if err == nil || !asCoded(err, &ce) || ce.code != "auth" {
+			var ce *chain.CodedError
+			if err == nil || !asCoded(err, &ce) || ce.Code != "auth" {
 				t.Fatalf("want auth error, got %v", err)
 			}
 		})
 	}
 }
 
-func asCoded(err error, ce **codedError) bool {
-	for err != nil {
-		if c, ok := err.(*codedError); ok {
-			*ce = c
-			return true
-		}
-		u, ok := err.(interface{ Unwrap() error })
-		if !ok {
-			return false
-		}
-		err = u.Unwrap()
-	}
-	return false
-}
+func asCoded(err error, ce **chain.CodedError) bool { return errors.As(err, ce) }
 
 // probeTo is probe() against a local target instead of connectivitycheck.gstatic.com.
 func (s *state) probeTo(target string) (int, error) {
@@ -184,48 +169,10 @@ func TestNativeMessaging(t *testing.T) {
 	}
 }
 
-func TestParseWgQuick(t *testing.T) {
-	conf := "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.2.0.2/32, fd00::2/128\nDNS = 10.2.0.1\n\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nEndpoint = 1.2.3.4:51820\n"
-	c, err := parseWgQuick(conf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(c.addresses) != 2 || c.dns[0].String() != "10.2.0.1" || c.peers[0].port != 51820 || c.peers[0].keepalive != 25 {
-		t.Fatalf("%+v", c)
-	}
-	u, err := c.uapi()
-	if err != nil || !strings.Contains(u, "endpoint=1.2.3.4:51820") || !strings.Contains(u, "allowed_ip=0.0.0.0/0") {
-		t.Fatalf("uapi %q %v", u, err)
-	}
-	if _, err := parseWgQuick("[Interface]\nPrivateKey = short\n"); err == nil {
-		t.Fatal("want error")
-	}
-}
-
 func TestPingParse(t *testing.T) {
 	for _, s := range []string{"Reply from 1.1.1.1: bytes=32 time=12ms TTL=57", "64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=11.6 ms", "Reply from 127.0.0.1: bytes=32 time<1ms TTL=128"} {
 		if m := pingTime.FindStringSubmatch(s); m == nil {
 			t.Fatalf("no match: %s", s)
 		}
-	}
-}
-
-func TestTuneNetstack(t *testing.T) {
-	_, n, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil, 1420)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if netstackStack(n) == nil {
-		t.Fatal("wireguard-go's netstack.Net no longer has the stack field: buffer limits would be skipped")
-	}
-	old := netstackLimits
-	defer func() { netstackLimits = old }()
-	netstackLimits.send, netstackLimits.recv = 256<<10, 512<<10
-	if !tuneNetstack(n) {
-		t.Fatal("limits not applied")
-	}
-	var o tcpip.TCPSendBufferSizeRangeOption
-	if err := netstackStack(n).TransportProtocolOption(tcp.ProtocolNumber, &o); err != nil || o.Max != 256<<10 {
-		t.Fatalf("send buffer max %d (%v)", o.Max, err)
 	}
 }

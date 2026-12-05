@@ -46,7 +46,7 @@ type tailnetDown struct{}
 
 func (tailnetDown) matches(host string) bool { return inTailnetRange(host) }
 func (tailnetDown) dial(context.Context, string, int) (net.Conn, error) {
-	return nil, &refusedError{"tailnet is not connected"}
+	return nil, &refusedError{Msg: "tailnet is not connected"}
 }
 
 // tailnetConns: connections relayed to the tailnet, kept apart from the proxy's (closeConns, gate, health, usage).

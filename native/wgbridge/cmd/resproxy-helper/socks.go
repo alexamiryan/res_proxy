@@ -363,7 +363,7 @@ func dialLan(host string, port int) (net.Conn, error) {
 	if _, err := netip.ParseAddr(host); err != nil {
 		addrs, err := net.DefaultResolver.LookupHost(ctx, host)
 		if err != nil || len(addrs) == 0 {
-			return nil, &refusedError{"can't resolve " + host}
+			return nil, &refusedError{Msg: "can't resolve " + host}
 		}
 		a, err := netip.ParseAddr(addrs[0])
 		if err != nil || !isPrivate(a) {

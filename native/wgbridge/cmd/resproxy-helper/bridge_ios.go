@@ -16,6 +16,8 @@ import (
 	"log"
 	"runtime/debug"
 	"unsafe"
+
+	"resproxy/wgbridge/internal/chain"
 )
 
 var iosServer = &server{state: newState()}
@@ -27,7 +29,7 @@ func init() {
 	log.SetFlags(0)
 	log.SetPrefix("bridge: ")
 	// Per-connection TCP buffers of the WireGuard chain: bounded, so many busy connections can't add up to the limit.
-	netstackLimits.send, netstackLimits.recv = 256<<10, 512<<10
+	chain.NetstackLimits.Send, chain.NetstackLimits.Recv = 256<<10, 512<<10
 	// The iOS tunnel opens the gate only after the reputation check.
 	iosServer.state.gate = newGate(false)
 }

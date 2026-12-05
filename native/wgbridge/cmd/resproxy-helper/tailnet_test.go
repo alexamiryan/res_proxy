@@ -25,7 +25,7 @@ func (f fakeTailnet) matches(host string) bool {
 func (f fakeTailnet) dial(ctx context.Context, host string, port int) (net.Conn, error) {
 	addr, ok := f.devices[strings.ToLower(host)]
 	if !ok {
-		return nil, &refusedError{host + " is not a device in the tailnet"}
+		return nil, &refusedError{Msg: host + " is not a device in the tailnet"}
 	}
 	var d net.Dialer
 	return d.DialContext(ctx, "tcp", addr)

@@ -1,4 +1,4 @@
-package main
+package chain
 
 import (
 	"bufio"
@@ -14,8 +14,8 @@ import (
 	"time"
 )
 
-// endpoint is the concrete upstream proxy (provider targeting/session already applied by the extension).
-type endpoint struct {
+// Endpoint is the concrete upstream proxy (provider targeting/session already applied by the extension).
+type Endpoint struct {
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
 	Protocol string `json:"protocol"` // SOCKS5 | HTTP
@@ -23,25 +23,25 @@ type endpoint struct {
 	Password string `json:"password"`
 }
 
-func (e endpoint) addr() string { return net.JoinHostPort(e.Host, strconv.Itoa(e.Port)) }
+func (e Endpoint) Addr() string { return net.JoinHostPort(e.Host, strconv.Itoa(e.Port)) }
 
 var (
-	// errAuth: the proxy rejected the credentials.
-	errAuth = errors.New("the proxy rejected the username/password")
+	// ErrAuth: the proxy rejected the credentials.
+	ErrAuth = errors.New("the proxy rejected the username/password")
 )
 
-// refusedError: the proxy works, but the target failed (SOCKS5 reply 1–8, HTTP 5xx on CONNECT). Doesn't count as a relay failure.
-type refusedError struct{ msg string }
+// RefusedError: the proxy works, but the target failed (SOCKS5 reply 1–8, HTTP 5xx on CONNECT). Doesn't count as a relay failure.
+type RefusedError struct{ Msg string }
 
-func (e *refusedError) Error() string { return e.msg }
+func (e *RefusedError) Error() string { return e.Msg }
 
-type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
-// dialUpstream opens a TCP tunnel to target (host:port) through the proxy. onRtt gets handshake round trips.
-func dialUpstream(ctx context.Context, dial dialFunc, ep endpoint, target string, onRtt func(time.Duration)) (net.Conn, error) {
-	c, err := dial(ctx, "tcp", ep.addr())
+// DialUpstream opens a TCP tunnel to target (host:port) through the proxy. onRtt gets handshake round trips.
+func DialUpstream(ctx context.Context, dial DialFunc, ep Endpoint, target string, onRtt func(time.Duration)) (net.Conn, error) {
+	c, err := dial(ctx, "tcp", ep.Addr())
 	if err != nil {
-		return nil, fmt.Errorf("can't reach the proxy %s: %w", ep.addr(), err)
+		return nil, fmt.Errorf("can't reach the proxy %s: %w", ep.Addr(), err)
 	}
 	if dl, ok := ctx.Deadline(); ok {
 		c.SetDeadline(dl)
@@ -61,7 +61,7 @@ func dialUpstream(ctx context.Context, dial dialFunc, ep endpoint, target string
 	return out, nil
 }
 
-func socks5Connect(c net.Conn, ep endpoint, target string, onRtt func(time.Duration)) error {
+func socks5Connect(c net.Conn, ep Endpoint, target string, onRtt func(time.Duration)) error {
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
 		return err
@@ -92,7 +92,7 @@ func socks5Connect(c net.Conn, ep endpoint, target string, onRtt func(time.Durat
 	case 2:
 		u, p := []byte(ep.Username), []byte(ep.Password)
 		if len(u) > 255 || len(p) > 255 {
-			return withCode("auth", errors.New("username/password too long for SOCKS5"))
+			return WithCode("auth", errors.New("username/password too long for SOCKS5"))
 		}
 		msg := append([]byte{1, byte(len(u))}, u...)
 		msg = append(msg, byte(len(p)))
@@ -102,13 +102,13 @@ func socks5Connect(c net.Conn, ep endpoint, target string, onRtt func(time.Durat
 		}
 		var r [2]byte
 		if _, err := io.ReadFull(c, r[:]); err != nil {
-			return withCode("auth", errAuth)
+			return WithCode("auth", ErrAuth)
 		}
 		if r[1] != 0 {
-			return withCode("auth", errAuth)
+			return WithCode("auth", ErrAuth)
 		}
 	case 0xff:
-		return withCode("auth", errors.New("the proxy needs a username/password"))
+		return WithCode("auth", errors.New("the proxy needs a username/password"))
 	default:
 		return fmt.Errorf("unsupported SOCKS5 auth method %d", hdr[1])
 	}
@@ -137,7 +137,7 @@ func socks5Connect(c net.Conn, ep endpoint, target string, onRtt func(time.Durat
 		return fmt.Errorf("proxy closed the connection: %w", err)
 	}
 	if rep[1] != 0 {
-		return &refusedError{fmt.Sprintf("proxy couldn't reach %s (SOCKS5 reply %d)", target, rep[1])}
+		return &RefusedError{fmt.Sprintf("proxy couldn't reach %s (SOCKS5 reply %d)", target, rep[1])}
 	}
 	var skip int
 	switch rep[3] {
@@ -171,7 +171,7 @@ func (b *bufConn) CloseWrite() error {
 	return nil
 }
 
-func httpConnect(c net.Conn, ep endpoint, target string, onRtt func(time.Duration)) (net.Conn, error) {
+func httpConnect(c net.Conn, ep Endpoint, target string, onRtt func(time.Duration)) (net.Conn, error) {
 	req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
 	if ep.Username != "" {
 		req += "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(ep.Username+":"+ep.Password)) + "\r\n"
@@ -194,21 +194,21 @@ func httpConnect(c net.Conn, ep endpoint, target string, onRtt func(time.Duratio
 	case resp.StatusCode == 200:
 		return &bufConn{c, br}, nil
 	case resp.StatusCode == 407:
-		return nil, withCode("auth", errAuth)
+		return nil, WithCode("auth", ErrAuth)
 	case resp.StatusCode >= 500:
-		return nil, &refusedError{fmt.Sprintf("proxy couldn't reach %s (%s)", target, resp.Status)}
+		return nil, &RefusedError{fmt.Sprintf("proxy couldn't reach %s (%s)", target, resp.Status)}
 	default:
 		return nil, fmt.Errorf("proxy answered %s", resp.Status)
 	}
 }
 
 // probe: GET /generate_204 through the proxy. Returns the round trip in ms.
-func probeUpstream(dial dialFunc, ep endpoint) (int, error) {
+func Probe(dial DialFunc, ep Endpoint) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	start := time.Now()
 	const host = "connectivitycheck.gstatic.com"
-	c, err := dialUpstream(ctx, dial, ep, host+":80", nil)
+	c, err := DialUpstream(ctx, dial, ep, host+":80", nil)
 	if err != nil {
 		return 0, err
 	}

@@ -61,7 +61,7 @@ func (r nodeRouter) matches(host string) bool { return r.n.IsTailnetHost(host) }
 func (r nodeRouter) dial(ctx context.Context, host string, port int) (net.Conn, error) {
 	c, err := r.n.Dial(ctx, host, port)
 	if err != nil {
-		return nil, &refusedError{err.Error()}
+		return nil, &refusedError{Msg: err.Error()}
 	}
 	return c, nil
 }

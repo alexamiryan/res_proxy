@@ -1,4 +1,4 @@
-package main
+package chain
 
 import (
 	"context"
@@ -20,12 +20,12 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-// wgTunnel is a userspace WireGuard interface whose TCP dials stay inside the tunnel.
-type wgTunnel struct {
-	dev *device.Device
-	net *netstack.Net
-	// tuned: netstackLimits were applied (iOS; reported in status so the tunnel log shows it).
-	tuned bool
+// WG is a userspace WireGuard interface whose TCP dials stay inside the tunnel.
+type WG struct {
+	Dev *device.Device
+	Net *netstack.Net
+	// tuned: NetstackLimits were applied (iOS; reported in status so the tunnel log shows it).
+	Tuned bool
 }
 
 type wgPeer struct {
@@ -36,7 +36,7 @@ type wgPeer struct {
 	keepalive               int
 }
 
-type wgConfig struct {
+type WGConfig struct {
 	privateKey []byte
 	addresses  []netip.Addr
 	dns        []netip.Addr
@@ -44,9 +44,9 @@ type wgConfig struct {
 	peers      []wgPeer
 }
 
-// parseWgQuick parses a wg-quick `.conf` (same rules as the Kotlin and TypeScript parsers).
-func parseWgQuick(text string) (*wgConfig, error) {
-	cfg := &wgConfig{mtu: 1280}
+// ParseWgQuick parses a wg-quick `.conf` (same rules as the Kotlin and TypeScript parsers).
+func ParseWgQuick(text string) (*WGConfig, error) {
+	cfg := &WGConfig{mtu: 1280}
 	section := ""
 	var peer map[string]string
 	key := func(v string) ([]byte, error) {
@@ -178,7 +178,7 @@ func parseWgQuick(text string) (*wgConfig, error) {
 }
 
 // uapi builds wireguard-go's IPC config; endpoint names are resolved here (outside the tunnel).
-func (c *wgConfig) uapi() (string, error) {
+func (c *WGConfig) uapi() (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "private_key=%s\nreplace_peers=true\n", hex.EncodeToString(c.privateKey))
 	for _, p := range c.peers {
@@ -204,8 +204,8 @@ func (c *wgConfig) uapi() (string, error) {
 	return b.String(), nil
 }
 
-func startWireGuard(conf string) (*wgTunnel, error) {
-	cfg, err := parseWgQuick(conf)
+func StartWireGuard(conf string) (*WG, error) {
+	cfg, err := ParseWgQuick(conf)
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +217,7 @@ func startWireGuard(conf string) (*wgTunnel, error) {
 	if err != nil {
 		return nil, err
 	}
-	tuned := tuneNetstack(n)
+	tuned := TuneNetstack(n)
 	d := device.NewDevice(t, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "wg: "))
 	if err := d.IpcSet(u); err != nil {
 		d.Close()
@@ -227,14 +227,14 @@ func startWireGuard(conf string) (*wgTunnel, error) {
 		d.Close()
 		return nil, err
 	}
-	return &wgTunnel{dev: d, net: n, tuned: tuned}, nil
+	return &WG{Dev: d, Net: n, Tuned: tuned}, nil
 }
 
-func (w *wgTunnel) stop() { w.dev.Close() }
+func (w *WG) Stop() { w.Dev.Close() }
 
 // handshake: latest handshake over all peers (zero if none yet).
-func (w *wgTunnel) handshake() time.Time {
-	s, err := w.dev.IpcGet()
+func (w *WG) Handshake() time.Time {
+	s, err := w.Dev.IpcGet()
 	if err != nil {
 		return time.Time{}
 	}
@@ -253,12 +253,12 @@ func (w *wgTunnel) handshake() time.Time {
 }
 
 // ping sends one ICMP echo through the tunnel and returns the round trip in ms.
-func (w *wgTunnel) ping(target string) (int, error) {
+func (w *WG) Ping(target string) (int, error) {
 	addr, err := netip.ParseAddr(target)
 	if err != nil {
 		return 0, err
 	}
-	c, err := w.net.DialPingAddr(netip.Addr{}, addr)
+	c, err := w.Net.DialPingAddr(netip.Addr{}, addr)
 	if err != nil {
 		return 0, err
 	}

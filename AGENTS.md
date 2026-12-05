@@ -301,7 +301,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 | `tailnet.go` | JNI for `dev.resproxy.net.Tailnet` (own lock, independent of the WireGuard chain) |
 | `internal/tailnet/` | cgo-free tailnet node: tsnet setup (logs off), SOCKS5 front that dials peers (and accepted subnet routes) only, inbound handler, encrypted state store, interface list from the app. `tailnet_test.go` runs two nodes against tailscale's in-process control server |
 | `cmd/tailnettest/` | Throwaway tailnet for manual tests (control server, DERP/STUN, peer `hostpeer` with HTTP on :8080; stdin `dial ip:port`) |
-| `cmd/resproxy-helper/` | Extension helper: native messaging (`main.go`), local proxy (`proxy.go`), SOCKS5/HTTP CONNECT client (`upstream.go`), WireGuard (`wg.go`), fetch/DNS/ping (`misc.go`), self-registration (`install_*.go`) |
+| `internal/chain/` | Upstream path pieces shared by the helper and (later) the chain engine: SOCKS5/HTTP CONNECT client (`upstream.go`), WireGuard over netstack + wg-quick parser (`wg.go`), gVisor buffer caps (`netstack_tune.go`), coded errors (`errors.go`) |
+| `cmd/resproxy-helper/` | Extension helper: native messaging (`main.go`), local proxy (`proxy.go`), short aliases for `internal/chain` (`chain_compat.go`), fetch/DNS/ping (`misc.go`), self-registration (`install_*.go`) |
 | `cmd/wgtestserver/` | WireGuard test peer (also used by `wg_chain_test.go`) |
 | `cmd/testproxy/`, `internal/testproxy/` | HTTP-CONNECT + SOCKS5 test proxy with auth that logs each login |
 
@@ -530,7 +531,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   17 Pro Max) the extension sat at 16–17 MB idle, peak 26 MB under load. `TunnelController.memoryLoop` samples
   `phys_footprint` every second and logs the peak with Go's `mem` stats every minute. A multi-GB upload through the
   Mullvad chain got it killed at 48 MB (Go heap 33 MB, past the soft limit): gVisor's per-connection TCP buffers grow
-  to 4 MB each. The iOS bridge caps them (`netstackLimits` in `netstack_tune.go`, send 256 KB / receive 512 KB, set
+  to 4 MB each. The iOS bridge caps them (`chain.NetstackLimits` in `internal/chain/netstack_tune.go`, send 256 KB / receive 512 KB, set
   through the unexported stack field, guarded by `TestTuneNetstack`), and the relay's copy buffers are pooled.
 - tsnet in the extension: `netns.SetDisableBindConnToInterface(true)` (`tailnet_ios.go`). Otherwise tailscale binds its
   sockets to the "default route" interface, which is our own utun while the proxy runs, and loops into the tunnel.

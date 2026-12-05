@@ -15,7 +15,6 @@ import (
 	"bufio"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -106,30 +105,6 @@ type request struct {
 	ID  int             `json:"id"`
 	Cmd string          `json:"cmd"`
 	Raw json.RawMessage `json:"-"`
-}
-
-type codedError struct {
-	code string
-	err  error
-}
-
-func (e *codedError) Error() string { return e.err.Error() }
-func (e *codedError) Unwrap() error { return e.err }
-
-func withCode(code string, err error) error { return &codedError{code, err} }
-
-// errorCode is the reply's "code": an explicit withCode, or "refused" when the proxy answered but couldn't reach the
-// target. For the probe that means a sticky session's exit node went offline; the extension / iOS then start a new one.
-func errorCode(err error) string {
-	var ce *codedError
-	if errors.As(err, &ce) {
-		return ce.code
-	}
-	var re *refusedError
-	if errors.As(err, &re) {
-		return "refused"
-	}
-	return ""
 }
 
 // extraCmds are commands only some builds have (the iOS tailnet, tailnet_ios.go).

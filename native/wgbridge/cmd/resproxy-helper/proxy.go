@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"resproxy/wgbridge/internal/chain"
 )
 
 // state is everything the helper runs: local proxy, upstream, optional WireGuard.
@@ -53,7 +55,7 @@ func (s *state) dialer() dialFunc {
 	s.mu.Unlock()
 	if wg != nil {
 		// The proxy hostname is resolved by the VPN's DNS, inside the tunnel.
-		return wg.net.DialContext
+		return wg.Net.DialContext
 	}
 	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	return d.DialContext
@@ -68,7 +70,7 @@ func (s *state) start(up endpoint, wgConf, token string) (int, error) {
 		return 0, errors.New("proxy host or port is empty")
 	}
 	if wgConf != "" {
-		t, err := startWireGuard(wgConf)
+		t, err := chain.StartWireGuard(wgConf)
 		if err != nil {
 			return 0, withCode("vpn", fmt.Errorf("VPN: %w", err))
 		}
@@ -131,7 +133,7 @@ func (s *state) stopUpstream() {
 	}
 	s.closeConns()
 	if wg != nil {
-		wg.stop()
+		wg.Stop()
 	}
 }
 
@@ -158,7 +160,7 @@ func (s *state) route() (dialFunc, endpoint, error) {
 	}
 	if s.wg != nil {
 		// The proxy hostname is resolved by the VPN's DNS, inside the tunnel.
-		return s.wg.net.DialContext, s.upstream, nil
+		return s.wg.Net.DialContext, s.upstream, nil
 	}
 	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	return d.DialContext, s.upstream, nil
@@ -233,8 +235,8 @@ func (s *state) status() map[string]any {
 		out["staleFakeIps"] = ss.staleFake.Load()
 	}
 	if wg != nil {
-		out["vpnBuffersCapped"] = wg.tuned
-		if hs := wg.handshake(); !hs.IsZero() {
+		out["vpnBuffersCapped"] = wg.Tuned
+		if hs := wg.Handshake(); !hs.IsZero() {
 			out["handshakeAgeSec"] = int(time.Since(hs).Seconds())
 			out["handshakeAt"] = hs.Unix() // changes on every renewal (normally every 2 min)
 		}
@@ -249,7 +251,7 @@ func (s *state) vpnPing(ip string) (int, error) {
 	if wg == nil {
 		return 0, errors.New("no VPN running")
 	}
-	return wg.ping(ip)
+	return wg.Ping(ip)
 }
 
 // ---------- local proxy ----------
