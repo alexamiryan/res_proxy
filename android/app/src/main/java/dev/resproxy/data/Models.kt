@@ -289,7 +289,7 @@ data class TailnetSettings(
     val acceptInbound: Boolean = true,
     /** Inbound: these ports also reach services that listen on 127.0.0.1 only (explicit opt-in). */
     val loopbackPorts: Set<Int> = emptySet(),
-    /** Use subnet routes other devices advertise. iOS only for now; kept so backups round-trip. */
+    /** Use subnet routes other devices advertise (e.g. a home LAN behind a subnet router). */
     val acceptRoutes: Boolean = true,
 )
 

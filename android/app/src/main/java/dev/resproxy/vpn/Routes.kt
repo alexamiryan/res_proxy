@@ -1,5 +1,6 @@
 package dev.resproxy.vpn
 
+import dev.resproxy.net.LanTargets
 import java.math.BigInteger
 import java.net.InetAddress
 
@@ -22,6 +23,21 @@ object Routes {
 
     /** The tailnet-only VPN (proxy off): Tailscale's ranges and nothing else. Its DNS server 100.100.100.100 is inside. */
     val TAILNET = listOf(Route("100.64.0.0", 10), TAILNET_V6)
+
+    /**
+     * Accepted tailnet subnet routes (`192.168.1.0/24`, `fd00:1::/64`) as TUN routes, masked; malformed ones dropped.
+     * Added on top of the LAN-bypass complement (or the tailnet-only ranges), so those subnets reach the tailnet.
+     */
+    fun subnets(cidrs: Collection<String>): List<Route> = cidrs.mapNotNull { c ->
+        runCatching {
+            val (a, p) = c.trim().split('/').let { if (it.size == 2) it[0] to it[1].toInt() else return@mapNotNull null }
+            val addr = InetAddress.getByName(a.also { require(LanTargets.isIpLiteral(it)) })
+            val bits = addr.address.size * 8
+            require(p in 1..bits)
+            val v = BigInteger(1, addr.address).and(BigInteger.ONE.shiftLeft(bits).subtract(BigInteger.ONE).shiftRight(p).not())
+            Route(format(v, bits), p)
+        }.getOrNull()
+    }.distinct()
 
     /** Smallest set of prefixes covering the whole address space except [excluded]. */
     fun complement(excluded: List<String>, bits: Int): List<Route> {

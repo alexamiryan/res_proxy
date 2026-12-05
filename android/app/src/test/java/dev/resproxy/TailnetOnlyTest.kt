@@ -51,6 +51,25 @@ class TailnetOnlyTest {
         assertEquals(listOf(Routes.Route("100.64.0.0", 10), Routes.Route("fd7a:115c:a1e0::", 48)), Routes.TAILNET)
     }
 
+    @Test fun subnetRoutesBecomeTunRoutes() {
+        assertEquals(
+            listOf(Routes.Route("192.168.1.0", 24), Routes.Route("10.1.0.0", 16), Routes.Route("fd00:1:0:0:0:0:0:0", 64)),
+            Routes.subnets(listOf("192.168.1.0/24", "10.1.2.3/16", "fd00:1::5/64", "192.168.1.9/24", "nas/24", "1.2.3.4", "1.2.3.0/0", "1.2.3.0/40")),
+        )
+        // The LAN-bypass complement leaves 192.168/16 out; the subnet route puts the home LAN back in.
+        val lan = Routes.v4(true)
+        assertTrue(lan.none { it.address.startsWith("192.168.") })
+    }
+
+    @Test fun statusCarriesRoutes() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val st = json.decodeFromString(dev.resproxy.net.TailnetStatus.serializer(),
+            """{"state":"Running","routes":["192.168.1.0/24"],"peers":[{"dnsName":"pi.t.ts.net","routes":["192.168.1.0/24"]},{"dnsName":"x"}]}""")
+        assertEquals(listOf("192.168.1.0/24"), st.routes)
+        assertEquals(listOf("192.168.1.0/24"), st.peers[0].routes)
+        assertEquals(emptyList<String>(), st.peers[1].routes)
+    }
+
     @Test fun parsesTheQuestion() {
         val q = DnsMessage.question(query("Laptop.Tail1.ts.net", DnsMessage.TYPE_A))!!
         assertEquals("laptop.tail1.ts.net", q.name)

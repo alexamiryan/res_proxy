@@ -93,6 +93,13 @@ apps → TUN → hev → LocalSocksServer (no upstream) → tailnet SOCKS5 front
   (`counters()` subtracts them from hev's totals). Inbound: TCP to the node's IPs goes to the TUN address (only
   services bound to all interfaces accept, like with the Tailscale app) or, for `loopbackPorts`, 127.0.0.1. The
   node's underlay (control, DERP, peer UDP) goes direct, the app being outside its VPN. TCP only.
+  Subnet routes (`tailnet.acceptRoutes`, default on; Go side as on iOS: `RouteAll`, routed addresses match
+  `nativeIsTailnetHost`, dialled only via a peer): the controller remembers the accepted routes in
+  `files/tailnet_routes` (`routes` flow, `tunRoutes()`), and the TUN adds them (`Routes.subnets`) on top of the
+  LAN-bypass complement or the tailnet-only ranges; with LAN bypass off or lockdown the whole space is routed anyway.
+  Android can't change a TUN's routes in place, so when the routes grow beyond what the TUN carries the service
+  rebuilds it (`reconnectAsync`, debounced 3 s; in proxy mode that restarts hev, see the fake-IP gotcha). Routes that
+  went away stay until the next rebuild (proxy mode: the relay connects their addresses directly as LAN, as LAN bypass would; tailnet-only: refused).
 
 ## Chrome traffic path
 
@@ -173,7 +180,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   node state encrypted in the App Group's `tailnet/`; `tailnet_joined` holds the name once it ran logged in (setup UI
   until then); `clearTailnet()` on "Remove this phone". None of it in backups. App: `TailnetView.swift` (setup with auth
   key or browser, joined view, Advanced) and the Home card; status comes with every `TunnelReply` (`tailnet`).
-- **Subnet routes** (`tailnet.acceptRoutes`, default on, iOS only so far): the node sets tsnet's `RouteAll` pref on
+- **Subnet routes** (`tailnet.acceptRoutes`, default on; Android too, see its tailnet bullet): the node sets tsnet's `RouteAll` pref on
   every start (both ways; tsnet's default is per OS). Peers' primary routes (no exit-node /0, nothing inside 100.64/10,
   fd7a::/48 or 198.18/15) are in the status (`routes`, per peer too); `IsTailnetHost` / `resolve` accept addresses in
   them, so the relay sends e.g. 192.168.1.2 to the node before the LAN check. `dialPeer` dials a routed address only
@@ -181,8 +188,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   The tunnel routes them in: tailnet-only adds them to `includedRoutes`; proxy mode with LAN bypass carves them out of
   the excluded private ranges (`Tailnet.excluding`, `Cidr.subtracting`) and includes them. Route changes reapply the
   network settings (same utun, hev keeps running). At home on that LAN, its addresses also go through the subnet
-  router (the accepted route wins), like Tailscale's own clients. Android keeps the field for backups; its node runs
-  with `RouteAll` off (TUN route changes there mean a rebuild and a hev restart: not done yet).
+  router (the accepted route wins), like Tailscale's own clients.
 
 ## Invariants (don't break these)
 

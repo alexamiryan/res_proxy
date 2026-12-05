@@ -118,6 +118,9 @@ class ProxyVpnService : VpnService() {
     @Volatile private var proxyJustTurnedOn = false
     /** What runs is the tailnet-only VPN (proxy off): only tailnet addresses in the TUN, no proxy. */
     private var tailnetOnly = false
+    /** Tailnet subnet routes the current TUN carries, and whether it needs them (tailnet-only, or LAN bypass). */
+    private var tunRoutes: Set<String> = emptySet()
+    private var tunRoutesMatter = false
     private val tailnetDns by lazy { TailnetDns(Tailnet::lookup) { SystemDns.query(this, it) } }
     /** Disconnect / revoke in progress: don't restart. */
     @Volatile private var userStopped = false
@@ -181,6 +184,17 @@ class ProxyVpnService : VpnService() {
         scope.launch { supervise() }
         // The tailnet node lives as long as the service (while the tailnet is on), independent of reconnects and modes.
         container.tailnet.bind(scope)
+        // New subnet routes need them in the TUN (LAN bypass keeps private ranges out; the tailnet-only VPN carries only
+        // tailnet ranges): rebuild. Routes that went away stay until the next rebuild (their addresses are refused).
+        scope.launch {
+            @OptIn(kotlinx.coroutines.FlowPreview::class)
+            container.tailnet.routes.debounce(3_000).collect { r ->
+                if (tun != null && tunRoutesMatter && !tunRoutes.containsAll(r)) {
+                    log("tailnet subnet routes changed (${r.joinToString(", ")}): rebuilding the VPN")
+                    reconnectAsync("tailnet routes changed")
+                }
+            }
+        }
         // Every phase change and its reason goes to the diagnostics log.
         scope.launch {
             TunnelState.status.map { it.phase to it.message }.distinctUntilChanged().collect { (phase, msg) ->
@@ -544,7 +558,9 @@ class ProxyVpnService : VpnService() {
                 PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
             )
         Routes.TAILNET.forEach { b.addRoute(it.address, it.prefix) }
-        return b.establish()
+        val subnets = container.tailnet.tunRoutes()
+        Routes.subnets(subnets).forEach { b.addRoute(it.address, it.prefix) }
+        return b.establish()?.also { tunRoutes = subnets.toSet(); tunRoutesMatter = true }
     }
 
     /** Tailnet-only VPN: restarts a tunnel engine that died and keeps the notification's tailnet address current. */
@@ -861,6 +877,10 @@ class ProxyVpnService : VpnService() {
         val lan = bypassLan && p.tunnelMode == TunnelMode.FULL && !lockdown()
         Routes.v4(lan).forEach { b.addRoute(it.address, it.prefix) }
         Routes.v6(lan).forEach { b.addRoute(it.address, it.prefix) }
+        // Accepted tailnet subnet routes (e.g. the home LAN while away): in the TUN, so the relay sends them to the
+        // tailnet. Without LAN bypass (or with lockdown) the whole space is routed already.
+        val subnets = if (lan) container.tailnet.tunRoutes() else emptyList()
+        Routes.subnets(subnets).forEach { b.addRoute(it.address, it.prefix) }
         if (p.tunnelMode == TunnelMode.FULL) {
             b.addDnsServer(HevConfig.MAPDNS)
         } else if (Build.VERSION.SDK_INT >= 29) {
@@ -868,7 +888,7 @@ class ProxyVpnService : VpnService() {
             b.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", systemProxy!!.port))
         }
         applySplit(b, p)
-        return b.establish()
+        return b.establish()?.also { tunRoutes = subnets.toSet(); tunRoutesMatter = lan }
     }
 
     private fun lockdown() = Build.VERSION.SDK_INT >= 29 && isLockdownEnabled

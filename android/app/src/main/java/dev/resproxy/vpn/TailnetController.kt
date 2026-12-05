@@ -69,6 +69,27 @@ class TailnetController(
         _joined.value = name
     }
 
+    /**
+     * Subnet routes the TUN should carry (accepted routes other devices advertise, e.g. a home LAN). Remembered in
+     * `files/tailnet_routes` so a TUN built before the node runs already has them; empty while routes aren't accepted.
+     */
+    private val routesFile: File get() = File(context.filesDir, "tailnet_routes")
+    private val _routes = MutableStateFlow(
+        runCatching { routesFile.readLines().map { it.trim() }.filter { it.isNotEmpty() } }.getOrDefault(emptyList())
+    )
+    val routes: StateFlow<List<String>> = _routes.asStateFlow()
+    @Volatile private var acceptRoutes = true
+
+    /** The routes for a TUN being built now: none while the tailnet or routes are off. */
+    fun tunRoutes(): List<String> = if (enabled && acceptRoutes) _routes.value else emptyList()
+
+    private fun setRoutes(r: List<String>) {
+        if (r == _routes.value) return
+        runCatching { if (r.isEmpty()) routesFile.delete() else routesFile.writeText(r.joinToString("\n")) }
+        _routes.value = r
+        DiagLog.log("tailnet: subnet routes " + r.ifEmpty { listOf("none") }.joinToString(", "))
+    }
+
     private val lock = Mutex()
     private var job: Job? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
@@ -129,6 +150,8 @@ class TailnetController(
     private suspend fun apply(spec: Spec) = lock.withLock {
         val run = spec.s.enabled
         enabled = run
+        acceptRoutes = spec.s.acceptRoutes
+        if (!run || !spec.s.acceptRoutes) setRoutes(emptyList())
         stopLocked()
         _ui.update { TailnetUi(enabled = spec.s.enabled) }
         if (!run) {
@@ -161,6 +184,7 @@ class TailnetController(
             stateKeyHex = secrets.stateKey(),
             localAddr = if (spec.s.acceptInbound) HevConfig.TUN_V4 else "",
             loopbackPorts = spec.s.loopbackPorts,
+            acceptRoutes = spec.s.acceptRoutes,
         )
         if (err != null) {
             startingMarker.delete()
@@ -203,6 +227,7 @@ class TailnetController(
             secrets.clear()
             joinedFile.delete()
             _joined.value = null
+            setRoutes(emptyList())
             _ui.update { TailnetUi() }
         }
         DiagLog.log("tailnet: logged out" + (err?.let { " ($it)" } ?: ""))
@@ -224,7 +249,10 @@ class TailnetController(
         while (kotlinx.coroutines.currentCoroutineContext().isActive) {
             val st = if (Tailnet.running) runCatching { Tailnet.status() }.getOrNull() else null
             if (st != null) _ui.update { it.copy(status = st, running = true) }
-            if (st != null && st.running) markJoined(st.dnsName.substringBefore('.').ifEmpty { st.ips.firstOrNull() ?: "this phone" })
+            if (st != null && st.running) {
+                markJoined(st.dnsName.substringBefore('.').ifEmpty { st.ips.firstOrNull() ?: "this phone" })
+                if (enabled && acceptRoutes) setRoutes(st.routes)
+            }
             val word = st?.let { s -> s.state + (s.ips.firstOrNull()?.let { " $it" } ?: "") }
             if (word != null && word != last) {
                 DiagLog.log("tailnet: $word, ${st.peers.size} device(s)" + (st.error.takeIf { it.isNotEmpty() }?.let { "; $it" } ?: ""))

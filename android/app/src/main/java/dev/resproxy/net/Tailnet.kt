@@ -32,6 +32,8 @@ data class TailnetStatus(
     val magicDnsSuffix: String = "",
     val keyExpiry: Long = 0,
     val peers: List<TailnetPeer> = emptyList(),
+    /** Accepted subnet routes of all devices (CIDRs, sorted); empty unless routes are accepted. */
+    val routes: List<String> = emptyList(),
     val socksPort: Int = 0,
     val error: String = "",
     val inboundConns: Long = 0,
@@ -48,6 +50,8 @@ data class TailnetPeer(
     val ips: List<String> = emptyList(),
     val online: Boolean = false,
     val os: String = "",
+    /** Subnets this device routes for us (accepted routes only). */
+    val routes: List<String> = emptyList(),
 ) {
     /** The name to type on the phone: the first label of the MagicDNS name. */
     val shortName: String get() = dnsName.substringBefore('.').ifEmpty { hostname }
@@ -71,10 +75,10 @@ object Tailnet : TailnetRoute {
     /** Starts the node; returns an error message or null. */
     fun start(
         dir: String, hostname: String, authKey: String, controlUrl: String, stateKeyHex: String,
-        localAddr: String, loopbackPorts: Collection<Int>,
+        localAddr: String, loopbackPorts: Collection<Int>, acceptRoutes: Boolean,
     ): String? {
         if (!available) return "Tailnet isn't included in this build"
-        val err = nativeStart(dir, hostname, authKey, controlUrl, stateKeyHex, localAddr, loopbackPorts.joinToString(","))
+        val err = nativeStart(dir, hostname, authKey, controlUrl, stateKeyHex, localAddr, loopbackPorts.joinToString(","), acceptRoutes)
         if (err.isNotEmpty()) { running = false; socks = null; return err }
         socks = nativeSocks().split(':', limit = 2).takeIf { it.size == 2 }?.let { (p, pw) -> p.toInt() to pw }
         running = true
@@ -183,6 +187,7 @@ object Tailnet : TailnetRoute {
 
     @JvmStatic private external fun nativeStart(
         dir: String, hostname: String, authKey: String, controlUrl: String, stateKey: String, localAddr: String, loopbackPorts: String,
+        acceptRoutes: Boolean,
     ): String
     @JvmStatic private external fun nativeStop()
     @JvmStatic private external fun nativeLogout(): String

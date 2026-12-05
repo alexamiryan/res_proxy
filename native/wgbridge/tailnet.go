@@ -57,7 +57,7 @@ func parsePorts(csv string) []int {
 }
 
 //export Java_dev_resproxy_net_Tailnet_nativeStart
-func Java_dev_resproxy_net_Tailnet_nativeStart(env *C.JNIEnv, cls C.jclass, dir, hostname, authKey, controlURL, stateKeyHex, localAddr, loopbackPorts C.jstring) C.jstring {
+func Java_dev_resproxy_net_Tailnet_nativeStart(env *C.JNIEnv, cls C.jclass, dir, hostname, authKey, controlURL, stateKeyHex, localAddr, loopbackPorts C.jstring, acceptRoutes C.jboolean) C.jstring {
 	cfg := tailnet.Config{
 		Dir:           goStr(env, dir),
 		Hostname:      goStr(env, hostname),
@@ -65,6 +65,7 @@ func Java_dev_resproxy_net_Tailnet_nativeStart(env *C.JNIEnv, cls C.jclass, dir,
 		ControlURL:    goStr(env, controlURL),
 		LocalAddr:     goStr(env, localAddr),
 		LoopbackPorts: parsePorts(goStr(env, loopbackPorts)),
+		AcceptRoutes:  acceptRoutes != 0,
 		Logf:          tsLog,
 	}
 	key, err := hex.DecodeString(goStr(env, stateKeyHex))

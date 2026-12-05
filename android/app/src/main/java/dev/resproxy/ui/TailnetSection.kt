@@ -288,7 +288,8 @@ private fun TailnetJoined(s: AppSettings, joinedAs: String?, update: ((AppSettin
                 if (i > 0) GroupDivider()
                 SettingRow(
                     p.shortName + if (p.online) "" else " · offline",
-                    listOfNotNull(p.ips.firstOrNull(), p.os.ifEmpty { null }).joinToString(" · "),
+                    listOfNotNull(p.ips.firstOrNull(), p.os.ifEmpty { null }, p.routes.takeIf { it.isNotEmpty() }?.let { "routes " + it.joinToString(", ") })
+                        .joinToString(" · "),
                 )
             }
             if (offline.isNotEmpty()) {
@@ -304,6 +305,19 @@ private fun TailnetJoined(s: AppSettings, joinedAs: String?, update: ((AppSettin
     }
 
     if (adding) return
+
+    SettingsGroup("Networks your devices share") {
+        val routes = st?.routes.orEmpty()
+        SwitchRow(
+            "Use subnet routes",
+            when {
+                !t.acceptRoutes -> "Networks other devices share (like your home network behind a subnet router) aren't used"
+                routes.isEmpty() -> "Reach networks other devices share, like your home network behind a subnet router. None are shared right now (approve them in the Tailscale admin console)"
+                else -> "Reached through the tailnet, with the proxy on or off: " + routes.joinToString(", ")
+            },
+            t.acceptRoutes,
+        ) { v -> edit { it.copy(acceptRoutes = v) } }
+    }
 
     SettingsGroup("Reachable from your tailnet") {
         SwitchRow("Accept connections", "Your devices can open services on this phone that listen on all interfaces (SSH in Termux, Syncthing, …)", t.acceptInbound) { v ->
