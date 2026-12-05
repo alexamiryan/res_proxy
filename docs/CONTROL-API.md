@@ -135,7 +135,8 @@ change tailnet settings, disable protection, import backups, or execute shell co
 
 Phases: DISCONNECTED, CONNECTING, CONNECTED, ROTATING, PROXY_DOWN, ERROR, TAILNET_ONLY.
 Verdicts: UNKNOWN, CLEAN, SUSPICIOUS, BAD. `exitIp` may be null. Catalogs may be empty.
-`timestamp`/`connectedAt` are Unix milliseconds; zero connectedAt means no active start.
+`timestamp`/`connectedAt` are Unix milliseconds; zero connectedAt means no active start
+(in TAILNET_ONLY it is the start of the tailnet-only mode). A rotate keeps connectedAt.
 Diagnostics audit each dispatched command with the public client-certificate fingerprint,
 request ID and fixed outcome, never the request body.
 
@@ -191,9 +192,38 @@ guarantee is possible for a stopped process. Each Android user has separate iden
 Automated tests cover mTLS missing/unpaired clients, pinned server verification, roles,
 revocation, bounded body validation, duplicate controls, queue expiration, reserved-port
 fallback refusal, and a real tsnet peer-to-peer HTTPS status request using testcontrol.
-Device acceptance still requires testing status/connect/disconnect/rotate on a paired
-phone, including Wi-Fi changes, screen-off and proxy-down behavior. Do not assume the
-app's background behavior has been verified just because host integration tests pass.
+Device acceptance still requires testing Wi-Fi changes, screen-off and proxy-down behavior
+on a paired phone. Do not assume the app's background behavior has been verified just
+because host integration tests pass.
+
+### Observed on a phone (Samsung SM-A085F, 0.1.34, 2026-12-02)
+
+A controller on a farm host ran status, connect, rotate, recheck, location, vpn and
+disconnect over the tailnet (DERP-relayed, about 0.25 s per status request). What a
+client polling `/v1/status` about once a second sees:
+
+- **Pairing before the app starts.** A policy written while the app is stopped or being
+  updated starts the listener at the next node start, provided Enable RPC is on (0.1.34
+  predates that switch); no restart from Settings is needed.
+  A pin added or removed while the listener runs counts at the next request.
+- **Refusal.** An unpaired or revoked client certificate gets the TLS alert
+  `bad_certificate` (42) just after the client's handshake completes (TLS 1.3). Node
+  reports it as `ERR_SSL_SSL/TLS_ALERT_BAD_CERTIFICATE`. A revoked pin on a kept
+  connection gets HTTP 403 until that connection closes.
+- **connect.** CONNECTED within about 0.1 s, with `exitIp` null, `checking` true and
+  `trafficBlocked` true until the exit IP check ends (about 6-8 s).
+- **rotate and location.** `ROTATING` lasts about 15 ms, too short for a poller to see,
+  and `connectedAt` stays the same. The visible change is `exitIp` going to null with
+  `checking` true, then the new IP. A location that restores an earlier session can give
+  the earlier exit IP again. Watch for `exitIp` cleared or changed, then `checking` false.
+- **TAILNET_ONLY.** `connectedAt` is the time the tailnet-only mode started, not zero.
+- **location.** Any two lowercase letters are accepted as a country (`zz` dispatched);
+  the provider decides later whether it can target it. Validate countries in the client
+  (against `GET /v1/locations`, see below).
+- **pair-control.py.** `adb exec-out` exits 0 whatever the device command does, mixes
+  stderr into stdout and never closes stdin. The script therefore sends the policy as
+  base64 in the command line, checks end markers and reads the policy back. Removing the
+  last client deletes the policy file (an empty client list is an invalid policy).
 
 ### Location catalog
 

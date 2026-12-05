@@ -582,6 +582,11 @@ reminder to review this file. If nothing here needs to change, the commit can go
   Public pin/role policy: `files/tailnet/control-clients.json`; exported public server certificate:
   `files/tailnet/control-server.pem`. Private TLS identity: `files/tailnet/control/state.enc`, encrypted under
   the existing Keystore-backed tailnet key. None of these travels in exported backups.
+  `adb exec-out` exits 0 whatever the device command does, mixes stderr into stdout and never closes stdin: the
+  script passes the policy as base64 in the command line, checks end markers and reads the policy back.
+  Removing the last pin deletes the file (an empty client list is an invalid policy).
+- Phone behavior a status poller sees (docs/CONTROL-API.md, "Observed on a phone"): ROTATING lasts ~15 ms and
+  a rotate keeps `connectedAt`; the visible change is `exitIp` cleared with `checking`, then the new IP.
 - `vpn/ControlRpc.kt` runs alongside the node controller and publishes an allowlisted snapshot/dispatches
   commands via JNI polling. It also publishes the active provider's location catalog (`Tailnet.controlLocations`, only
   when it changes or a new node runs); the node keeps the last one for a listener that starts later, and the bridge
