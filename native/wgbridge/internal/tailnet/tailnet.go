@@ -126,10 +126,12 @@ type Node struct {
 	// acceptRoutes: AcceptRoutes was asked for and the pref is set.
 	acceptRoutes bool
 	// exitID: the exit-node pref as last set (exitSet: set by this process).
-	exitID       string
-	exitSet      bool
-	self         []netip.Addr
-	updated      time.Time
+	exitID  string
+	exitSet bool
+	// netstackCapped: Config.NetstackSend / Recv were applied to tsnet's netstack.
+	netstackCapped bool
+	self           []netip.Addr
+	updated        time.Time
 
 	inbound, outbound counter
 
@@ -226,7 +228,8 @@ func Start(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	n.acceptRoutes = n.setRouteAll(cfg.AcceptRoutes) && cfg.AcceptRoutes
-	if !n.limitNetstack(cfg.NetstackSend, cfg.NetstackRecv) {
+	n.netstackCapped = n.limitNetstack(cfg.NetstackSend, cfg.NetstackRecv)
+	if !n.netstackCapped {
 		logf("resproxy: couldn't cap the netstack's TCP buffers")
 	}
 	// Always set, both ways: the pref survives in the node state.

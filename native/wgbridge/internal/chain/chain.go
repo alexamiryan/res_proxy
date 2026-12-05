@@ -28,6 +28,8 @@ type Hop struct {
 	Kind string `json:"kind"`
 	// VPN: a wg-quick config.
 	WG string `json:"wg,omitempty"`
+	// EXIT: the exit node's StableNodeID; dials fail unless the tailnet node uses exactly this one.
+	ExitNode string `json:"exitNode,omitempty"`
 	// PROXY: the concrete endpoint (targeting / session already applied by the caller).
 	Proxy *Endpoint `json:"proxy,omitempty"`
 }
@@ -40,9 +42,9 @@ type Spec struct {
 }
 
 // ExitDialer reaches the internet through a tailnet exit node (implemented by the tailnet node). It must fail, never
-// fall back to the OS, when the exit node isn't reachable.
+// fall back to the OS, when the exit node isn't reachable or isn't `node` (the node's exit-node setting changed).
 type ExitDialer interface {
-	DialExit(ctx context.Context, network, addr string) (net.Conn, error)
+	DialExit(ctx context.Context, node, network, addr string) (net.Conn, error)
 }
 
 // Env is what Build may use besides the Spec.
@@ -102,7 +104,13 @@ func Build(spec Spec, env Env) (*Chain, error) {
 			}
 			// Past the exit node nothing resolves names for us (the OS resolver would answer from here): names,
 			// the proxy's hostname included, go to 1.1.1.1 through the exit node.
-			ex := env.Exit.DialExit
+			if h.ExitNode == "" {
+				return fail(errors.New("exit node hop without a node"))
+			}
+			node, exit := h.ExitNode, env.Exit
+			ex := func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return exit.DialExit(ctx, node, network, addr)
+			}
 			raw := func(ctx context.Context, target string) (net.Conn, error) { return ex(ctx, "tcp", target) }
 			c.exitRes, _ = newResolver([]string{"1.1.1.1", "1.0.0.1"}, raw, raw)
 			c.base = c.exitDial(ex)

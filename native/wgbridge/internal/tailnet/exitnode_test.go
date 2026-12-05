@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,7 +37,10 @@ func TestExitNodeTCP(t *testing.T) {
 	t.Setenv("TS_LOGS_DIR", t.TempDir())
 	control := startControlServer(t)
 	url := control.HTTPTestServer.URL
-	a := startNode(t, url, "alpha", Config{})
+	a := startNode(t, url, "alpha", Config{NetstackSend: 256 << 10, NetstackRecv: 512 << 10})
+	if !a.netstackCapped {
+		t.Fatal("tsnet's netstack TCP buffers weren't capped")
+	}
 	// The exit node: a plain tsnet server (ours rejects flows that aren't for its own IPs).
 	bs := &tsnet.Server{Dir: t.TempDir(), Hostname: "exit", ControlURL: url, Logf: logger.Discard}
 	if err := bs.Start(); err != nil {
@@ -111,7 +115,7 @@ func TestExitNodeTCP(t *testing.T) {
 	dnsAddr = serveTestDns(t, dnsLn, fakeProxy.As4())
 	target := netip.AddrPortFrom(fakePublic, 7)
 
-	if _, err := a.DialExit(ctx, "tcp", target.String()); err == nil {
+	if _, err := a.DialExit(ctx, "x", "tcp", target.String()); err == nil {
 		t.Fatal("DialExit without an exit node")
 	}
 	if a.ExitReady(ctx) {
@@ -145,7 +149,7 @@ func TestExitNodeTCP(t *testing.T) {
 		return string(buf)
 	}
 	// [EXIT]: by IP, and by name through the exit node's DNS (1.1.1.1).
-	ch, err := chain.Build(chain.Spec{Hops: []chain.Hop{{Kind: chain.KindExit}}}, chain.Env{OS: noOS, Exit: a})
+	ch, err := chain.Build(chain.Spec{Hops: []chain.Hop{{Kind: chain.KindExit, ExitNode: exits[0].ID}}}, chain.Env{OS: noOS, Exit: a})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +163,7 @@ func TestExitNodeTCP(t *testing.T) {
 		t.Fatalf("read via exit: %q", got)
 	}
 	// [EXIT, PROXY] with the proxy given by name: resolved through the exit node, then CONNECT to the echo server.
-	ch2, err := chain.Build(chain.Spec{Hops: []chain.Hop{{Kind: chain.KindExit},
+	ch2, err := chain.Build(chain.Spec{Hops: []chain.Hop{{Kind: chain.KindExit, ExitNode: exits[0].ID},
 		{Kind: chain.KindProxy, Proxy: &chain.Endpoint{Host: "proxy.test", Port: 8080, Protocol: "HTTP", Username: "u", Password: "p1"}}}},
 		chain.Env{OS: noOS, Exit: a})
 	if err != nil {
@@ -188,6 +192,13 @@ func TestExitNodeTCP(t *testing.T) {
 	if c, err := ch.Dial(fctx, target.String()); err == nil {
 		c.Close()
 		t.Fatal("dial succeeded with the exit node down")
+	}
+	// Another exit node set: this chain refuses (its traffic must not leave through someone else's node).
+	if err := a.SetExitNode("other"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ch.Dial(ctx, target.String()); err == nil || !strings.Contains(err.Error(), "another exit node") {
+		t.Fatalf("dial with another exit node set: %v", err)
 	}
 	// No exit node set: refused at once.
 	if err := a.SetExitNode(""); err != nil {

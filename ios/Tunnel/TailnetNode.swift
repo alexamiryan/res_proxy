@@ -48,7 +48,6 @@ final class TailnetNode {
 
     /// Settings saved by the app: debounced (text fields save as you type; every spec change restarts the node).
     func settingsChanged() {
-        syncExit()
         let next = currentSpec()
         guard next != spec else { return }
         debounce?.cancel()
@@ -105,9 +104,9 @@ final class TailnetNode {
                 _ = try await Bridge.call("tailnetStart", [
                     "dir": store.tailnetDir.path, "hostname": next.hostname, "authKey": next.authKey,
                     "controlUrl": next.controlUrl, "stateKey": store.tailnetStateKey(), "acceptRoutes": next.acceptRoutes,
-                    "exitNode": wantedExit(),
+                    "exitNode": desiredExit,
                 ])
-                exitSet = wantedExit()
+                exitSet = desiredExit
                 info.running = true
                 log.info("tailnet: started as \(next.hostname) (\(next.controlUrl.isEmpty ? "Tailscale" : next.controlUrl))")
                 settleTask?.cancel()
@@ -255,19 +254,14 @@ final class TailnetNode {
     /// The exit-node pref as last sent to the node.
     private var exitSet: String?
 
-    /// The exit node the node should use: the active chain's, while the proxy is on (the node's own traffic doesn't
-    /// care, but nothing should go through someone's exit node when no chain asks for it).
-    func wantedExit() -> String {
-        let s = store.settings()
-        guard s.wasConnected, let h = s.chain.hop(.EXIT) else { return "" }
-        return h.exitNode
-    }
+    /// The exit node the chains in use need ("" = none). Owned by TunnelController: set when it builds a chain with an
+    /// EXIT hop, cleared when it builds one without or stops. A restarted node starts with it.
+    private(set) var desiredExit = ""
 
-    /// Sends the wanted exit node to a running node when it changed.
-    func syncExit() {
-        let want = wantedExit()
-        guard info.running, want != exitSet else { return }
-        Task { _ = await setExit(want) }
+    /// Sets the exit node the chains need, now if the node runs (else at its next start).
+    func useExit(_ id: String) async {
+        desiredExit = id
+        if info.running && exitSet != id { _ = await setExit(id) }
     }
 
     /// Sets the node's exit node now; an error message or nil.
@@ -287,6 +281,7 @@ final class TailnetNode {
     /// Waits (up to `seconds`) until the node runs with `id` as its exit node and the exit route is in place. Nil when
     /// ready, else why not.
     func waitExit(_ id: String, name: String, seconds: Double = 25) async -> String? {
+        desiredExit = id
         let deadline = Date().addingTimeInterval(seconds)
         var setErr: String?
         while Date() < deadline {

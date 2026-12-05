@@ -121,7 +121,7 @@ var errNoExit = errors.New("no exit node is set")
 
 // DialExit connects to addr (ip:port; names are resolved by the caller, through the exit node) over the internet
 // through the exit node. TCP only.
-func (n *Node) DialExit(ctx context.Context, network, addr string) (net.Conn, error) {
+func (n *Node) DialExit(ctx context.Context, node, network, addr string) (net.Conn, error) {
 	if !strings.HasPrefix(network, "tcp") {
 		return nil, errors.New("exit node: TCP only")
 	}
@@ -130,8 +130,12 @@ func (n *Node) DialExit(ctx context.Context, network, addr string) (net.Conn, er
 		return nil, fmt.Errorf("exit node: %q is not an IP address and port", addr)
 	}
 	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	if n.ExitNodeID() == "" {
+	switch id := n.ExitNodeID(); {
+	case id == "":
 		return nil, errNoExit
+	case id != node:
+		// The pref moved to another exit node (another chain): this chain's traffic must not go there.
+		return nil, errors.New("the tailnet uses another exit node now")
 	}
 	sys := n.srv.Sys()
 	if sys == nil {

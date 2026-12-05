@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"testing"
 )
@@ -44,4 +45,18 @@ type zeroReader struct{}
 func (zeroReader) Read(p []byte) (int, error) {
 	clear(p)
 	return len(p), nil
+}
+
+// RP_LIVE_SPEED=1: once against Cloudflare's real endpoints (chunked upload included), directly from this machine.
+func TestSpeedTestLive(t *testing.T) {
+	if os.Getenv("RP_LIVE_SPEED") == "" {
+		t.Skip("set RP_LIVE_SPEED=1")
+	}
+	r := runSpeedTest(func(ctx context.Context, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}, speedArgs{MaxDown: 5 << 20, MaxUp: 2 << 20, Seconds: 5})
+	t.Logf("%+v", r)
+	if r.Error != "" || r.DownBytes == 0 || r.UpBytes == 0 {
+		t.Fatalf("live speed test: %+v", r)
+	}
 }

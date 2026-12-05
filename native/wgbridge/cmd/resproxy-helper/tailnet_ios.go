@@ -62,12 +62,12 @@ func takeNode() *tailnet.Node {
 // watchdog replace it), failing while there is none.
 type nodeExit struct{}
 
-func (nodeExit) DialExit(ctx context.Context, network, addr string) (net.Conn, error) {
+func (nodeExit) DialExit(ctx context.Context, node, network, addr string) (net.Conn, error) {
 	n := currentNode()
 	if n == nil {
 		return nil, errors.New("tailnet is not running")
 	}
-	return n.DialExit(ctx, network, addr)
+	return n.DialExit(ctx, node, network, addr)
 }
 
 type nodeRouter struct{ n *tailnet.Node }

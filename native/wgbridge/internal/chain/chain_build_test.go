@@ -225,8 +225,11 @@ type fakeExit struct {
 	dials []string
 }
 
-func (f *fakeExit) DialExit(ctx context.Context, network, addr string) (net.Conn, error) {
+func (f *fakeExit) DialExit(ctx context.Context, node, network, addr string) (net.Conn, error) {
 	f.dials = append(f.dials, addr)
+	if node != "n1" {
+		return nil, errors.New("another exit node")
+	}
 	if !f.up.Load() {
 		return nil, errors.New("exit node unreachable")
 	}
@@ -239,12 +242,12 @@ func TestExitChainFailsClosed(t *testing.T) {
 		t.Errorf("OS dialled %s: an exit-node chain must never go direct", a)
 		return nil, errors.New("no")
 	}
-	if _, err := Build(Spec{Hops: []Hop{{Kind: KindExit}}}, Env{OS: noOS}); ErrorCode(err) != "exit" {
+	if _, err := Build(Spec{Hops: []Hop{{Kind: KindExit, ExitNode: "n1"}}}, Env{OS: noOS}); ErrorCode(err) != "exit" {
 		t.Fatalf("want exit error without a tailnet, got %v", err)
 	}
 	ex := &fakeExit{}
 	ex.up.Store(true)
-	c, err := Build(Spec{Hops: []Hop{{Kind: KindExit}}}, Env{OS: noOS, Exit: ex})
+	c, err := Build(Spec{Hops: []Hop{{Kind: KindExit, ExitNode: "n1"}}}, Env{OS: noOS, Exit: ex})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +275,7 @@ func TestBuildRejects(t *testing.T) {
 		"empty proxy":    {Hops: []Hop{{Kind: KindProxy, Proxy: &Endpoint{}}}},
 		"bad vpn":        {Hops: []Hop{{Kind: KindVPN, WG: "[Interface]\nPrivateKey = short\n"}}},
 		"unknown":        {Hops: []Hop{{Kind: "TOR"}}},
-		"vpn after exit": {Hops: []Hop{{Kind: KindExit}, {Kind: KindVPN, WG: "x"}}},
+		"vpn after exit": {Hops: []Hop{{Kind: KindExit, ExitNode: "n1"}, {Kind: KindVPN, WG: "x"}}},
 	} {
 		if c, err := Build(s, Env{Exit: &fakeExit{}}); err == nil {
 			c.Close()

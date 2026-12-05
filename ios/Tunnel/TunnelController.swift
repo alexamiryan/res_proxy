@@ -137,6 +137,7 @@ final class TunnelController {
             status.trafficBlocked = false
             store.saveStatus(status)
             log.info("connect: tailnet only (proxy off)")
+            await tailnet.useExit("")
             do {
                 try await applyTailnetOnlySettings()
             } catch {
@@ -247,7 +248,7 @@ final class TunnelController {
     func proxyOff() async {
         retryTask?.cancel(); retryTask = nil; retries = 0
         store.updateSettings(notify: false) { $0.wasConnected = false }
-        tailnet.syncExit() // no chain uses an exit node now
+        await tailnet.useExit("") // no chain uses an exit node now
         if store.settings().tailnet.enabled {
             await connectTailnetOnly()
         } else {
@@ -702,7 +703,7 @@ final class TunnelController {
         hevBase = (0, 0); hevLast = (0, 0)
         tailnetOnly = false
         if status.phase != .ERROR { status = TunnelStatus() }
-        if !keepTun { store.saveStatus(status) }
+        if !keepTun { store.saveStatus(status); await tailnet.useExit("") }
     }
 
     /// Before the tunnel is up (`started` given), the error goes to iOS and the tunnel doesn't start. After that the
@@ -774,9 +775,10 @@ final class TunnelController {
                 // Dials go through the node's netstack only while the exit route is up (fail closed, never the OS).
                 let name = h.exitNodeName.isEmpty ? "exit node" : h.exitNodeName
                 if let why = await tailnet.waitExit(h.exitNode, name: name) { throw UserError(why) }
-                hops.append(["kind": "EXIT"])
+                hops.append(["kind": "EXIT", "exitNode": h.exitNode])
             }
         }
+        if chain.hop(.EXIT) == nil { await tailnet.useExit("") }
         var args: [String: Any] = ["hops": hops, "token": randomId(24)]
         let dns = store.settings().dnsAddresses(chain)
         if !dns.isEmpty { args["dns"] = dns }

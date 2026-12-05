@@ -47,12 +47,14 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   ends in a proxy (`running` = a chain is up); no rotation for other exits.
   Status has `chainId`, `hops`, `ipWarning`.
 - EXIT hops (iOS, Dec 2026): `tailnet.Node.SetExitNode` / `ExitNodes` / `DialExit` (`internal/tailnet/exitnode.go`);
-  `DialExit` takes IPs only, refuses unless the pref is set and `UserDialPlan` says the exit route is up, then
+  `DialExit(node, …)` takes IPs only, refuses unless the pref is that hop's node (`Hop.ExitNode`; another chain may have
+  moved it) and `UserDialPlan` says the exit route is up, then
   `NetstackDialTCP` (never `srv.Dial` / the OS). The chain resolves names behind an exit node (proxy hostname too) with
   1.1.1.1 through it (`exitDial`). The helper's `state.exit` is `nodeExit{}` (whichever node runs now); commands
   `tailnetExitNodes`, `tailnetSetExit`, `tailnetStart{exitNode}`. tsnet's netstack gets the same TCP buffer caps as the
-  WireGuard one. `TailnetNode.wantedExit()` = the active chain's exit node while the proxy is on (else none), synced on
-  settings changes; `startUpstream` waits up to 25 s (`waitExit`) for the route, else the usual retry. The app lists exit
+  WireGuard one (`netstackCapped`, tested). The pref is owned by `TunnelController`: `startUpstream` sets it for an EXIT
+  hop (`TailnetNode.waitExit`) and clears it for a chain without one, teardown (not a reconnect) and tailnet-only clear
+  it; `desiredExit` is re-applied when the node restarts. `startUpstream` waits up to 25 s (`waitExit`) for the route, else the usual retry. The app lists exit
   nodes via `TunnelCommand.exitNodes` (cached in `exit-nodes.json`); Mullvad ones are those with a `Location`. Only this
   node's own pref changes, nothing in the tailnet. Not on a device yet; UDP and a big upload through it untested. Data usage counts toward the current proxy hop's provider (none without a
   proxy); changing `badIpAction` while connected re-checks the current IP.
