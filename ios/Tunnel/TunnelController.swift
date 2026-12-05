@@ -192,6 +192,8 @@ final class TunnelController {
     // MARK: pause
 
     private var pauseTask: Task<Void, Never>?
+    /// What went wrong while entering the pause (shown with it).
+    private var pauseNote: String?
 
     /// The user paused the proxy (Home, widget, Control Center, Shortcuts) until `until`: no chain, traffic goes
     /// direct with the real IP, the tailnet keeps its routes. The proxy comes back by itself (`pauseTask`, and every
@@ -227,9 +229,19 @@ final class TunnelController {
         } catch {
             tailnetOnly = false
             log.warning("pause: \(error.localizedDescription)")
+            // The capturing routes are still in place with nothing behind them: route nothing instead.
+            do {
+                try await applyNetworkSettings(bypassLan: s.bypassLan, capture: false)
+                pauseNote = s.tailnet.enabled ? "The tailnet couldn't be kept during the pause" : nil
+            } catch {
+                log.warning("pause: \(error.localizedDescription)")
+                pauseNote = "Couldn't switch the network settings: apps may have no internet until the pause ends"
+            }
         }
         status = TunnelStatus(phase: .PAUSED)
-        status.trafficBlocked = false
+        status.trafficBlocked = pauseNote?.hasPrefix("Couldn't") == true
+        status.message = pauseNote
+        pauseNote = nil
         status.pausedUntil = until
         store.saveStatus(status)
         log.info("paused until \(Date(timeIntervalSince1970: Double(until) / 1000).formatted(date: .omitted, time: .shortened)): traffic goes direct" + (s.tailnet.enabled ? ", tailnet stays" : ""))

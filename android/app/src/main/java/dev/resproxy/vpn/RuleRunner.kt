@@ -58,6 +58,8 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
     private var states = mapOf<String, RuleChainStatus>()
     private var builtKey: String? = null
     private var plan = RulePlan()
+    /** Bumped by [stopNow]. */
+    @Volatile private var gen = 0
 
     override val up = AtomicLong()
     override val down = AtomicLong()
@@ -81,62 +83,73 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
      * VPN tunnel must be rebuilt, the old tunnel is gone).
      */
     suspend fun apply(activeRebuilt: Boolean = false) = lock.withLock {
+        // A teardown ([stopNow]) while this runs wins: nothing built here may outlive it.
+        val g = gen
         val s = container.settings.current()
         val next = s.rulePlan()
-        val specs = mutableMapOf<String, Pair<List<ChainEngine.Hop>, List<String>>>()
+        // The key is made of what the user set, not of resolved addresses (round-robin DNS would rebuild every time).
+        val keySpecs = mutableMapOf<String, Any>()
         val errors = next.refused.toMutableMap()
         for (c in next.chains) {
             try {
-                specs[c.id] = hops(c, s, c.id in next.sharesVpn) to s.dnsAddresses(c)
+                keySpecs[c.id] = hops(c, s, c.id in next.sharesVpn, resolveNames = false) to s.dnsAddresses(c)
             } catch (e: Exception) {
                 errors[c.id] = e.message ?: e.javaClass.simpleName
             }
         }
-        val key = listOf(next.rules, specs, errors, next.sharesVpn, next.chains.map { it.warnOnly }).toString()
+        val key = listOf(next.rules, keySpecs, errors, next.sharesVpn, next.chains.map { it.warnOnly }).toString()
         val force = activeRebuilt && next.sharesVpn.isNotEmpty()
         if (!force && key == builtKey) return@withLock
+        if (g != gen) return@withLock
+        // The rule chains' exit node, while the active chain has none (one exit-node setting per tailnet node);
+        // none when no rule needs one.
+        if (s.chain.hop(HopKind.EXIT) == null) container.tailnet.useExit(next.exitNode.orEmpty())
         val first = builtKey == null
-        builtKey = key
-        plan = next
         if (next.rules.isEmpty()) {
             stopLocked()
             builtKey = key
+            plan = next
             return@withLock
         }
-        // The rule chains' exit node, while the active chain has none (one exit-node setting per tailnet node).
-        if (s.chain.hop(HopKind.EXIT) == null) container.tailnet.useExit(next.exitNode.orEmpty())
+        builtKey = key
+        plan = next
         DiagLog.log("rules: ${next.rules.size} rule(s), ${next.chains.size} other chain(s)" + if (first) "" else " (changed)")
         matcher = RuleMatcher(next.rules)
         val names = s.chains.associate { it.id to it.name }
         // Everything is rebuilt (cheap; the IPs are checked again).
         for (id in states.keys + gates.keys) stopChain(id)
         val out = mutableMapOf<String, RuleChainStatus>()
-        for ((id, why) in errors) {
-            val st = RuleChainStatus(id, names[id] ?: id, message = "$why — its sites are blocked")
-            out[id] = st
-            DiagLog.log("rules: chain “${st.name}”: $why")
-        }
         for (c in next.chains) {
-            val (hops, dns) = specs[c.id] ?: continue
+            if (c.id in errors) continue
             var st = RuleChainStatus(c.id, c.name)
             try {
-                ChainEngine.ruleChain(c.id, hops, dns, c.id in next.sharesVpn)
+                val hops = hops(c, s, c.id in next.sharesVpn, resolveNames = true)
+                if (g != gen) return@withLock
+                ChainEngine.ruleChain(c.id, hops, s.dnsAddresses(c), c.id in next.sharesVpn)
+                if (g != gen) { runCatching { ChainEngine.ruleStop(c.id) }; return@withLock }
                 gates[c.id] = TrafficGate()
                 proxies[c.id] = LocalHttpProxy(Upstream(ChainEngine.ruleEndpoint(c.id))).also { it.start() }
                 st = st.copy(message = "Checking its IP…")
                 checks[c.id] = scope.launch { checkLoop(c) }
+                if (g != gen) { stopChain(c.id); return@withLock }
             } catch (e: Exception) {
                 st = st.copy(message = "Couldn't start: ${e.message} — its sites are blocked")
                 DiagLog.log("rules: chain “${c.name}”: ${e.message}")
             }
             out[c.id] = st
         }
+        for ((id, why) in errors) {
+            val st = RuleChainStatus(id, names[id] ?: id, message = "$why — its sites are blocked")
+            out[id] = st
+            DiagLog.log("rules: chain “${st.name}”: $why")
+        }
         states = out
         publish()
     }
 
-    /** Everything off (teardown; no suspending). */
+    /** Everything off (teardown; no suspending). An [apply] still running stops at its next step. */
     fun stopNow() {
+        gen++
         matcher = null
         (gates.keys + checks.keys + proxies.keys).toSet().forEach { stopChain(it) }
         runCatching { ChainEngine.ruleStop("") }
@@ -146,7 +159,13 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
         TunnelState.update { it.copy(ruleChains = null) }
     }
 
-    private fun stopLocked() = stopNow()
+    private fun stopLocked() {
+        matcher = null
+        (gates.keys + checks.keys + proxies.keys).toSet().forEach { stopChain(it) }
+        runCatching { ChainEngine.ruleStop("") }
+        states = emptyMap()
+        TunnelState.update { it.copy(ruleChains = null) }
+    }
 
     private fun stopChain(id: String) {
         checks.remove(id)?.cancel()
@@ -166,10 +185,11 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
         publish()
     }
 
-    private suspend fun hops(c: Chain, s: AppSettings, sharesVpn: Boolean): List<ChainEngine.Hop> {
+    /** The engine hops for [c]; with [resolveNames] the first hop's hostname is resolved (on this side, DoH fallback). */
+    private suspend fun hops(c: Chain, s: AppSettings, sharesVpn: Boolean, resolveNames: Boolean): List<ChainEngine.Hop> {
         val out = mutableListOf<ChainEngine.Hop>()
         val first = c.hops.firstOrNull()?.hopKind
-        val resolve = { h: String -> Resolver.resolve(h).hostAddress ?: h }
+        val resolve = { h: String -> if (resolveNames) Resolver.resolve(h).hostAddress ?: h else h }
         for (h in c.hops) when (h.hopKind) {
             HopKind.EXIT -> out += ChainEngine.Hop.Exit(h.exitNode)
             HopKind.VPN -> out += if (sharesVpn) ChainEngine.Hop.SharedVpn else {

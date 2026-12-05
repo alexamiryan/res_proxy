@@ -242,18 +242,19 @@ fun ShareChainDialog(s: AppSettings, chain: Chain, onDismiss: () -> Unit) {
                 }
                 if (peers.isNotEmpty()) {
                     Text("Send to your device over the tailnet", style = MaterialTheme.typography.labelMedium, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
-                    Text("It opens there for a look before saving. Android only: an iPhone can't receive, use the link or QR code.",
+                    Text("It opens there for a look before saving. Only ResProxy for Android receives: for other devices use the link or QR code.",
                         style = MaterialTheme.typography.bodySmall)
                     peers.forEach { p ->
-                        val iphone = p.os.equals("iOS", ignoreCase = true)
+                        // Only ResProxy for Android listens for chains (iOS can't, computers have only the extension).
+                        val cantReceive = !p.os.equals("android", ignoreCase = true)
                         val target = p.ips.firstOrNull() ?: p.shortName
                         PickRow(p.shortName, when {
                             sending == p.shortName -> "Sending…"
-                            iphone -> "iPhone / iPad: can't receive"
+                            cantReceive -> "${p.os.ifEmpty { "This device" }}: can't receive"
                             !p.online -> "Offline: may not answer"
                             else -> p.os.ifEmpty { null }
                         }, selected = false) {
-                            if (iphone || sending != null) return@PickRow
+                            if (cantReceive || sending != null) return@PickRow
                             sending = p.shortName
                             scope.launch {
                                 val err = withContext(Dispatchers.IO) { dev.resproxy.net.Tailnet.sendShare(target, link) }

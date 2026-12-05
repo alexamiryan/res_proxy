@@ -304,21 +304,22 @@ struct ShareChainView: View {
                 if !peers.isEmpty {
                     Section {
                         ForEach(peers) { p in
-                            let apple = ["ios", "macos", "tvos"].contains(p.os.lowercased())
+                            // Only ResProxy for Android listens for chains (iOS can't, computers have only the extension).
+                            let cantReceive = p.os.lowercased() != "android"
                             Button {
                                 send(to: p)
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading) {
                                         Text(p.shortName)
-                                        Text(apple ? "Can't receive (no ResProxy for Android)" : p.online ? p.os : "Offline: may not answer")
+                                        Text(cantReceive ? "\(p.os.isEmpty ? "This device" : p.os): can't receive" : p.online ? p.os : "Offline: may not answer")
                                             .font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
                                     if sending == p.id { ProgressView() }
                                 }
                             }
-                            .disabled(apple || sending != nil)
+                            .disabled(cantReceive || sending != nil)
                         }
                     } header: {
                         Text("Send to your device")

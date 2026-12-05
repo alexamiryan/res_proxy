@@ -120,7 +120,7 @@ func (r *resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error
 			return addrs, nil
 		}
 		if last == nil {
-			last = errors.New("no such host")
+			last = errNoSuchHost
 		}
 		if errors.Is(last, errNoSuchHost) {
 			return nil, last
@@ -129,7 +129,21 @@ func (r *resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error
 	return nil, last
 }
 
-var errNoSuchHost = errors.New("no such host")
+var errNoSuchHost = fmt.Errorf("%w: no such host", errAnswered)
+
+// errAnswered marks lookups the DNS server answered (no such name, an error code, an HTTP error): the name's
+// problem. Anything else means the server couldn't be reached through the chain: a hop is broken.
+var errAnswered = errors.New("the DNS server answered")
+
+// lookupError is what a dial reports when host couldn't be resolved: a target failure (RefusedError) when the DNS
+// server answered, else a hop failure (the chain is broken), so the app repairs instead of blaming the site.
+func lookupError(host string, err error) error {
+	var re *RefusedError
+	if errors.Is(err, errAnswered) || errors.As(err, &re) {
+		return &RefusedError{Msg: fmt.Sprintf("can't resolve %s: %v", host, err)}
+	}
+	return fmt.Errorf("can't resolve %s, the DNS server isn't reachable through the chain: %w", host, err)
+}
 
 func (r *resolver) query(ctx context.Context, server, host string, t dnsmessage.Type) ([]netip.Addr, uint32, error) {
 	name, err := dnsmessage.NewName(host + ".")
@@ -167,7 +181,7 @@ func (r *resolver) query(ctx context.Context, server, host string, t dnsmessage.
 		return nil, 0, errNoSuchHost
 	}
 	if m.RCode != dnsmessage.RCodeSuccess {
-		return nil, 0, fmt.Errorf("DNS server answered %v", m.RCode)
+		return nil, 0, fmt.Errorf("%w %v", errAnswered, m.RCode)
 	}
 	var out []netip.Addr
 	ttl := uint32(300)
@@ -252,7 +266,7 @@ func (r *resolver) doHQuery(ctx context.Context, url string, q []byte) ([]byte, 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("DoH server answered %s", resp.Status)
+		return nil, fmt.Errorf("%w %s (DoH)", errAnswered, resp.Status)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 }

@@ -287,13 +287,16 @@ class TailnetController(
             last.reason == android.app.ApplicationExitInfo.REASON_CRASH
     }
 
+    private var shareSeq = 0
+
     /** A chain from another device: a notification that opens the Import preview (nothing is saved without the user). */
     private fun received(sh: TailnetShare) {
         val name = ChainShare.parse(sh.text)?.chain?.name?.ifEmpty { null }
         DiagLog.log("tailnet: ${sh.from} sent a chain" + (name?.let { " (“$it”)" } ?: ""))
         val open = Intent(Intent.ACTION_VIEW, Uri.parse(sh.text), context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        val id = 4000 + (sh.text.hashCode() and 0xfff)
+        // A new id per chain (arrival time + a counter, so also across restarts): one never replaces another's link.
+        val id = 100_000 + ((sh.at + shareSeq++) % 1_000_000).toInt()
         val n = NotificationCompat.Builder(context, App.CHANNEL_SHARES)
             .setSmallIcon(R.drawable.ic_shield)
             .setContentTitle("${sh.from} sent a chain")

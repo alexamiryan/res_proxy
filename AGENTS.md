@@ -92,7 +92,9 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   in `files/paused_until` (not settings, not backups). `connectLocked` re-enters it while it lasts (keep-alive, Always-on,
   restarts), as iOS: phase `PAUSED` (not `isActive`), `status.pausedUntil`, tailnet-only VPN when the tailnet is on, else
   no TUN at all (`connect` doesn't keep the old TUN for the kill switch then: direct on purpose; with "Block connections
-  without VPN" nothing has internet). A worker reconnects when it ends; Connect / Resume / Disconnect clear it.
+  without VPN" nothing has internet). It ends by a worker (a coroutine timer, which stands still in deep sleep) or an
+  exact alarm (`ACTION_PAUSE_OVER`, set by `Pause.start`, cancelled by `Pause.clear`); `Pause.finish` lets only the
+  first of them reconnect. Connect / Resume / Disconnect clear it.
 - Sending chains over the tailnet (Dec 2026, `shared/FORMAT.md` → Chain links): `internal/tailnet/share.go`
   (`Config.ShareInbox` listener on `SharePort` 47331, a tsnet listener so it wins over the inbound handler; WhoIs:
   own user only; `TakeShares`, `SendShare` over `dialPeer`; `share_test.go`). Android receives (`ShareInbox` always on;
@@ -100,6 +102,14 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   Import preview) and sends (`ShareChainDialog` → `Tailnet.sendShare`); iOS sends only (`TunnelCommand.sendChain` →
   `TailnetNode.sendChain` → bridge `tailnetSendShare`; `ShareChainView`). The link may carry a WireGuard key: never log
   it. `cmd/tailnettest` puts all nodes under one user and has `share <ip> <link>` on stdin plus a :47331 receiver.
+  Only peers whose OS is `android` are offered (iOS can't receive, computers have only the extension).
+- Rule runners (both): `stop` / `stopNow` bump a generation; an `apply` that was suspended across a teardown stops
+  (and undoes what it just built) instead of leaving rule chains running. Android's rebuild key is made of the
+  unresolved hops (round-robin proxy DNS mustn't rebuild them). Both set the exit-node pref to the plan's exit node
+  (or none) whenever the active chain has no EXIT hop, also when the last rule goes.
+- Custom DNS / exit-node DNS: a lookup the DNS server answered (NXDOMAIN, an error code) is a target failure
+  (`RefusedError`, reply 4); a server the chain can't reach is a hop failure (`lookupError`, reply 0x80), so a dead
+  hop gets repaired instead of looking like dead sites.
 - Plan (Dec 2026): iOS first in device-tested slices (one active chain + home redesign + warn-only; then exit nodes incl.
   Mullvad ones, DNS, per-hop latency; then rules, imports, widgets / Shortcuts / pause, copying chains over the tailnet;
   VPN → tailnet last, it needs a patched tailscale), then Android. Exit nodes: `internal/tailnet/exitnode_test.go`

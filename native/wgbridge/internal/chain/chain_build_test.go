@@ -220,6 +220,24 @@ func TestCustomDnsResolvesThroughChain(t *testing.T) {
 	}
 }
 
+// A DNS server the chain can't reach means a broken hop (the app repairs), not a site that doesn't exist.
+func TestUnreachableDnsIsAHopFailure(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := ln.Addr().String()
+	ln.Close()
+	c, err := Build(Spec{DNS: []string{dead}}, Env{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Dial(context.Background(), "service.test:80")
+	if err == nil || errors.As(err, new(*RefusedError)) || ErrorCode(err) == "refused" {
+		t.Fatalf("want a hop failure, got %v", err)
+	}
+}
+
 type fakeExit struct {
 	up    atomic.Bool
 	dials []string

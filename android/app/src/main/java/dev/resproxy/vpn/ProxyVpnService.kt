@@ -256,6 +256,14 @@ class ProxyVpnService : VpnService() {
                 log("paused until ${java.text.DateFormat.getTimeInstance().format(java.util.Date(until))}")
                 connect("paused")
             }
+            // Running and paused: connect if the time is up. Not running (the process died): start as usual, which
+            // connects (the pause is over) or re-enters a pause that is still on.
+            ACTION_PAUSE_OVER -> if (!paused) start(intent) else scope.launch {
+                if (paused && Pause.finish(this@ProxyVpnService)) {
+                    log("pause over (alarm)")
+                    connect("pause ended")
+                }
+            }
             ACTION_UNPAUSE -> scope.launch {
                 Pause.clear(this@ProxyVpnService)
                 if (paused) connect("pause ended by the user")
@@ -589,8 +597,16 @@ class ProxyVpnService : VpnService() {
         paused = true
         if (tailnet) {
             connectTailnetOnly()
-            // No TUN: fail() has said why and the supervisor retries (which re-enters the pause).
-            if (tun == null) return
+            if (tun == null) {
+                if (TunnelState.status.value.phase == Phase.ERROR) return // stopping for good (no VPN permission)
+                // No TUN (connect closes the old one while paused): traffic goes direct, only the tailnet is missing.
+                // The supervisor retries, which re-enters the pause.
+                TunnelState.update {
+                    TunnelStatus(phase = Phase.PAUSED, trafficBlocked = false, pausedUntil = until, connectedAt = System.currentTimeMillis(),
+                        message = "Proxy paused: apps use this phone's own IP. The tailnet's VPN couldn't start (retrying).")
+                }
+                return
+            }
         } else {
             container.tailnet.useExit("")
         }
@@ -600,7 +616,8 @@ class ProxyVpnService : VpnService() {
                 if (left <= 0) break
                 delay(minOf(left, 30_000L))
             }
-            Pause.clear(this@ProxyVpnService)
+            // The alarm may have ended it at the same moment: only one of them reconnects.
+            if (!Pause.finish(this@ProxyVpnService)) return@launch
             log("pause over")
             reconnectAsync("pause ended")
         }
@@ -1580,6 +1597,8 @@ class ProxyVpnService : VpnService() {
         const val ACTION_TAILNET_OFF = "dev.resproxy.TAILNET_OFF"
         const val ACTION_PAUSE = "dev.resproxy.PAUSE"
         const val ACTION_UNPAUSE = "dev.resproxy.UNPAUSE"
+        /** The pause's alarm: its end time came (the service's own timer may have slept through it). */
+        const val ACTION_PAUSE_OVER = "dev.resproxy.PAUSE_OVER"
         const val EXTRA_MINUTES = "minutes"
         private const val LOCKDOWN_MESSAGE =
             "\"Block connections without VPN\" is on in Android settings, so with the proxy off only the tailnet works"

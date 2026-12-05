@@ -206,7 +206,7 @@ func (c *Chain) Dial(ctx context.Context, target string) (net.Conn, error) {
 		if _, perr := netip.ParseAddr(host); perr != nil {
 			addrs, err := c.res.lookup(ctx, host)
 			if err != nil {
-				return nil, &RefusedError{Msg: fmt.Sprintf("can't resolve %s: %v", host, err)}
+				return nil, lookupError(host, err)
 			}
 			var last error
 			for _, a := range addrs {
@@ -248,7 +248,7 @@ func (c *Chain) exitDial(ex DialFunc) DialFunc {
 		}
 		addrs, err := c.exitRes.lookup(ctx, host)
 		if err != nil {
-			return nil, &RefusedError{Msg: fmt.Sprintf("can't resolve %s: %v", host, err)}
+			return nil, lookupError(host, err)
 		}
 		var last error
 		for _, a := range addrs {
