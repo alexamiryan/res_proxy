@@ -23,23 +23,29 @@ extension AppModel {
         guard url.isFileURL else { return nil }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url), data.count < 1 << 20, let text = String(data: data, encoding: .utf8) else { return nil }
+        let data = try? Data(contentsOf: url)
+        // Files opened from other apps are copied into Documents/Inbox: don't keep a plaintext private key there.
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
+           url.standardizedFileURL.path.hasPrefix(docs.standardizedFileURL.path) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        guard let data, data.count < 1 << 20, let text = String(data: data, encoding: .utf8) else { return nil }
         return IncomingImport(text: text, name: url.deletingPathExtension().lastPathComponent)
     }
 
     /// Adds a shared chain (and its VPN profile if it came along). Returns the chain's id.
     @discardableResult
     func importChain(_ share: ChainShare, use: Bool) -> String {
-        var id = ""
-        var profiles = vpnProfiles
+        // The VPN profile is saved before the settings: the tunnel rebuilds on the settings change and needs it.
+        var tmp = settings
+        let r = tmp.importChain(share, profiles: vpnProfiles)
+        guard let c = tmp.chains.first(where: { $0.id == r.id }) else { return "" }
+        if r.profiles != vpnProfiles { saveVpnProfiles(r.profiles) }
         updateSettings { s in
-            let r = s.importChain(share, profiles: vpnProfiles)
-            id = r.id
-            profiles = r.profiles
-            if use { s.activeChain = r.id }
+            s.chains.append(c)
+            if use { s.activeChain = c.id }
         }
-        if profiles != vpnProfiles { saveVpnProfiles(profiles) }
-        return id
+        return c.id
     }
 }
 
@@ -191,6 +197,9 @@ private struct ChainImport: View {
                 LabeledContent(hopKind(h.kind)) { Text(verbatim: hopText(h)).foregroundStyle(hopMissing(h) ? Brand.down : .secondary) }
             }
             if share.chain.hops.isEmpty { Text("Direct (no hops)").foregroundStyle(.secondary) }
+            // A link can come from anywhere: show everything it sets.
+            LabeledContent("DNS") { Text(verbatim: dnsText).foregroundStyle(.secondary).lineLimit(3) }
+            LabeledContent("If the IP fails") { Text(share.chain.warnOnly ? "Warn only" : "Block").foregroundStyle(.secondary) }
             if share.chain.hops.contains(where: hopMissing) {
                 Text("Hops in red aren't set up on this iPhone yet: tap them on Home after adding the chain.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -199,6 +208,15 @@ private struct ChainImport: View {
             Button("Add") { model.importChain(share, use: false); done("Added the chain. Switch to it on Home.") }
         } header: { Text("Chain") } footer: {
             if share.vpnProfile != nil { Text("Includes its VPN profile (with the private key); it is added to your VPN profiles.") }
+        }
+    }
+
+    private var dnsText: String {
+        let d = share.chain.dns
+        switch d.mode {
+        case .DEFAULT: return "This iPhone's default"
+        case .AUTO: return "Automatic"
+        case .CUSTOM: return d.servers.isEmpty ? "Automatic" : d.servers.joined(separator: "\n")
         }
     }
 
@@ -224,7 +242,7 @@ private struct ChainImport: View {
 
     private func hopMissing(_ h: Hop) -> Bool {
         switch h.kind {
-        case .EXIT: return !model.settings.tailnet.enabled
+        case .EXIT: return !model.settings.tailnet.enabled || !model.exitNodes.contains { $0.id == h.exitNode }
         case .VPN:
             if share.vpnProfile != nil { return false }
             switch VpnExit.parse(h.vpn) {

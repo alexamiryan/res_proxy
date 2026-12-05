@@ -183,6 +183,8 @@ final class ImportsTests: XCTestCase {
         XCTAssertEqual(n, 2)
         XCTAssertEqual(Importer.classify("resproxy-backup-v1:abc"), .backup("resproxy-backup-v1:abc"))
         XCTAssertEqual(Importer.classify("hello there"), .unknown)
+        XCTAssertEqual(Importer.classify("https://example.com/x"), .unknown)
+        XCTAssertEqual(Importer.classify("WIFI:S:home;T:WPA;P:secret;;"), .unknown)
         XCTAssertEqual(Importer.classify("  "), .unknown)
         XCTAssertEqual(Importer.classify("resproxy://chain?d=!!!"), .unknown)
     }
