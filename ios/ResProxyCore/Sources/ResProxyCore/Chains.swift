@@ -40,18 +40,71 @@ public struct Hop: Codable, Equatable, Hashable, Sendable {
 }
 
 public struct ChainDns: Codable, Equatable, Hashable, Sendable {
-    public enum Mode: String, Codable, Sendable { case AUTO, CUSTOM }
-    public var mode: Mode = .AUTO
-    /// IPs (DNS over TCP through the chain) or `https://` DoH URLs.
+    /// `DEFAULT`: the settings' `dns` (chains only); `AUTO`: the exit resolves; `CUSTOM`: `servers`.
+    public enum Mode: String, Codable, Sendable { case DEFAULT, AUTO, CUSTOM }
+    public var mode: Mode = .DEFAULT
+    /// `DnsServer.id`s, or literal addresses (an IP, `https://` DoH URL or `tls://` DoT address).
     public var servers: [String] = []
 
-    public init(mode: Mode = .AUTO, servers: [String] = []) { self.mode = mode; self.servers = servers }
+    public init(mode: Mode = .DEFAULT, servers: [String] = []) { self.mode = mode; self.servers = servers }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
-        mode = c.e("mode", Mode.AUTO)
+        mode = c.e("mode", Mode.DEFAULT)
         servers = c.strList("servers")
     }
+}
+
+/// A saved DNS server: `address` is `https://…` (DoH), `tls://host[:port]` (DoT) or an IP / ip:port (DNS over TCP).
+public struct DnsServer: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var address: String
+
+    public init(id: String = randomId(8), name: String, address: String) { self.id = id; self.name = name; self.address = address }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        id = c.v("id", ""); if id.isEmpty { id = randomId(8) }
+        name = c.v("name", ""); address = c.v("address", "").trimmingCharacters(in: .whitespaces)
+    }
+
+    public enum Kind: String, Sendable { case DOH, DOT, TCP }
+    public var kind: Kind? { DnsServer.kind(address) }
+
+    /// What an address is, nil if it is none of them (a bare hostname would need DNS itself).
+    public static func kind(_ a: String) -> Kind? {
+        if a.hasPrefix("https://"), a.count > 8 { return .DOH }
+        if a.hasPrefix("tls://") {
+            let host = a.dropFirst(6).split(separator: "/").first.map(String.init) ?? ""
+            return host.isEmpty || host.contains(" ") ? nil : .DOT
+        }
+        return isIpServer(a) ? .TCP : nil
+    }
+
+    static func isIpServer(_ s: String) -> Bool {
+        var host = s
+        if s.hasPrefix("["), let end = s.firstIndex(of: "]") {
+            host = String(s[s.index(after: s.startIndex)..<end])
+        } else if s.filter({ $0 == ":" }).count == 1, let c = s.firstIndex(of: ":") {
+            host = String(s[..<c])
+        }
+        let v4 = host.split(separator: ".", omittingEmptySubsequences: false)
+        if v4.count == 4, v4.allSatisfy({ UInt8($0) != nil }) { return true }
+        return host.contains(":") && host.allSatisfy { $0.isHexDigit || $0 == ":" || $0 == "." }
+    }
+
+    /// Ready-made servers offered when adding one.
+    public static let presets: [DnsServer] = [
+        DnsServer(id: "", name: "Cloudflare (DoH)", address: "https://cloudflare-dns.com/dns-query"),
+        DnsServer(id: "", name: "Cloudflare (DoT)", address: "tls://one.one.one.one"),
+        DnsServer(id: "", name: "Quad9 (DoH)", address: "https://dns.quad9.net/dns-query"),
+        DnsServer(id: "", name: "Quad9 (DoT)", address: "tls://dns.quad9.net"),
+        DnsServer(id: "", name: "Google (DoH)", address: "https://dns.google/dns-query"),
+        DnsServer(id: "", name: "Google (DoT)", address: "tls://dns.google"),
+        DnsServer(id: "", name: "Mullvad (DoH)", address: "https://dns.mullvad.net/dns-query"),
+        DnsServer(id: "", name: "Mullvad (DoT)", address: "tls://dns.mullvad.net"),
+    ]
 }
 
 public struct Chain: Codable, Equatable, Hashable, Identifiable, Sendable {
@@ -154,6 +207,7 @@ extension AppSettings {
         chains = chains.filter { ids.insert($0.id).inserted }
         if !chains.contains(where: { $0.id == activeChain }) { activeChain = chains[0].id }
         for i in chains.indices where chains[i].badIpAction == nil { chains[i].badIpAction = badIpAction }
+        if dns.mode == .DEFAULT { dns.mode = .AUTO }
         mirrorLegacy()
     }
 
@@ -182,6 +236,34 @@ extension AppSettings {
             }
         }
         chains[i].hops = Chain.valid(hops)
+    }
+
+    /// The DNS a chain uses: the settings' `dns` for `DEFAULT`, ids replaced by their servers' addresses (unknown ids
+    /// dropped). Empty = automatic (the exit resolves).
+    public func dnsAddresses(_ c: Chain) -> [String] {
+        let d = c.dns.mode == .DEFAULT ? dns : c.dns
+        guard d.mode == .CUSTOM else { return [] }
+        return d.servers.compactMap { e in
+            if let s = dnsServers.first(where: { $0.id == e }) { return s.kind == nil ? nil : s.address }
+            return DnsServer.kind(e) == nil ? nil : e
+        }
+    }
+
+    /// Chains (by name) that pick this saved server, and whether the default DNS does.
+    public func usersOfDnsServer(_ id: String) -> (chains: [String], global: Bool) {
+        (chains.filter { $0.dns.mode == .CUSTOM && $0.dns.servers.contains(id) }.map { $0.name.isEmpty ? "Unnamed" : $0.name },
+         dns.servers.contains(id))
+    }
+
+    /// Removes a saved server and every pick of it; a custom list left empty becomes automatic.
+    public mutating func removeDnsServer(_ id: String) {
+        dnsServers.removeAll { $0.id == id }
+        func strip(_ d: inout ChainDns) {
+            d.servers.removeAll { $0 == id }
+            if d.mode == .CUSTOM && d.servers.isEmpty { d.mode = .AUTO }
+        }
+        strip(&dns)
+        for i in chains.indices { strip(&chains[i].dns) }
     }
 
     /// Chains with a VPN hop whose `vpn` value matches (a profile or account about to be removed).

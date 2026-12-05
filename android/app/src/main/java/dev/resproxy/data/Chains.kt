@@ -35,10 +35,18 @@ data class Hop(
 
 @Serializable
 data class ChainDns(
-    /** `AUTO` or `CUSTOM`. */
-    val mode: String = "AUTO",
-    /** IPs (DNS over TCP through the chain) or `https://` DoH URLs. */
+    /** `DEFAULT` (the settings' [AppSettings.dns], chains only), `AUTO` or `CUSTOM`. */
+    val mode: String = "DEFAULT",
+    /** [DnsServer.id]s, or literal addresses (IP, `https://` DoH URL, `tls://` DoT address). */
     val servers: List<String> = emptyList(),
+)
+
+/** A saved DNS server: `https://…` (DoH), `tls://host[:port]` (DoT) or an IP / ip:port (DNS over TCP). */
+@Serializable
+data class DnsServer(
+    val id: String = chainId(),
+    val name: String = "",
+    val address: String = "",
 )
 
 @Serializable
@@ -111,13 +119,14 @@ fun AppSettings.normalizeChains(): AppSettings {
     val seen = mutableSetOf<String>()
     val action = if (badIpAction == "WARN") "WARN" else "BLOCK"
     var list = chains.filter { seen.add(it.id) }.map {
-        it.copy(hops = Chain.valid(it.hops), dns = it.dns.copy(mode = if (it.dns.mode == "CUSTOM") "CUSTOM" else "AUTO", servers = it.dns.servers.distinct()),
+        it.copy(hops = Chain.valid(it.hops), dns = it.dns.copy(mode = if (it.dns.mode in listOf("AUTO", "CUSTOM")) it.dns.mode else "DEFAULT", servers = it.dns.servers.distinct()),
             badIpAction = if (it.badIpAction == "WARN" || it.badIpAction == "BLOCK") it.badIpAction else action)
     }
     if (list.isEmpty()) list = listOf(legacyChain().copy(badIpAction = action))
     val active = activeChain.takeIf { a -> list.any { it.id == a } } ?: list[0].id
     val cleanRules = rules.map { r -> r.copy(match = r.match.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()) }
-    return copy(chains = list, activeChain = active, rules = cleanRules, badIpAction = action).mirrorLegacy()
+    val globalDns = dns.copy(mode = if (dns.mode == "CUSTOM") "CUSTOM" else "AUTO", servers = dns.servers.distinct())
+    return copy(chains = list, activeChain = active, rules = cleanRules, badIpAction = action, dns = globalDns).mirrorLegacy()
 }
 
 /** Active chain → legacy fields (Chrome and older builds read those). */

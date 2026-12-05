@@ -248,6 +248,10 @@ data class AppSettings(
     val rules: List<Rule> = emptyList(),
     /** `BLOCK` or `WARN`: what a proxy exit's bad verdict does. Exits without a proxy only warn. */
     val badIpAction: String = "BLOCK",
+    /** Saved DNS servers (DoH, DoT, plain) that [dns] and chains pick from. */
+    val dnsServers: List<DnsServer> = emptyList(),
+    /** DNS of chains set to `DEFAULT`: `AUTO` or `CUSTOM`. */
+    val dns: ChainDns = ChainDns(mode = "AUTO"),
 ) {
     /** The selected ISP / mobile proxy of [account] (the first of the type when [proxyId] is gone), or null. */
     fun selectedProxy(account: Account?): StaticProxy? {

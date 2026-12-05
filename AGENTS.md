@@ -27,6 +27,10 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
 
 ## Chains (schema 4, in progress)
 
+- DNS: saved servers in `dnsServers` (DoH / DoT / plain, Settings → DNS), the default in `dns` (AUTO or CUSTOM) and
+  each chain's `dns` (DEFAULT = the default, AUTO, or CUSTOM with server ids in order, literal addresses also accepted).
+  `AppSettings.dnsAddresses(chain)` turns that into the addresses the engine gets; deleting a server removes it from
+  the default and every chain (`removeDnsServer`, empty → Automatic / Default). iOS UI: `App/DnsViews.swift`.
 - Each chain has its own `badIpAction` (settings-wide `badIpAction` only fills chains saved before it existed). Removing a
   VPN profile or the Mullvad account removes its hops from every chain; the confirmation lists what each chain becomes
   (`vpnRemovalEffects`). A hop whose VPN is gone anyway (e.g. a backup import) shows in red and the tunnel refuses it.
@@ -52,7 +56,7 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
 - Engine (Go, `internal/chain`): `Spec{hops, dns}` → `Build(spec, Env{OS, Exit})` → `Chain.Dial`. Hops are set up
   in order and never skipped: a hop that can't be built is an error, a hop that goes away makes dials fail (the OS
   dialer is only for the first hop's own connections; `TestExitChainFailsClosed`). Names: custom DNS (IP / ip:port over
-  TCP, https:// DoH) resolved through the chain, cached by TTL; else the last hop resolves (proxy, the VPN's DNS inside
+  TCP, https:// DoH, tls://host[:port] DoT, certificate checked for host) resolved through the chain, cached by TTL; else the last hop resolves (proxy, the VPN's DNS inside
   its netstack, 1.1.1.1 over TCP through an exit node, the OS when direct). Not yet: VPN after an exit node, exit node
   after a VPN (`unsupported`). The helper's `chain` command starts any chain (iOS); `start` stays [VPN?, proxy] (Chrome).
 
@@ -330,7 +334,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 | `App/` | SwiftUI app: `AppModel` (NETunnelProviderManager, polling, actions, backup import, balances), Home, Settings pages, pickers (`ProxyPicker`, `IpPicker`, `ConfirmTwice` in `Pickers.swift`), `ProvidersView` (Providers page, per-provider page, proxy editor, paste sheet), `Pinger` (ICMP for the VPN list while disconnected). Screens follow Android's arrangement (power button home, location/VPN cards, settings hub with icon rows) in iOS style; `Theme.swift` has the shared colours (Android's status/verdict colours, brand green `#1E6B45`) and building blocks (`Card`, `PickerRow`, `SettingLabel`, `SwitchRow`, `NumberField`) |
 | `App/Assets.xcassets` | App icon (Android's launcher shield, rendered by `scripts/make-icon.swift`) and `AccentColor` |
 | `Tunnel/` | Packet tunnel: `PacketTunnelProvider`, `TunnelController`, `TailnetNode` (tailnet node lifecycle, status poll, crash guard), `Native.swift` (Go bridge + hev wrappers), `TunFd.c` |
-| `App/ChainViews.swift` | Home's chain strip (saved chains as pills: switch, rename, duplicate, delete) and route card (Phone → hops → Internet, tap a hop for its picker, × removes, Add a hop, per-chain DNS editor). Hops still edited through the legacy pickers reach the active chain via `reconcile` |
+| `App/ChainViews.swift` | Home's chain strip (saved chains as pills: switch, rename, duplicate, delete) and route card (Phone → hops → Internet, tap a hop for its picker, × removes, Add a hop, If the IP fails Block / Warn only, DNS row opening `DnsPicker`). Hops still edited through the legacy pickers reach the active chain via `reconcile` |
+| `App/DnsViews.swift` | Settings → DNS (default DNS, saved servers: presets or custom, swipe to delete with the chains that use it), `DnsServerEditor`, `DnsPicker` (default or a chain: Default / Automatic / ordered saved servers) |
 | `App/TailnetView.swift` | Tailnet page (setup: auth key or browser sign-in, then "Add this iPhone"; joined: on/off, finish sign-in, expiry, devices, Advanced = name / coordination server, remove) and `TailnetHomeCard` |
 | `scripts/gen-project.py` | Writes `ResProxy.xcodeproj` (no XcodeGen). Re-run after adding/removing files; don't hand-edit the pbxproj. On Windows it writes CRLF (convert to LF) and stamps the version with the commit count |
 | `scripts/build-native.sh` | Builds `build/native/<sdk>/libhev.a` + `libresproxy.a` (Go) and headers; the tunnel target runs it as a build phase |

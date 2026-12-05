@@ -96,6 +96,8 @@ final class AppModel: ObservableObject {
         settings.vpnExit = VpnExit.mullvad(code: "bg-sof-wg-003").stringValue
         settings.reconcile(before: AppSettings())
         settings.chains[0].name = "Home"
+        settings.dnsServers = [DnsServer(name: "Quad9 (DoT)", address: "tls://dns.quad9.net"),
+                               DnsServer(name: "Cloudflare (DoH)", address: "https://cloudflare-dns.com/dns-query")]
         settings.chains.append(Chain(name: "Travel", hops: [.vpn(VpnExit.mullvad(code: "se-sto").stringValue)]))
         settings.chains.append(Chain(name: "Proxy only", hops: [.proxy(.GEONODE, location: settings.location)]))
         mullvad = MullvadAccount(number: "1234567890123456", expiry: "2027-01-31T00:00:00Z", device: nil, signedOut: false)

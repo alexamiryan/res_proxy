@@ -65,8 +65,11 @@ type Chain struct {
 	proxy *Endpoint
 
 	// res resolves names before dialling; nil = the last layer resolves them itself (proxy, VPN, OS).
-	res   *resolver
-	onRtt func(time.Duration)
+	res *resolver
+	// exitRes: with an exit node last nothing past it resolves names, so even a DoH / DoT server's own name goes to
+	// 1.1.1.1 through the exit node.
+	exitRes *resolver
+	onRtt   func(time.Duration)
 }
 
 // Build sets up the chain's tunnels (only WireGuard needs setting up; the proxy is dialled per connection).
@@ -123,6 +126,9 @@ func Build(spec Spec, env Env) (*Chain, error) {
 	// With the VPN last its netstack resolves names with the profile's DNS (1.1.1.1 when it names none), inside
 	// the tunnel; with the proxy last the proxy resolves them.
 	last := c.Last()
+	if last == KindExit {
+		c.exitRes, _ = newResolver([]string{"1.1.1.1", "1.0.0.1"}, c.dialIP, c.dialAuto)
+	}
 	switch {
 	case len(spec.DNS) > 0:
 		r, err := newResolver(spec.DNS, c.dialIP, c.dialAuto)
@@ -132,7 +138,7 @@ func Build(spec Spec, env Env) (*Chain, error) {
 		c.res = r
 	case last == KindExit:
 		// Nothing past the exit node resolves for us; the OS resolver would answer from here.
-		c.res, _ = newResolver([]string{"1.1.1.1", "1.0.0.1"}, c.dialIP, c.dialAuto)
+		c.res = c.exitRes
 	}
 	return c, nil
 }
@@ -215,6 +221,17 @@ func (c *Chain) dialAuto(ctx context.Context, target string) (net.Conn, error) {
 	c.mu.Unlock()
 	if p != nil {
 		return DialUpstream(ctx, c.base, *p, target, c.onRtt)
+	}
+	if c.exitRes != nil {
+		if host, port, err := net.SplitHostPort(target); err == nil {
+			if _, perr := netip.ParseAddr(host); perr != nil {
+				addrs, err := c.exitRes.lookup(ctx, host)
+				if err != nil {
+					return nil, &RefusedError{Msg: fmt.Sprintf("can't resolve %s: %v", host, err)}
+				}
+				target = net.JoinHostPort(addrs[0].String(), port)
+			}
+		}
 	}
 	return c.base(ctx, "tcp", target)
 }

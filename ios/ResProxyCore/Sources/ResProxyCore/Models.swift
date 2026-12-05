@@ -366,6 +366,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var activeChain = ""
     public var rules: [Rule] = []
     public var badIpAction: BadIpAction = .BLOCK
+    /// Saved DNS servers (DoH, DoT, plain) that `dns` and chains pick from.
+    public var dnsServers: [DnsServer] = []
+    /// DNS of chains set to `DEFAULT`: `AUTO` or `CUSTOM` (never `DEFAULT`).
+    public var dns = ChainDns(mode: .AUTO)
 
     public init() { normalizeChains() }
 
@@ -409,6 +413,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         activeChain = c.v("activeChain", "")
         rules = c.v("rules", [Rule]())
         badIpAction = c.e("badIpAction", BadIpAction.BLOCK)
+        dnsServers = c.v("dnsServers", [DnsServer]())
+        dns = (try? c.decodeIfPresent(ChainDns.self, forKey: AnyKey("dns"))).flatMap { $0 } ?? ChainDns(mode: .AUTO)
         if schema < 2 {
             killSwitch = true; autoConnect = true; autoRotate = true; rotateThreshold = .SUSPICIOUS; maxRotations = 10
         }

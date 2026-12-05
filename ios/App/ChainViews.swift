@@ -125,7 +125,13 @@ struct RouteCard: View {
             }
             .buttonStyle(.plain)
         }
-        .sheet(isPresented: $showDns) { NavigationStack { DnsEditor() } }
+        .sheet(isPresented: $showDns) {
+            NavigationStack {
+                DnsPicker(target: .chain).toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { showDns = false } }
+                }
+            }
+        }
         .confirmationDialog("Remove the last hop?", isPresented: Binding(get: { confirmDirect != nil }, set: { if !$0 { confirmDirect = nil } }),
                             titleVisibility: .visible) {
             Button("Remove", role: .destructive) { if let k = confirmDirect { remove(k, confirmed: true) } }
@@ -143,9 +149,7 @@ struct RouteCard: View {
         }
     }
 
-    private var dnsLabel: String {
-        chain.dns.mode == .CUSTOM && !chain.dns.servers.isEmpty ? chain.dns.servers.joined(separator: ", ") : "Automatic"
-    }
+    private var dnsLabel: String { dnsSummary(s, chain.dns) }
 
     private var connector: some View {
         Rectangle().fill(Color.secondary.opacity(0.35)).frame(width: 2, height: 12).padding(.leading, 13)
@@ -238,81 +242,5 @@ struct RouteCard: View {
 
     private func addProxy() {
         model.updateActiveChain { $0.hops.append(.proxy(s.provider, s.proxyType, proxyId: s.proxyId, location: s.location)) }
-    }
-}
-
-/// The active chain's DNS: automatic (the exit resolves) or custom servers asked through the chain.
-struct DnsEditor: View {
-    @EnvironmentObject var model: AppModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var custom = false
-    @State private var text = ""
-    @State private var loaded = false
-
-    var body: some View {
-        Form {
-            Section {
-                Picker("DNS", selection: $custom) {
-                    Text("Automatic").tag(false)
-                    Text("Custom").tag(true)
-                }
-                .pickerStyle(.segmented)
-            } footer: {
-                Text("Automatic: the proxy resolves names, a VPN uses its own DNS, an exit node 1.1.1.1 through it.")
-            }
-            if custom {
-                Section {
-                    TextField("1.1.1.1, 9.9.9.9 or https://…", text: $text, axis: .vertical)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                } header: { Text("Servers") } footer: {
-                    Text("IP addresses (asked over TCP) or https:// DoH URLs, one per line or separated by commas. Queries go through the whole chain.")
-                }
-                if let e = invalid { Section { Text(e).foregroundStyle(Brand.down).font(.footnote) } }
-            }
-        }
-        .navigationTitle("DNS for “\(model.settings.chain.name)”")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Save") { save(); dismiss() }.disabled(custom && (servers.isEmpty || invalid != nil))
-            }
-        }
-        .onAppear {
-            guard !loaded else { return }
-            loaded = true
-            let d = model.settings.chain.dns
-            custom = d.mode == .CUSTOM
-            text = d.servers.joined(separator: "\n")
-        }
-    }
-
-    private var servers: [String] {
-        text.split(whereSeparator: { $0 == "\n" || $0 == "," || $0 == " " }).map(String.init).filter { !$0.isEmpty }
-    }
-
-    /// Same rules as the engine: IPs (optionally with a port) or https:// URLs, never a hostname (it would need DNS).
-    private var invalid: String? {
-        for x in servers where !x.hasPrefix("https://") && !DnsEditor.isIpServer(x) {
-            return "“\(x)” is neither an IP address nor an https:// URL"
-        }
-        return nil
-    }
-
-    static func isIpServer(_ s: String) -> Bool {
-        var host = s
-        if s.hasPrefix("["), let end = s.firstIndex(of: "]") {
-            host = String(s[s.index(after: s.startIndex)..<end])
-        } else if s.filter({ $0 == ":" }).count == 1, let c = s.firstIndex(of: ":") {
-            host = String(s[..<c])
-        }
-        let v4 = host.split(separator: ".", omittingEmptySubsequences: false)
-        if v4.count == 4, v4.allSatisfy({ UInt8($0) != nil }) { return true }
-        return host.contains(":") && host.allSatisfy { $0.isHexDigit || $0 == ":" || $0 == "." }
-    }
-
-    private func save() {
-        let list = servers
-        model.updateActiveChain { $0.dns = custom && !list.isEmpty ? ChainDns(mode: .CUSTOM, servers: list) : ChainDns() }
     }
 }

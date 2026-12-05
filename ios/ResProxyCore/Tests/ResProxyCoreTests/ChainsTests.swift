@@ -106,4 +106,19 @@ final class ChainsTests: XCTestCase {
         let again = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
         XCTAssertEqual(again.chains, s.chains)
     }
+
+    func testDnsServersDefaultAndRemoval() throws {
+        var s = try decode(#"{"schema":4,"dnsServers":[{"id":"d1","name":"Q9","address":"tls://dns.quad9.net"},{"id":"d2","name":"CF","address":"https://cloudflare-dns.com/dns-query"},{"id":"d3","name":"bad","address":"dns.example"}],"dns":{"mode":"CUSTOM","servers":["d2"]},"chains":[{"id":"a","hops":[{"kind":"PROXY"}]},{"id":"b","hops":[{"kind":"PROXY"}],"dns":{"mode":"CUSTOM","servers":["d1","9.9.9.9","d3","zz"]}},{"id":"c","hops":[],"dns":{"mode":"AUTO"}}]}"#)
+        XCTAssertEqual(s.chains[0].dns.mode, .DEFAULT) // missing = the settings' dns
+        XCTAssertEqual(s.dnsAddresses(s.chains[0]), ["https://cloudflare-dns.com/dns-query"])
+        XCTAssertEqual(s.dnsAddresses(s.chains[1]), ["tls://dns.quad9.net", "9.9.9.9"]) // invalid and unknown skipped
+        XCTAssertEqual(s.dnsAddresses(s.chains[2]), [])
+        XCTAssertEqual(s.usersOfDnsServer("d1").chains, ["Unnamed"])
+        s.removeDnsServer("d2")
+        XCTAssertEqual(s.dns.mode, .AUTO) // its only server went
+        XCTAssertEqual(s.dnsServers.map(\.id), ["d1", "d3"])
+        XCTAssertEqual(DnsServer.kind("tls://dns.google"), .DOT)
+        XCTAssertEqual(DnsServer.kind("[2620:fe::fe]:53"), .TCP)
+        XCTAssertNil(DnsServer.kind("dns.google"))
+    }
 }

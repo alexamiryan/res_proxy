@@ -2,10 +2,13 @@ package chain
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -57,6 +60,10 @@ func dnsServer(t *testing.T, ip [4]byte, n *atomic.Int32) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return serveDns(t, ln, ip, n)
+}
+
+func serveDns(t *testing.T, ln net.Listener, ip [4]byte, n *atomic.Int32) string {
 	t.Cleanup(func() { ln.Close() })
 	go func() {
 		for {
@@ -93,6 +100,46 @@ func dnsServer(t *testing.T, ip [4]byte, n *atomic.Int32) string {
 		}
 	}()
 	return ln.Addr().String()
+}
+
+func TestDnsOverTls(t *testing.T) {
+	addr := echo(t)
+	_, port, _ := net.SplitHostPort(addr)
+	// httptest's certificate is valid for 127.0.0.1.
+	ts := httptest.NewUnstartedServer(nil)
+	ts.StartTLS()
+	cfg, roots := ts.TLS.Clone(), x509.NewCertPool()
+	roots.AddCert(ts.Certificate())
+	ts.Close()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queries atomic.Int32
+	dot := serveDns(t, ln, [4]byte{127, 0, 0, 1}, &queries)
+	old := dotRoots
+	defer func() { dotRoots = old }()
+	dotRoots = roots
+	c, err := Build(Spec{DNS: []string{"tls://" + dot}}, Env{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := c.Dial(context.Background(), "service.test:"+port)
+	readHi(t, conn, err)
+	if queries.Load() != 1 {
+		t.Fatalf("queries %d", queries.Load())
+	}
+	// An untrusted certificate is refused, never answered from.
+	dotRoots = x509.NewCertPool()
+	c2, _ := Build(Spec{DNS: []string{"tls://" + dot}}, Env{})
+	if _, err := c2.Dial(context.Background(), "other.test:"+port); err == nil {
+		t.Fatal("resolved over TLS with an untrusted certificate")
+	}
+	for _, bad := range []string{"tls://", "tls://a b", "quic://x"} {
+		if _, err := Build(Spec{DNS: []string{bad}}, Env{}); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
 }
 
 func TestDirectChain(t *testing.T) {

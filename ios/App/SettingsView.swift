@@ -34,6 +34,9 @@ struct SettingsView: View {
                     SettingLabel(title: "Backup & transfer", subtitle: "Copy this setup to other phones or browsers", icon: "arrow.up.doc.fill")
                 }
                 NavigationLink { UsageView() } label: { SettingLabel(title: "Data usage", subtitle: "Traffic per provider", icon: "chart.pie.fill") }
+                NavigationLink { DnsSettingsView() } label: {
+                    SettingLabel(title: "DNS", subtitle: "\(dnsSummary(s, s.dns)) · \(s.dnsServers.count) saved server\(s.dnsServers.count == 1 ? "" : "s")", icon: "network")
+                }
                 NavigationLink { AdvancedView() } label: {
                     SettingLabel(title: "Advanced", subtitle: "Protocol, session, gateway", icon: "slider.horizontal.3")
                 }

@@ -59,7 +59,7 @@
           { "kind": "EXIT", "exitNode": "nAbc123CNTRL", "exitNodeName": "home-nas", "vpn": "", "provider": "IPROYAL", "proxyType": "RESIDENTIAL", "proxyId": "", "location": { "country": "", "countryName": "", "state": "", "stateName": "", "city": "", "cityName": "" } },
           { "kind": "PROXY", "exitNode": "", "exitNodeName": "", "vpn": "", "provider": "IPROYAL", "proxyType": "RESIDENTIAL", "proxyId": "", "location": { "country": "us", "countryName": "United States", "state": "newyork", "stateName": "New York", "city": "", "cityName": "" } }
         ],
-        "dns": { "mode": "CUSTOM", "servers": ["9.9.9.9", "https://dns.example.com/dns-query"] },
+        "dns": { "mode": "CUSTOM", "servers": ["q9dot001", "https://dns.example.com/dns-query"] },
         "badIpAction": "BLOCK"
       }
     ],
@@ -68,7 +68,12 @@
       { "id": "bank0001", "name": "Bank", "enabled": true, "match": ["bank.example.com"], "target": "DIRECT" },
       { "id": "lan00002", "name": "", "enabled": false, "match": ["10.0.0.0/8", "192.0.2.7"], "target": "trv12345" }
     ],
-    "badIpAction": "WARN"
+    "badIpAction": "WARN",
+    "dnsServers": [
+      { "id": "q9dot001", "name": "Quad9 (DoT)", "address": "tls://dns.quad9.net" },
+      { "id": "cfdoh001", "name": "Cloudflare (DoH)", "address": "https://cloudflare-dns.com/dns-query" }
+    ],
+    "dns": { "mode": "CUSTOM", "servers": ["cfdoh001"] }
   },
   "accounts": [
     { "provider": "IPROYAL", "username": "ipuser", "password": "ippass", "apiToken": "iptoken", "apiLogin": "", "apiPassword": "", "apiToken2": "", "proxies": [] },

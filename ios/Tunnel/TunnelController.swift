@@ -323,8 +323,8 @@ final class TunnelController {
             upstream: [s.provider.rawValue, cs.protocol.rawValue, "\(cs.sticky)", "\(cs.lifetimeMinutes)",
                        cs.gateway(s.provider).map { "\($0.host):\($0.port)" } ?? "", acc?.username ?? "", acc?.password ?? "",
                        "\(s.chainEnabled)", s.vpnExit, vpn, s.proxyType.rawValue, st, s.activeChain,
-                       s.chain.hops.map(\.kind.rawValue).joined(separator: ">"), s.chain.dns.mode.rawValue,
-                       s.chain.dns.servers.joined(separator: ",")].joined(separator: "\u{1}"))
+                       s.chain.hops.map(\.kind.rawValue).joined(separator: ">"),
+                       s.dnsAddresses(s.chain).joined(separator: ",")].joined(separator: "\u{1}"))
     }
 
     /// Settings saved by the app (debounced, so typing in a field rebuilds once).
@@ -408,7 +408,7 @@ final class TunnelController {
             running = true
             tailnetOnly = false
             let hops = chain.hops.map(\.kind.rawValue)
-            log.info("connect: chain “\(chain.name)” [\(hops.isEmpty ? "direct" : hops.joined(separator: " → "))]\(p.map { ", " + displayName($0, s) } ?? ""), VPN \(s.chainEnabled ? s.vpnExit : "off"), DNS \(chain.dns.mode == .CUSTOM ? chain.dns.servers.joined(separator: ", ") : "auto"), kill switch \(s.killSwitch ? "on" : "off")\(s.ipLocked ? ", IP kept" : "")\(chain.warnOnly ? ", bad IPs warn only" : "")")
+            log.info("connect: chain “\(chain.name)” [\(hops.isEmpty ? "direct" : hops.joined(separator: " → "))]\(p.map { ", " + displayName($0, s) } ?? ""), VPN \(s.chainEnabled ? s.vpnExit : "off"), DNS \(s.dnsAddresses(chain).isEmpty ? "auto" : s.dnsAddresses(chain).joined(separator: ", ")), kill switch \(s.killSwitch ? "on" : "off")\(s.ipLocked ? ", IP kept" : "")\(chain.warnOnly ? ", bad IPs warn only" : "")")
             builtWith = keys()
             builtBadIpAction = chain.badIpAction ?? .BLOCK
             status = TunnelStatus(phase: .CONNECTING)
@@ -777,7 +777,8 @@ final class TunnelController {
             }
         }
         var args: [String: Any] = ["hops": hops, "token": randomId(24)]
-        if chain.dns.mode == .CUSTOM && !chain.dns.servers.isEmpty { args["dns"] = chain.dns.servers }
+        let dns = store.settings().dnsAddresses(chain)
+        if !dns.isEmpty { args["dns"] = dns }
         _ = try await Bridge.call("chain", args)
         if chainConfig != nil, !loggedBufferCap, let st = try? await Bridge.call("status"), let capped = st["vpnBuffersCapped"] as? Bool {
             loggedBufferCap = true

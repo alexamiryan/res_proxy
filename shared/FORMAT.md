@@ -123,6 +123,8 @@ mobileproxy.space `MOBILE`; Custom `RESIDENTIAL`.
 | `activeChain` | string | `Chain.id` in use; unknown or empty = the first chain |
 | `rules` | `[Rule]`, `[]` | site rules, first match wins (see Rules) |
 | `badIpAction` | `BLOCK` \| `WARN`, `BLOCK` | default for chains without their own `badIpAction` (chains saved before it existed); see Chains |
+| `dnsServers` | `[DnsServer]`, `[]` | saved DNS servers `{id, name, address}` that `dns` and chains pick from; `address` is `https://…` (DoH), `tls://host[:port]` (DNS over TLS, port 853) or an IP / `ip:port` / `[ipv6]:port` (DNS over TCP, port 53) |
+| `dns` | `{mode, servers}`, `{AUTO, []}` | DNS of chains whose `dns.mode` is `DEFAULT`; `mode` `AUTO` or `CUSTOM` (a stored `DEFAULT` reads as `AUTO`) |
 
 ### Chains
 
@@ -145,9 +147,11 @@ after a `PROXY` hop or a repeated kind.
 | `VPN` | `vpn` | same syntax as `vpnExit`: `wg:<profile id>` or `mullvad:<country \| country-city \| relay hostname>` |
 | `PROXY` | `provider`, `proxyType`, `proxyId`, `location` | as the legacy fields of the same names; sticky sessions stay in `sessions` (per provider + place) |
 
-`dns.mode`: `AUTO` (default) or `CUSTOM`. `AUTO`: a proxy exit resolves names itself; a VPN exit uses the DNS of its
-config; an exit node gets 1.1.1.1 through it; no hops = the network's resolver. `CUSTOM`: `servers` in order, each an IP
-(DNS over TCP through the chain; port 53 unless given as `ip:port` or `[ipv6]:port`) or an `https://` DoH URL (through the chain); with a proxy exit names are
+`dns.mode`: `DEFAULT` (missing = this: the settings' `dns`), `AUTO` or `CUSTOM`. `servers` are `DnsServer.id`s or literal
+addresses (same syntax as `DnsServer.address`); unknown ids are skipped. Deleting a saved server removes its id
+everywhere, and a `CUSTOM` list left empty becomes `AUTO`. `AUTO`: a proxy exit resolves names itself; a VPN exit uses the DNS of its
+config; an exit node gets 1.1.1.1 through it; no hops = the network's resolver. `CUSTOM`: `servers` in order, each asked through the chain (DoH and DoT
+servers' own names are resolved by the exit, as for `AUTO`); with a proxy exit names are
 then resolved first and the proxy is given the IP. Names are never resolved outside the chain.
 
 Legacy fields: the active chain is mirrored into `provider`, `proxyType`, `proxyId`, `location` (from its `PROXY` hop,

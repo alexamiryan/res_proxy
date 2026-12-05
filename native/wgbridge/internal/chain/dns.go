@@ -3,6 +3,8 @@ package chain
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -19,11 +21,13 @@ import (
 )
 
 // resolver asks the chain's DNS servers through the chain itself: plain servers over TCP (port 53 unless given),
-// https:// URLs as DoH (RFC 8484 POST). Answers are cached for their TTL (30 s … 5 min).
+// https:// URLs as DoH (RFC 8484 POST), tls://host[:port] as DNS over TLS (RFC 7858, port 853). Answers are cached for
+// their TTL (30 s … 5 min).
 type resolver struct {
-	servers []string // "ip:port" or a DoH URL
-	dialIP  func(ctx context.Context, target string) (net.Conn, error)
-	doh     *http.Client
+	servers  []string // "ip:port", a DoH URL or "tls://host:port"
+	dialIP   func(ctx context.Context, target string) (net.Conn, error)
+	dialAuto func(ctx context.Context, target string) (net.Conn, error)
+	doh      *http.Client
 
 	mu    sync.Mutex
 	cache map[string]cached
@@ -35,7 +39,7 @@ type cached struct {
 }
 
 func newResolver(servers []string, dialIP, dialAuto func(ctx context.Context, target string) (net.Conn, error)) (*resolver, error) {
-	r := &resolver{dialIP: dialIP, cache: map[string]cached{}}
+	r := &resolver{dialIP: dialIP, dialAuto: dialAuto, cache: map[string]cached{}}
 	for _, s := range servers {
 		s = strings.TrimSpace(s)
 		switch {
@@ -43,13 +47,23 @@ func newResolver(servers []string, dialIP, dialAuto func(ctx context.Context, ta
 			continue
 		case strings.HasPrefix(s, "https://"):
 			r.servers = append(r.servers, s)
+		case strings.HasPrefix(s, "tls://"):
+			hp := strings.TrimSuffix(strings.TrimPrefix(s, "tls://"), "/")
+			host, port, err := net.SplitHostPort(hp)
+			if err != nil {
+				host, port = strings.Trim(hp, "[]"), "853"
+			}
+			if host == "" || strings.ContainsAny(host, "/?#@ ") {
+				return nil, fmt.Errorf("DNS server %q: expected tls://host or tls://host:port", s)
+			}
+			r.servers = append(r.servers, "tls://"+net.JoinHostPort(host, port))
 		default:
 			if ap, err := netip.ParseAddrPort(s); err == nil {
 				r.servers = append(r.servers, ap.String())
 			} else if a, err := netip.ParseAddr(s); err == nil {
 				r.servers = append(r.servers, netip.AddrPortFrom(a, 53).String())
 			} else {
-				return nil, fmt.Errorf("DNS server %q is neither an IP address nor an https:// URL", s)
+				return nil, fmt.Errorf("DNS server %q is not an IP address, an https:// URL or a tls:// address", s)
 			}
 		}
 	}
@@ -131,9 +145,12 @@ func (r *resolver) query(ctx context.Context, server, host string, t dnsmessage.
 		return nil, 0, err
 	}
 	var resp []byte
-	if strings.HasPrefix(server, "https://") {
+	switch {
+	case strings.HasPrefix(server, "https://"):
 		resp, err = r.doHQuery(ctx, server, q)
-	} else {
+	case strings.HasPrefix(server, "tls://"):
+		resp, err = r.dotQuery(ctx, strings.TrimPrefix(server, "tls://"), q)
+	default:
 		resp, err = r.tcpQuery(ctx, server, q)
 	}
 	if err != nil {
@@ -175,6 +192,32 @@ func (r *resolver) tcpQuery(ctx context.Context, server string, q []byte) ([]byt
 	if err != nil {
 		return nil, err
 	}
+	return exchange(ctx, c, q)
+}
+
+// dotQuery: DNS over TLS to host:port, the name resolved like a DoH server's (by the chain's last hop), the
+// certificate checked for host.
+func (r *resolver) dotQuery(ctx context.Context, hostport string, q []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	raw, err := r.dialAuto(ctx, hostport)
+	if err != nil {
+		return nil, err
+	}
+	host, _, _ := net.SplitHostPort(hostport)
+	c := tls.Client(raw, &tls.Config{ServerName: host, RootCAs: dotRoots, MinVersion: tls.VersionTLS12})
+	if err := c.HandshakeContext(ctx); err != nil {
+		raw.Close()
+		return nil, fmt.Errorf("DNS over TLS to %s: %w", host, err)
+	}
+	return exchange(ctx, c, q)
+}
+
+// dotRoots: nil = the system's roots (tests swap in their own).
+var dotRoots *x509.CertPool
+
+// exchange sends one length-prefixed query on c (TCP or TLS) and reads the answer; closes c.
+func exchange(ctx context.Context, c net.Conn, q []byte) ([]byte, error) {
 	defer c.Close()
 	if dl, ok := ctx.Deadline(); ok {
 		c.SetDeadline(dl)
@@ -190,7 +233,7 @@ func (r *resolver) tcpQuery(ctx context.Context, server string, q []byte) ([]byt
 		return nil, err
 	}
 	resp := make([]byte, binary.BigEndian.Uint16(l[:]))
-	_, err = io.ReadFull(c, resp)
+	_, err := io.ReadFull(c, resp)
 	return resp, err
 }
 

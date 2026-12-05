@@ -164,6 +164,9 @@ export interface AppSettings {
   activeChain: string
   rules: Rule[]
   badIpAction: BadIpAction
+  dnsServers: DnsServer[]
+  /** DNS of chains set to DEFAULT: AUTO or CUSTOM. */
+  dns: ChainDns
   /** Unknown fields from newer app versions are kept so they survive an import/export round trip. */
   [extra: string]: unknown
 }
@@ -266,6 +269,8 @@ export const defaultSettings = (): AppSettings => normalizeChains({
   activeChain: '',
   rules: [],
   badIpAction: 'BLOCK',
+  dnsServers: [],
+  dns: { mode: 'AUTO', servers: [] },
 })
 
 /** The proxy type in use: settings.proxyType when the provider offers it, else the provider's default. */
@@ -438,6 +443,8 @@ export function normSettings(v: unknown): AppSettings {
     activeChain: str(o.activeChain),
     rules: Array.isArray(o.rules) ? o.rules.map(normRule) : [],
     badIpAction: oneOf(o.badIpAction, BAD_IP_ACTIONS, 'BLOCK'),
+    dnsServers: Array.isArray(o.dnsServers) ? o.dnsServers.filter(isObj).map((x) => ({ id: str(x.id) || randomId(8), name: str(x.name), address: str(x.address).trim() })) : [],
+    dns: (() => { const g = normDns(o.dns, 'AUTO'); return g.mode === 'DEFAULT' ? { ...g, mode: 'AUTO' as const } : g })(),
   }
   // A missing object (fresh install) is already current; only stored/imported data is upgraded.
   if (!isObj(v)) return d
@@ -464,7 +471,15 @@ export interface Hop {
   location: Location
 }
 
-export interface ChainDns { mode: 'AUTO' | 'CUSTOM'; servers: string[] }
+/** `DEFAULT` = the settings' `dns` (chains only). `servers`: DnsServer ids or literal addresses. */
+export interface ChainDns { mode: 'DEFAULT' | 'AUTO' | 'CUSTOM'; servers: string[] }
+/** A saved DNS server: `https://…` (DoH), `tls://host[:port]` (DoT) or an IP / ip:port (DNS over TCP). */
+export interface DnsServer { id: string; name: string; address: string }
+
+const normDns = (v: unknown, fallback: ChainDns['mode']): ChainDns => {
+  const o = isObj(v) ? v : {}
+  return { mode: o.mode === 'AUTO' || o.mode === 'CUSTOM' || o.mode === 'DEFAULT' ? o.mode : fallback, servers: [...new Set(strList(o.servers))] }
+}
 /** `badIpAction` is '' only before normalizeChains fills in the settings-wide value. */
 export interface Chain { id: string; name: string; hops: Hop[]; dns: ChainDns; badIpAction: BadIpAction | '' }
 export interface Rule { id: string; name: string; enabled: boolean; match: string[]; target: string }
@@ -502,7 +517,7 @@ export function normChain(v: unknown): Chain {
     id: str(o.id) || randomId(8),
     name: str(o.name),
     hops: validHops((Array.isArray(o.hops) ? o.hops : []).map(normHop).filter((h): h is Hop => h !== undefined)),
-    dns: { mode: dns.mode === 'CUSTOM' ? 'CUSTOM' : 'AUTO', servers: strList(dns.servers) },
+    dns: normDns(dns, 'DEFAULT'),
     badIpAction: o.badIpAction === 'WARN' || o.badIpAction === 'BLOCK' ? o.badIpAction : '',
   }
 }
@@ -526,7 +541,7 @@ export function legacyChain(s: AppSettings): Chain {
   const hops: Hop[] = []
   if (s.chainEnabled && s.vpnExit !== '') hops.push(hop('VPN', { vpn: s.vpnExit }))
   hops.push(hop('PROXY', { provider: s.provider, proxyType: s.proxyType, proxyId: s.proxyId, location: s.location }))
-  return { id: 'main', name: 'My chain', hops, dns: { mode: 'AUTO', servers: [] }, badIpAction: '' }
+  return { id: 'main', name: 'My chain', hops, dns: { mode: 'DEFAULT', servers: [] }, badIpAction: '' }
 }
 
 export const activeChainOf = (s: AppSettings): Chain => s.chains.find((c) => c.id === s.activeChain) ?? s.chains[0] ?? legacyChain(s)
