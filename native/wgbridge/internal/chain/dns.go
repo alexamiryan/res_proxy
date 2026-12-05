@@ -1,0 +1,215 @@
+package chain
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+// resolver asks the chain's DNS servers through the chain itself: plain servers over TCP (port 53 unless given),
+// https:// URLs as DoH (RFC 8484 POST). Answers are cached for their TTL (30 s … 5 min).
+type resolver struct {
+	servers []string // "ip:port" or a DoH URL
+	dialIP  func(ctx context.Context, target string) (net.Conn, error)
+	doh     *http.Client
+
+	mu    sync.Mutex
+	cache map[string]cached
+}
+
+type cached struct {
+	addrs []netip.Addr
+	until time.Time
+}
+
+func newResolver(servers []string, dialIP, dialAuto func(ctx context.Context, target string) (net.Conn, error)) (*resolver, error) {
+	r := &resolver{dialIP: dialIP, cache: map[string]cached{}}
+	for _, s := range servers {
+		s = strings.TrimSpace(s)
+		switch {
+		case s == "":
+			continue
+		case strings.HasPrefix(s, "https://"):
+			r.servers = append(r.servers, s)
+		default:
+			if ap, err := netip.ParseAddrPort(s); err == nil {
+				r.servers = append(r.servers, ap.String())
+			} else if a, err := netip.ParseAddr(s); err == nil {
+				r.servers = append(r.servers, netip.AddrPortFrom(a, 53).String())
+			} else {
+				return nil, fmt.Errorf("DNS server %q is neither an IP address nor an https:// URL", s)
+			}
+		}
+	}
+	if len(r.servers) == 0 {
+		return nil, errors.New("no DNS servers")
+	}
+	r.doh = &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			Proxy:               nil,
+			DialContext:         func(ctx context.Context, _, addr string) (net.Conn, error) { return dialAuto(ctx, addr) },
+			TLSHandshakeTimeout: 10 * time.Second,
+			MaxIdleConns:        2,
+			IdleConnTimeout:     60 * time.Second,
+		},
+	}
+	return r, nil
+}
+
+func (r *resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	r.mu.Lock()
+	if c, ok := r.cache[host]; ok && time.Now().Before(c.until) {
+		r.mu.Unlock()
+		return c.addrs, nil
+	}
+	r.mu.Unlock()
+	var last error
+	for _, s := range r.servers {
+		var addrs []netip.Addr
+		var ttl uint32
+		for _, t := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
+			a, tt, err := r.query(ctx, s, host, t)
+			if err != nil {
+				last = err
+				continue
+			}
+			if len(addrs) == 0 || tt < ttl {
+				ttl = tt
+			}
+			addrs = append(addrs, a...)
+			if len(addrs) > 0 {
+				break // IPv4 is enough; AAAA only for IPv6-only names
+			}
+		}
+		if len(addrs) > 0 {
+			ttl = max(30, min(ttl, 300))
+			r.mu.Lock()
+			if len(r.cache) > 2000 {
+				r.cache = map[string]cached{}
+			}
+			r.cache[host] = cached{addrs, time.Now().Add(time.Duration(ttl) * time.Second)}
+			r.mu.Unlock()
+			return addrs, nil
+		}
+		if last == nil {
+			last = errors.New("no such host")
+		}
+		if errors.Is(last, errNoSuchHost) {
+			return nil, last
+		}
+	}
+	return nil, last
+}
+
+var errNoSuchHost = errors.New("no such host")
+
+func (r *resolver) query(ctx context.Context, server, host string, t dnsmessage.Type) ([]netip.Addr, uint32, error) {
+	name, err := dnsmessage.NewName(host + ".")
+	if err != nil {
+		return nil, 0, err
+	}
+	id := uint16(rand.Uint32())
+	q, err := (&dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: id, RecursionDesired: true},
+		Questions: []dnsmessage.Question{{Name: name, Type: t, Class: dnsmessage.ClassINET}},
+	}).Pack()
+	if err != nil {
+		return nil, 0, err
+	}
+	var resp []byte
+	if strings.HasPrefix(server, "https://") {
+		resp, err = r.doHQuery(ctx, server, q)
+	} else {
+		resp, err = r.tcpQuery(ctx, server, q)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	var m dnsmessage.Message
+	if err := m.Unpack(resp); err != nil {
+		return nil, 0, err
+	}
+	if m.ID != id && !strings.HasPrefix(server, "https://") {
+		return nil, 0, errors.New("DNS answer for another query")
+	}
+	if m.RCode == dnsmessage.RCodeNameError {
+		return nil, 0, errNoSuchHost
+	}
+	if m.RCode != dnsmessage.RCodeSuccess {
+		return nil, 0, fmt.Errorf("DNS server answered %v", m.RCode)
+	}
+	var out []netip.Addr
+	ttl := uint32(300)
+	for _, a := range m.Answers {
+		switch b := a.Body.(type) {
+		case *dnsmessage.AResource:
+			out = append(out, netip.AddrFrom4(b.A))
+		case *dnsmessage.AAAAResource:
+			out = append(out, netip.AddrFrom16(b.AAAA))
+		default:
+			continue
+		}
+		ttl = min(ttl, a.Header.TTL)
+	}
+	return out, ttl, nil
+}
+
+func (r *resolver) tcpQuery(ctx context.Context, server string, q []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	c, err := r.dialIP(ctx, server)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		c.SetDeadline(dl)
+	}
+	msg := make([]byte, 2+len(q))
+	binary.BigEndian.PutUint16(msg, uint16(len(q)))
+	copy(msg[2:], q)
+	if _, err := c.Write(msg); err != nil {
+		return nil, err
+	}
+	var l [2]byte
+	if _, err := io.ReadFull(c, l[:]); err != nil {
+		return nil, err
+	}
+	resp := make([]byte, binary.BigEndian.Uint16(l[:]))
+	_, err = io.ReadFull(c, resp)
+	return resp, err
+}
+
+func (r *resolver) doHQuery(ctx context.Context, url string, q []byte) ([]byte, error) {
+	// RFC 8484 recommends ID 0 for cacheability.
+	q[0], q[1] = 0, 0
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(q))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.Header.Set("Accept", "application/dns-message")
+	resp, err := r.doh.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("DoH server answered %s", resp.Status)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+}

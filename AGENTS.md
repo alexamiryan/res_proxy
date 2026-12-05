@@ -42,6 +42,12 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   shows TCP through an exit node and fail-closed when it goes away (dial with `NetstackDialTCP`, never the OS); a tsnet
   node can't act as an exit node itself (its fallback handlers reject forwarded flows), and UDP through an exit node
   is untested there. One tailnet node has one exit-node pref: chains in use at once share it.
+- Engine (Go, `internal/chain`): `Spec{hops, dns}` → `Build(spec, Env{OS, Exit})` → `Chain.Dial`. Hops are set up
+  in order and never skipped: a hop that can't be built is an error, a hop that goes away makes dials fail (the OS
+  dialer is only for the first hop's own connections; `TestExitChainFailsClosed`). Names: custom DNS (IP / ip:port over
+  TCP, https:// DoH) resolved through the chain, cached by TTL; else the last hop resolves (proxy, the VPN's DNS inside
+  its netstack, 1.1.1.1 over TCP through an exit node, the OS when direct). Not yet: VPN after an exit node, exit node
+  after a VPN (`unsupported`). The helper's `chain` command starts any chain (iOS); `start` stays [VPN?, proxy] (Chrome).
 
 ## Providers and proxy types
 
@@ -301,7 +307,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 | `tailnet.go` | JNI for `dev.resproxy.net.Tailnet` (own lock, independent of the WireGuard chain) |
 | `internal/tailnet/` | cgo-free tailnet node: tsnet setup (logs off), SOCKS5 front that dials peers (and accepted subnet routes) only, inbound handler, encrypted state store, interface list from the app. `tailnet_test.go` runs two nodes against tailscale's in-process control server |
 | `cmd/tailnettest/` | Throwaway tailnet for manual tests (control server, DERP/STUN, peer `hostpeer` with HTTP on :8080; stdin `dial ip:port`) |
-| `internal/chain/` | Upstream path pieces shared by the helper and (later) the chain engine: SOCKS5/HTTP CONNECT client (`upstream.go`), WireGuard over netstack + wg-quick parser (`wg.go`), gVisor buffer caps (`netstack_tune.go`), coded errors (`errors.go`) |
+| `internal/chain/` | Chain engine (`chain.go`: Spec / Build / Dial / Probe, `dns.go`: resolver through the chain) and its pieces: SOCKS5/HTTP CONNECT client (`upstream.go`), WireGuard over netstack + wg-quick parser (`wg.go`), gVisor buffer caps (`netstack_tune.go`), coded errors (`errors.go`) |
 | `cmd/resproxy-helper/` | Extension helper: native messaging (`main.go`), local proxy (`proxy.go`), short aliases for `internal/chain` (`chain_compat.go`), fetch/DNS/ping (`misc.go`), self-registration (`install_*.go`) |
 | `cmd/wgtestserver/` | WireGuard test peer (also used by `wg_chain_test.go`) |
 | `cmd/testproxy/`, `internal/testproxy/` | HTTP-CONNECT + SOCKS5 test proxy with auth that logs each login |

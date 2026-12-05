@@ -23,6 +23,8 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+
+	"resproxy/wgbridge/internal/chain"
 )
 
 // Version is set at build time (-ldflags "-X main.Version=…").
@@ -188,6 +190,20 @@ func (s *server) dispatch(req request) (map[string]any, error) {
 			wg = *a.WG
 		}
 		port, err := st.start(a.Upstream, wg, a.Token)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"port": port}, nil
+	case "chain":
+		// The iOS tunnel's start: any chain (shared/FORMAT.md → Chains), hops in order, proxy last.
+		var a struct {
+			chain.Spec
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal(req.Raw, &a); err != nil {
+			return nil, err
+		}
+		port, err := st.startChain(a.Spec, a.Token)
 		if err != nil {
 			return nil, err
 		}

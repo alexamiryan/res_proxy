@@ -24,6 +24,8 @@ import (
 type WG struct {
 	Dev *device.Device
 	Net *netstack.Net
+	// DNS: the profile's DNS servers (resolved inside the tunnel by Net).
+	DNS []netip.Addr
 	// tuned: NetstackLimits were applied (iOS; reported in status so the tunnel log shows it).
 	Tuned bool
 }
@@ -227,7 +229,7 @@ func StartWireGuard(conf string) (*WG, error) {
 		d.Close()
 		return nil, err
 	}
-	return &WG{Dev: d, Net: n, Tuned: tuned}, nil
+	return &WG{Dev: d, Net: n, DNS: cfg.dns, Tuned: tuned}, nil
 }
 
 func (w *WG) Stop() { w.Dev.Close() }

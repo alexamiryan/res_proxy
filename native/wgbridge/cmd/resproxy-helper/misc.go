@@ -36,18 +36,18 @@ var directClient = &http.Client{
 	Transport: &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 10 * time.Second}).DialContext, TLSHandshakeTimeout: 10 * time.Second},
 }
 
-// proxyClient sends requests through the current upstream (and VPN chain), outside the traffic gate.
+// proxyClient sends requests through the current chain (to its exit IP), outside the traffic gate.
 func (s *state) proxyClient() *http.Client {
 	return &http.Client{
 		Timeout: 25 * time.Second,
 		Transport: &http.Transport{
 			Proxy: nil,
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				dial, ep, err := s.route()
+				ch, err := s.route()
 				if err != nil {
 					return nil, errors.New("relay is not running")
 				}
-				return dialUpstream(ctx, dial, ep, addr, s.recordRtt)
+				return ch.Dial(ctx, addr)
 			},
 			TLSHandshakeTimeout: 15 * time.Second,
 			DisableKeepAlives:   true, // a new session must never reuse a connection of the old one

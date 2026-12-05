@@ -132,7 +132,11 @@ func asCoded(err error, ce **chain.CodedError) bool { return errors.As(err, ce) 
 func (s *state) probeTo(target string) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	c, err := dialUpstream(ctx, s.dialer(), s.currentUpstream(), target, nil)
+	ch, err := s.route()
+	if err != nil {
+		return 0, err
+	}
+	c, err := ch.Dial(ctx, target)
 	if err != nil {
 		return 0, err
 	}

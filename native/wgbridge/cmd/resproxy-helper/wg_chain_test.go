@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"resproxy/wgbridge/internal/chain"
 	"resproxy/wgbridge/internal/testproxy"
 )
 
@@ -56,6 +59,29 @@ func TestWireGuardChain(t *testing.T) {
 		t.Fatalf("no handshake reported: %v", st)
 	}
 	t.Logf("status %v", st)
+
+	// VPN as the last hop: names resolve with the profile's DNS inside the tunnel (the test server answers its own
+	// tunnel IP, whose port 21080 is forwarded to the test proxy, which answers any HTTP request).
+	if _, err := s.startChain(chain.Spec{Hops: []chain.Hop{{Kind: chain.KindVPN, WG: string(conf)}}}, "tok"); err != nil {
+		t.Fatal(err)
+	}
+	ch, err := s.route()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := ch.Dial(ctx, "anything.example:21080")
+	if err != nil {
+		t.Fatalf("VPN-only dial: %v", err)
+	}
+	defer c.Close()
+	io.WriteString(c, "GET http://x/ HTTP/1.1\r\nHost: x\r\n\r\n")
+	line, _ := bufio.NewReader(c).ReadString('\n')
+	if !strings.HasPrefix(line, "HTTP/1.") {
+		t.Fatalf("VPN-only: got %q", line)
+	}
+	t.Logf("VPN-only chain: %s", strings.TrimSpace(line))
 }
 
 func dnsOf(conf string) string {

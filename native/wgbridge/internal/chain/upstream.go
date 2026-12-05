@@ -204,26 +204,7 @@ func httpConnect(c net.Conn, ep Endpoint, target string, onRtt func(time.Duratio
 
 // probe: GET /generate_204 through the proxy. Returns the round trip in ms.
 func Probe(dial DialFunc, ep Endpoint) (int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	start := time.Now()
-	const host = "connectivitycheck.gstatic.com"
-	c, err := DialUpstream(ctx, dial, ep, host+":80", nil)
-	if err != nil {
-		return 0, err
-	}
-	defer c.Close()
-	c.SetDeadline(time.Now().Add(15 * time.Second))
-	if _, err := io.WriteString(c, "GET /generate_204 HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n"); err != nil {
-		return 0, err
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
-	if err != nil {
-		return 0, fmt.Errorf("proxy returned no response: %w", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 204 && resp.StatusCode != 200 {
-		return 0, fmt.Errorf("unexpected response through proxy: %s", resp.Status)
-	}
-	return int(time.Since(start).Milliseconds()), nil
+	return probeWith(func(ctx context.Context, target string) (net.Conn, error) {
+		return DialUpstream(ctx, dial, ep, target, nil)
+	})
 }

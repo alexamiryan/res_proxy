@@ -1,0 +1,255 @@
+package chain
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"sync"
+	"time"
+)
+
+// A chain is the path apps' internet traffic takes (shared/FORMAT.md → Chains): up to three hops, each kind once,
+// a proxy only last. Build turns a Spec into one dialer. It never falls back to a shorter chain: a hop that can't be
+// set up is an error, and a hop that goes away later makes dials fail (invariant 6).
+
+const (
+	KindExit  = "EXIT"
+	KindVPN   = "VPN"
+	KindProxy = "PROXY"
+)
+
+// Hop is one hop of a Spec.
+type Hop struct {
+	Kind string `json:"kind"`
+	// VPN: a wg-quick config.
+	WG string `json:"wg,omitempty"`
+	// PROXY: the concrete endpoint (targeting / session already applied by the caller).
+	Proxy *Endpoint `json:"proxy,omitempty"`
+}
+
+// Spec describes a chain. No hops = direct.
+type Spec struct {
+	Hops []Hop `json:"hops"`
+	// DNS: custom servers (IPs, ip:port or https:// DoH URLs), asked through the chain. Empty = automatic.
+	DNS []string `json:"dns,omitempty"`
+}
+
+// ExitDialer reaches the internet through a tailnet exit node (implemented by the tailnet node). It must fail, never
+// fall back to the OS, when the exit node isn't reachable.
+type ExitDialer interface {
+	DialExit(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+// Env is what Build may use besides the Spec.
+type Env struct {
+	// OS dials outside every tunnel (the first hop's own connections). Nil = a plain net.Dialer.
+	OS DialFunc
+	// Exit: the tailnet's exit-node dialer, nil while the tailnet isn't running.
+	Exit ExitDialer
+	// OnRtt gets the proxy handshake time of each connection.
+	OnRtt func(time.Duration)
+}
+
+// Chain is a built Spec.
+type Chain struct {
+	kinds []string
+	base  DialFunc // the layer under the proxy (or the last layer)
+	wg    *WG
+
+	mu    sync.Mutex
+	proxy *Endpoint
+
+	// res resolves names before dialling; nil = the last layer resolves them itself (proxy, VPN, OS).
+	res   *resolver
+	onRtt func(time.Duration)
+}
+
+// Build sets up the chain's tunnels (only WireGuard needs setting up; the proxy is dialled per connection).
+func Build(spec Spec, env Env) (*Chain, error) {
+	osDial := env.OS
+	if osDial == nil {
+		osDial = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
+	c := &Chain{base: osDial, onRtt: env.OnRtt}
+	seen := map[string]bool{}
+	fail := func(err error) (*Chain, error) {
+		c.Close()
+		return nil, err
+	}
+	for i, h := range spec.Hops {
+		if seen[h.Kind] {
+			return fail(fmt.Errorf("chain has two %s hops", h.Kind))
+		}
+		seen[h.Kind] = true
+		if seen[KindProxy] && h.Kind != KindProxy {
+			return fail(errors.New("nothing can come after the proxy"))
+		}
+		switch h.Kind {
+		case KindExit:
+			if i > 0 {
+				return fail(WithCode("unsupported", errors.New("an exit node after a VPN isn't supported yet")))
+			}
+			if env.Exit == nil {
+				return fail(WithCode("exit", errors.New("the tailnet isn't running, so its exit node can't be used")))
+			}
+			c.base = env.Exit.DialExit
+		case KindVPN:
+			if i > 0 {
+				return fail(WithCode("unsupported", errors.New("a VPN after an exit node isn't supported yet")))
+			}
+			wg, err := StartWireGuard(h.WG)
+			if err != nil {
+				return fail(WithCode("vpn", fmt.Errorf("VPN: %w", err)))
+			}
+			c.wg = wg
+			// The proxy's hostname (and, with the VPN last, every name) is resolved by the VPN's DNS, inside it.
+			c.base = wg.Net.DialContext
+		case KindProxy:
+			if h.Proxy == nil || h.Proxy.Host == "" || h.Proxy.Port == 0 {
+				return fail(errors.New("proxy host or port is empty"))
+			}
+			ep := *h.Proxy
+			c.proxy = &ep
+		default:
+			return fail(fmt.Errorf("unknown hop %q", h.Kind))
+		}
+		c.kinds = append(c.kinds, h.Kind)
+	}
+	// With the VPN last its netstack resolves names with the profile's DNS (1.1.1.1 when it names none), inside
+	// the tunnel; with the proxy last the proxy resolves them.
+	last := c.Last()
+	switch {
+	case len(spec.DNS) > 0:
+		r, err := newResolver(spec.DNS, c.dialIP, c.dialAuto)
+		if err != nil {
+			return fail(err)
+		}
+		c.res = r
+	case last == KindExit:
+		// Nothing past the exit node resolves for us; the OS resolver would answer from here.
+		c.res, _ = newResolver([]string{"1.1.1.1", "1.0.0.1"}, c.dialIP, c.dialAuto)
+	}
+	return c, nil
+}
+
+// Kinds are the hops in order.
+func (c *Chain) Kinds() []string { return append([]string(nil), c.kinds...) }
+
+// Last is the exit hop's kind ("" = direct).
+func (c *Chain) Last() string {
+	if len(c.kinds) == 0 {
+		return ""
+	}
+	return c.kinds[len(c.kinds)-1]
+}
+
+// WG is the chain's WireGuard tunnel, nil without a VPN hop.
+func (c *Chain) WG() *WG { return c.wg }
+
+// Proxy is the proxy endpoint, if the chain ends in one.
+func (c *Chain) Proxy() (Endpoint, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.proxy == nil {
+		return Endpoint{}, false
+	}
+	return *c.proxy, true
+}
+
+// SetProxy swaps the proxy endpoint (a new session or static proxy); the tunnels below stay.
+func (c *Chain) SetProxy(ep Endpoint) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.proxy == nil {
+		return errors.New("this chain has no proxy")
+	}
+	c.proxy = &ep
+	return nil
+}
+
+// Close stops the chain's tunnels. Dials afterwards fail.
+func (c *Chain) Close() {
+	if c.wg != nil {
+		c.wg.Stop()
+	}
+}
+
+// Dial connects to target (host:port) through the whole chain.
+func (c *Chain) Dial(ctx context.Context, target string) (net.Conn, error) {
+	if c.res != nil {
+		host, port, err := net.SplitHostPort(target)
+		if err != nil {
+			return nil, err
+		}
+		if _, perr := netip.ParseAddr(host); perr != nil {
+			addrs, err := c.res.lookup(ctx, host)
+			if err != nil {
+				return nil, &RefusedError{Msg: fmt.Sprintf("can't resolve %s: %v", host, err)}
+			}
+			var last error
+			for _, a := range addrs {
+				conn, err := c.dialIP(ctx, net.JoinHostPort(a.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				last = err
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			return nil, last
+		}
+	}
+	return c.dialAuto(ctx, target)
+}
+
+// dialAuto dials target letting the last layer resolve a name (proxy, VPN DNS, OS).
+func (c *Chain) dialAuto(ctx context.Context, target string) (net.Conn, error) {
+	c.mu.Lock()
+	p := c.proxy
+	c.mu.Unlock()
+	if p != nil {
+		return DialUpstream(ctx, c.base, *p, target, c.onRtt)
+	}
+	return c.base(ctx, "tcp", target)
+}
+
+// dialIP dials an address target (the resolver's own queries go through here too).
+func (c *Chain) dialIP(ctx context.Context, target string) (net.Conn, error) {
+	return c.dialAuto(ctx, target)
+}
+
+// Probe times one HTTP request through the chain (Probe for a proxy, generalised).
+func (c *Chain) Probe() (int, error) {
+	return probeWith(func(ctx context.Context, target string) (net.Conn, error) { return c.Dial(ctx, target) })
+}
+
+func probeWith(dial func(ctx context.Context, target string) (net.Conn, error)) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	start := time.Now()
+	const host = "connectivitycheck.gstatic.com"
+	c, err := dial(ctx, host+":80")
+	if err != nil {
+		return 0, err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(15 * time.Second))
+	if _, err := io.WriteString(c, "GET /generate_204 HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n"); err != nil {
+		return 0, err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		return 0, fmt.Errorf("no response through the chain: %w", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 204 && resp.StatusCode != 200 {
+		return 0, fmt.Errorf("unexpected response through the chain: %s", resp.Status)
+	}
+	return int(time.Since(start).Milliseconds()), nil
+}

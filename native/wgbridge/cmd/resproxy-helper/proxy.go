@@ -19,17 +19,17 @@ import (
 	"resproxy/wgbridge/internal/chain"
 )
 
-// state is everything the helper runs: local proxy, upstream, optional WireGuard.
+// state is everything the helper runs: local proxy and the chain (WireGuard, exit node, proxy; internal/chain).
 type state struct {
-	mu       sync.Mutex
-	ln       net.Listener
-	token    string
-	upstream endpoint
-	wg       *wgTunnel
-	socks    *socksServer  // iOS: the relay hev talks to
-	gate     *gate         // iOS: closed until the exit IP passed the check; the Chrome helper keeps it open
-	tailnet  tailnetRouter // iOS: asked first for every SOCKS connection; nil = no tailnet
-	ts       tailnetConns
+	mu      sync.Mutex
+	ln      net.Listener
+	token   string
+	ch      *chain.Chain
+	exit    chain.ExitDialer // iOS: the tailnet node's exit-node dialer, set while it runs
+	socks   *socksServer     // iOS: the relay hev talks to
+	gate    *gate            // iOS: closed until the exit IP passed the check; the Chrome helper keeps it open
+	tailnet tailnetRouter    // iOS: asked first for every SOCKS connection; nil = no tailnet
+	ts      tailnetConns
 
 	conns   sync.Map // net.Conn → struct{}
 	down    atomic.Int64
@@ -49,42 +49,39 @@ type hostFail struct {
 
 func newState() *state { return &state{gate: newGate(true)} }
 
-func (s *state) dialer() dialFunc {
-	s.mu.Lock()
-	wg := s.wg
-	s.mu.Unlock()
-	if wg != nil {
-		// The proxy hostname is resolved by the VPN's DNS, inside the tunnel.
-		return wg.Net.DialContext
-	}
-	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	return d.DialContext
-}
-
-// start (re)starts the upstream: local proxy, WireGuard and the proxy endpoint. A running SOCKS front (iOS) keeps
-// its port and credentials, so hev keeps running and its fake-IP DNS table stays valid; its connections through the
-// old upstream are dropped, and new ones are refused until this returns.
+// start (re)starts the upstream as the chain [VPN?, proxy] (the Chrome extension's command).
 func (s *state) start(up endpoint, wgConf, token string) (int, error) {
-	s.stopUpstream()
 	if up.Host == "" || up.Port == 0 {
+		s.stopUpstream()
 		return 0, errors.New("proxy host or port is empty")
 	}
+	var spec chain.Spec
 	if wgConf != "" {
-		t, err := chain.StartWireGuard(wgConf)
-		if err != nil {
-			return 0, withCode("vpn", fmt.Errorf("VPN: %w", err))
-		}
-		s.mu.Lock()
-		s.wg = t
-		s.mu.Unlock()
+		spec.Hops = append(spec.Hops, chain.Hop{Kind: chain.KindVPN, WG: wgConf})
+	}
+	spec.Hops = append(spec.Hops, chain.Hop{Kind: chain.KindProxy, Proxy: &up})
+	return s.startChain(spec, token)
+}
+
+// startChain (re)starts the upstream: local proxy and the chain. A running SOCKS front (iOS) keeps its port and
+// credentials, so hev keeps running and its fake-IP DNS table stays valid; its connections through the old chain
+// are dropped, and new ones are refused until this returns.
+func (s *state) startChain(spec chain.Spec, token string) (int, error) {
+	s.stopUpstream()
+	s.mu.Lock()
+	exit := s.exit
+	s.mu.Unlock()
+	ch, err := chain.Build(spec, chain.Env{Exit: exit, OnRtt: s.recordRtt})
+	if err != nil {
+		return 0, err
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		s.stopUpstream()
+		ch.Close()
 		return 0, err
 	}
 	s.mu.Lock()
-	s.ln, s.token, s.upstream = ln, token, up
+	s.ln, s.token, s.ch = ln, token, ch
 	s.mu.Unlock()
 	// Counters are per start: the extension takes them as the session's traffic.
 	s.down.Store(0)
@@ -97,8 +94,14 @@ func (s *state) start(up endpoint, wgConf, token string) (int, error) {
 
 func (s *state) setUpstream(up endpoint) error {
 	s.mu.Lock()
-	s.upstream = up
+	ch := s.ch
 	s.mu.Unlock()
+	if ch == nil {
+		return nil // nothing running: the next start brings its own endpoint
+	}
+	if err := ch.SetProxy(up); err != nil {
+		return err
+	}
 	// Connections on the old session would keep its IP: drop them (like the Android relay).
 	s.closeConns()
 	s.mu.Lock()
@@ -122,8 +125,8 @@ func (s *state) closeConns() {
 // listening but refuses connections until the next start (never through an old, possibly unchained upstream).
 func (s *state) stopUpstream() {
 	s.mu.Lock()
-	ln, wg, ss := s.ln, s.wg, s.socks
-	s.ln, s.wg = nil, nil
+	ln, ch, ss := s.ln, s.ch, s.socks
+	s.ln, s.ch = nil, nil
 	s.mu.Unlock()
 	if ln != nil {
 		ln.Close()
@@ -132,8 +135,8 @@ func (s *state) stopUpstream() {
 		ss.closeConns()
 	}
 	s.closeConns()
-	if wg != nil {
-		wg.Stop()
+	if ch != nil {
+		ch.Close()
 	}
 }
 
@@ -150,29 +153,18 @@ func (s *state) stopAll() {
 	s.stopUpstream()
 }
 
-// route is the dialer and endpoint for one connection, taken together so a connection never mixes a new endpoint
-// with an old (or missing) VPN. Fails while the upstream is stopped or rebuilding.
-func (s *state) route() (dialFunc, endpoint, error) {
+// route is the chain for one connection. Fails while the upstream is stopped or rebuilding (never an old or
+// shorter chain).
+func (s *state) route() (*chain.Chain, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ln == nil {
-		return nil, endpoint{}, errRebuilding
+	if s.ln == nil || s.ch == nil {
+		return nil, errRebuilding
 	}
-	if s.wg != nil {
-		// The proxy hostname is resolved by the VPN's DNS, inside the tunnel.
-		return s.wg.Net.DialContext, s.upstream, nil
-	}
-	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	return d.DialContext, s.upstream, nil
+	return s.ch, nil
 }
 
 var errRebuilding = errors.New("upstream is not running")
-
-func (s *state) currentUpstream() endpoint {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.upstream
-}
 
 func (s *state) recordRtt(d time.Duration) {
 	ms := d.Seconds() * 1000
@@ -191,11 +183,11 @@ func (s *state) recordRtt(d time.Duration) {
 }
 
 func (s *state) probe() (int, error) {
-	dial, ep, err := s.route()
+	ch, err := s.route()
 	if err != nil {
 		return 0, errors.New("helper proxy is not running")
 	}
-	return probeUpstream(dial, ep)
+	return ch.Probe()
 }
 
 func (s *state) status() map[string]any {
@@ -226,8 +218,13 @@ func (s *state) status() map[string]any {
 	out["tailnetUp"] = s.ts.up.Load()
 	out["tailnetDown"] = s.ts.down.Load()
 	s.mu.Lock()
-	wg, ss := s.wg, s.socks
+	ch, ss := s.ch, s.socks
 	s.mu.Unlock()
+	var wg *chain.WG
+	if ch != nil {
+		wg = ch.WG()
+		out["chain"] = ch.Kinds()
+	}
 	if ss != nil {
 		// The SOCKS front's own counters span upstream restarts (they belong to hev's side).
 		out["socksAccepted"] = ss.accepted.Load()
@@ -245,13 +242,11 @@ func (s *state) status() map[string]any {
 }
 
 func (s *state) vpnPing(ip string) (int, error) {
-	s.mu.Lock()
-	wg := s.wg
-	s.mu.Unlock()
-	if wg == nil {
+	ch, err := s.route()
+	if err != nil || ch.WG() == nil {
 		return 0, errors.New("no VPN running")
 	}
-	return wg.Ping(ip)
+	return ch.WG().Ping(ip)
 }
 
 // ---------- local proxy ----------
@@ -314,11 +309,11 @@ func (s *state) dialTarget(target string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	host, _, _ := net.SplitHostPort(target)
-	dial, ep, err := s.route()
+	ch, err := s.route()
 	if err != nil {
 		return nil, err
 	}
-	up, err := dialUpstream(ctx, dial, ep, target, s.recordRtt)
+	up, err := ch.Dial(ctx, target)
 	if err != nil {
 		var refused *refusedError
 		if !errors.As(err, &refused) {
