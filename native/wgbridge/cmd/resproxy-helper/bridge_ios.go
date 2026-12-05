@@ -32,6 +32,8 @@ func init() {
 	chain.NetstackLimits.Send, chain.NetstackLimits.Recv = 256<<10, 512<<10
 	// The iOS tunnel opens the gate only after the reputation check.
 	iosServer.state.gate = newGate(false)
+	// EXIT hops dial through whichever tailnet node runs now (tailnet_ios.go).
+	iosServer.state.exit = nodeExit{}
 }
 
 // ResProxyCall runs one helper command (JSON {cmd, ...}) and returns the reply JSON ({ok, ...} or

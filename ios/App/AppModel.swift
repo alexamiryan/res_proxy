@@ -53,6 +53,9 @@ final class AppModel: ObservableObject {
     @Published var tailnet = TailnetInfo()
     /// This iPhone's name in the tailnet once it has joined; nil shows the setup.
     @Published var tailnetJoined: String?
+    /// Devices that can be the exit node (from the running tunnel, else the last list) and why the list may be old.
+    @Published var exitNodes: [TailnetExitNode] = []
+    @Published var exitNodesNote: String?
 
     private var manager: NETunnelProviderManager?
     private var poller: Task<Void, Never>?
@@ -69,6 +72,7 @@ final class AppModel: ObservableObject {
         balances = store.balances()
         tailnetJoined = store.tailnetJoined()
         tailnet = TailnetInfo(enabled: settings.tailnet.enabled)
+        exitNodes = store.exitNodes()
         for p in [Provider.IPROYAL, .GEONODE] { catalogs[p] = store.cachedCatalog(p) ?? Locations.builtIn() }
         #if DEBUG
         if ProcessInfo.processInfo.environment["RP_DEMO"] != nil { loadDemo(); return }
@@ -100,6 +104,10 @@ final class AppModel: ObservableObject {
                                DnsServer(name: "Cloudflare (DoH)", address: "https://cloudflare-dns.com/dns-query")]
         settings.chains.append(Chain(name: "Travel", hops: [.vpn(VpnExit.mullvad(code: "se-sto").stringValue)]))
         settings.chains.append(Chain(name: "Proxy only", hops: [.proxy(.GEONODE, location: settings.location)]))
+        settings.chains.append(Chain(name: "Via home", hops: [.exit("nH1", name: "nas"), .proxy(.GEONODE, location: settings.location)]))
+        exitNodes = [TailnetExitNode(id: "nH1", name: "nas"), TailnetExitNode(id: "nL1", name: "laptop", online: false),
+                     TailnetExitNode(id: "m1", name: "se-sto-wg-001.mullvad.ts.net", mullvad: true, country: "Sweden", countryCode: "SE", city: "Stockholm"),
+                     TailnetExitNode(id: "m2", name: "de-fra-wg-004.mullvad.ts.net", mullvad: true, country: "Germany", countryCode: "DE", city: "Frankfurt")]
         mullvad = MullvadAccount(number: "1234567890123456", expiry: "2027-01-31T00:00:00Z", device: nil, signedOut: false)
         vpnState = .connected
         var st = TunnelStatus(phase: .CONNECTED)
@@ -306,6 +314,31 @@ final class AppModel: ObservableObject {
 
     func tailnetLog() async -> String {
         await send(TunnelMessage(.tailnetLog))?.text ?? ""
+    }
+
+    /// Asks the running tunnel's tailnet node for the exit nodes; keeps the last list otherwise.
+    func loadExitNodes() async {
+        if demo { return }
+        if let r = await send(TunnelMessage(.exitNodes)) {
+            if let n = r.exitNodes { exitNodes = n; exitNodesNote = nil; return }
+            exitNodesNote = (r.text ?? "The tailnet isn't running") + (exitNodes.isEmpty ? "." : ": showing the last list.")
+        } else {
+            exitNodesNote = settings.tailnet.enabled
+                ? "Connect (or turn the tailnet on) to see which exit nodes are online" + (exitNodes.isEmpty ? "." : ": showing the last list.")
+                : nil
+        }
+        exitNodes = store.exitNodes()
+    }
+
+    /// Sets (or removes) the active chain's exit node. It always goes first; a VPN can't follow it yet.
+    func setExitHop(_ n: TailnetExitNode?) {
+        updateActiveChain { c in
+            c.hops.removeAll { $0.kind == .EXIT }
+            if let n {
+                c.hops.removeAll { $0.kind == .VPN }
+                c.hops.insert(.exit(n.id, name: n.label), at: 0)
+            }
+        }
     }
 
     // MARK: tunnel messages

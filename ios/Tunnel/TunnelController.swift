@@ -247,6 +247,7 @@ final class TunnelController {
     func proxyOff() async {
         retryTask?.cancel(); retryTask = nil; retries = 0
         store.updateSettings(notify: false) { $0.wasConnected = false }
+        tailnet.syncExit() // no chain uses an exit node now
         if store.settings().tailnet.enabled {
             await connectTailnetOnly()
         } else {
@@ -323,7 +324,7 @@ final class TunnelController {
             upstream: [s.provider.rawValue, cs.protocol.rawValue, "\(cs.sticky)", "\(cs.lifetimeMinutes)",
                        cs.gateway(s.provider).map { "\($0.host):\($0.port)" } ?? "", acc?.username ?? "", acc?.password ?? "",
                        "\(s.chainEnabled)", s.vpnExit, vpn, s.proxyType.rawValue, st, s.activeChain,
-                       s.chain.hops.map(\.kind.rawValue).joined(separator: ">"),
+                       s.chain.hops.map(\.kind.rawValue).joined(separator: ">"), s.chain.hop(.EXIT)?.exitNode ?? "",
                        s.dnsAddresses(s.chain).joined(separator: ",")].joined(separator: "\u{1}"))
     }
 
@@ -393,8 +394,8 @@ final class TunnelController {
             killSwitch = s.killSwitch
             bypassLan = s.bypassLan
             let chain = s.chain
-            if chain.hop(.EXIT) != nil {
-                return fail("Tailnet exit nodes aren't supported in this build yet: choose another chain", started)
+            if chain.hop(.EXIT) != nil && !s.tailnet.enabled {
+                return fail("Turn on the tailnet (Settings → Tailnet) to use an exit node", started)
             }
             var p: Profile?
             if chain.hop(.PROXY) != nil {
@@ -639,10 +640,6 @@ final class TunnelController {
     private func rebuild(restartEngine: Bool = false) async -> Bool {
         var s = store.settings()
         update { $0.chainId = s.chain.id; $0.hops = s.chain.hops.map(\.kind.rawValue) }
-        if s.chain.hop(.EXIT) != nil {
-            _ = await onProxyFailure(UserError("Tailnet exit nodes aren't supported in this build yet"))
-            return false
-        }
         guard s.chain.hop(.PROXY) != nil else {
             profile = nil
             update { $0.profileId = "chain:" + s.chain.id; $0.profileName = s.chain.name; $0.sessionId = nil }
@@ -773,7 +770,11 @@ final class TunnelController {
                 guard let p else { throw UserError("No proxy account for this chain") }
                 hops.append(["kind": "PROXY", "proxy": Bridge.endpointJSON(try endpoint(p))])
             case .EXIT:
-                throw UserError("Tailnet exit nodes aren't supported in this build yet")
+                // The node is ours alone and its exit-node pref is the only thing set: nothing in the tailnet changes.
+                // Dials go through the node's netstack only while the exit route is up (fail closed, never the OS).
+                let name = h.exitNodeName.isEmpty ? "exit node" : h.exitNodeName
+                if let why = await tailnet.waitExit(h.exitNode, name: name) { throw UserError(why) }
+                hops.append(["kind": "EXIT"])
             }
         }
         var args: [String: Any] = ["hops": hops, "token": randomId(24)]
@@ -1478,6 +1479,9 @@ final class TunnelController {
         case .proxyOn:
             store.updateSettings(notify: false) { $0.wasConnected = true }
             await connect()
+        case .exitNodes:
+            let (nodes, why) = await tailnet.exitNodes()
+            return TunnelReply(status: status, tailnet: tailnet.info, text: why, exitNodes: nodes)
         }
         return TunnelReply(status: status, tailnet: tailnet.info)
     }

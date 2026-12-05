@@ -159,6 +159,10 @@ public final class SharedStore: @unchecked Sendable {
     // MARK: provider balances (App Group, not in backups)
 
     /// Keyed by provider name.
+    /// The exit nodes last listed by the tunnel (the picker shows them while the tailnet isn't running).
+    public func exitNodes() -> [TailnetExitNode] { readJSON("exit-nodes.json", [TailnetExitNode].self) ?? [] }
+    public func saveExitNodes(_ n: [TailnetExitNode]) { writeJSON("exit-nodes.json", n) }
+
     public func balances() -> [String: Balance] { readJSON("balances.json", [String: Balance].self) ?? [:] }
     /// Saves a fetched balance (keeping the last good figures of APIs that failed this time); returns what was saved.
     @discardableResult

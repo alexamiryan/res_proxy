@@ -60,6 +60,11 @@ type Config struct {
 	AcceptRoutes bool
 	// NoSocks skips the outbound SOCKS5 front: the caller is in the same process and uses [Node.Dial] (iOS).
 	NoSocks bool
+	// ExitNode is the exit node's StableNodeID to use from the start ("" = none; cleared, the pref is kept in the state).
+	ExitNode string
+	// NetstackSend / NetstackRecv cap the per-connection TCP buffers of tsnet's netstack (0 = tailscale's defaults,
+	// up to 4 MB per connection on iOS). Exit-node traffic all goes through it.
+	NetstackSend, NetstackRecv int
 	// ephemeral registers an ephemeral node (tests).
 	ephemeral bool
 }
@@ -98,6 +103,9 @@ type Status struct {
 	DialFailTargets int    `json:"dialFailTargets"`
 	DialError       string `json:"dialError"`
 	DialFailingAt   int64  `json:"dialFailingAt"`
+	// ExitNode: the exit node in use ("" = none); ExitReady: internet traffic would go through it now.
+	ExitNode  string `json:"exitNode"`
+	ExitReady bool   `json:"exitReady"`
 }
 
 // Node is a running tailnet node.
@@ -117,6 +125,9 @@ type Node struct {
 	routes []netip.Prefix          // accepted subnet routes of peers
 	// acceptRoutes: AcceptRoutes was asked for and the pref is set.
 	acceptRoutes bool
+	// exitID: the exit-node pref as last set (exitSet: set by this process).
+	exitID       string
+	exitSet      bool
 	self         []netip.Addr
 	updated      time.Time
 
@@ -215,6 +226,13 @@ func Start(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	n.acceptRoutes = n.setRouteAll(cfg.AcceptRoutes) && cfg.AcceptRoutes
+	if !n.limitNetstack(cfg.NetstackSend, cfg.NetstackRecv) {
+		logf("resproxy: couldn't cap the netstack's TCP buffers")
+	}
+	// Always set, both ways: the pref survives in the node state.
+	if err := n.SetExitNode(cfg.ExitNode); err != nil {
+		logf("resproxy: %v", err)
+	}
 	if cfg.NoSocks {
 		go n.poll()
 		return n, nil
@@ -414,6 +432,12 @@ func (n *Node) apply(st *ipnstate.Status) {
 	routes = slices.Compact(routes)
 	for _, r := range routes {
 		out.Routes = append(out.Routes, r.String())
+	}
+	out.ExitNode = n.ExitNodeID()
+	if out.ExitNode != "" {
+		ctx, cancel := context.WithTimeout(n.ctx, 2*time.Second)
+		out.ExitReady = n.viaTailnet(ctx, exitProbe)
+		cancel()
 	}
 	n.mu.Lock()
 	out.SocksPort = 0

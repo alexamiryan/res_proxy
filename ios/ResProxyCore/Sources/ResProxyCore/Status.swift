@@ -65,6 +65,8 @@ public enum TunnelCommand: String, Codable, Sendable {
     case proxyOff
     /// Turn the proxy on in a tunnel that runs for the tailnet alone.
     case proxyOn
+    /// The devices that can be the exit node (needs the tailnet running).
+    case exitNodes
 }
 
 public struct TunnelMessage: Codable, Sendable {
@@ -79,8 +81,11 @@ public struct TunnelReply: Codable, Sendable {
     public var tailnet: TailnetInfo?
     /// tailnetLog's text, or tailnetLogout's error.
     public var text: String?
-    public init(status: TunnelStatus? = nil, pings: [String: Int]? = nil, tailnet: TailnetInfo? = nil, text: String? = nil) {
-        self.status = status; self.pings = pings; self.tailnet = tailnet; self.text = text
+    /// exitNodes' answer (nil with `text` = why there is none).
+    public var exitNodes: [TailnetExitNode]?
+    public init(status: TunnelStatus? = nil, pings: [String: Int]? = nil, tailnet: TailnetInfo? = nil, text: String? = nil,
+                exitNodes: [TailnetExitNode]? = nil) {
+        self.status = status; self.pings = pings; self.tailnet = tailnet; self.text = text; self.exitNodes = exitNodes
     }
 }
 

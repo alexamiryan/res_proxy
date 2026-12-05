@@ -2,6 +2,8 @@ package tailnet
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -9,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/net/dns/dnsmessage"
+	"resproxy/wgbridge/internal/chain"
+	"resproxy/wgbridge/internal/testproxy"
 	"tailscale.com/ipn"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/logger"
@@ -16,7 +21,11 @@ import (
 
 var (
 	fakePublic = netip.MustParseAddr("203.0.113.10")
+	fakeProxy  = netip.MustParseAddr("203.0.113.11")
+	fakeDNS    = netip.MustParseAddr("1.1.1.1")
 	echoAddr   string
+	proxyAddr  string
+	dnsAddr    string
 )
 
 func TestExitNodeTCP(t *testing.T) {
@@ -55,8 +64,13 @@ func TestExitNodeTCP(t *testing.T) {
 		return func(c net.Conn) {
 			defer c.Close()
 			to := dst.String()
-			if dst.Addr() == fakePublic {
+			switch dst.Addr() {
+			case fakePublic:
 				to = echoAddr // the test's "internet" host
+			case fakeProxy:
+				to = proxyAddr
+			case fakeDNS:
+				to = dnsAddr
 			}
 			up, err := net.DialTimeout("tcp", to, 5*time.Second)
 			if err != nil {
@@ -86,61 +100,135 @@ func TestExitNodeTCP(t *testing.T) {
 		}
 	}()
 	echoAddr = ln.Addr().String()
-	target := netip.AddrPortFrom(fakePublic, 7)
-	d := a.srv.Sys().Dialer.Get()
-
-	// No exit node: not via the tailnet.
-	if _, via, _ := d.UserDialPlan(ctx, "tcp", target.String()); via {
-		t.Fatal("via tailnet without an exit node")
-	}
-	lcA, _ := a.srv.LocalClient()
-	if _, err := lcA.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{ExitNodeID: stB.Self.ID}, ExitNodeIDSet: true}); err != nil {
+	// "The internet" behind the exit node: a DNS server at 1.1.1.1 that knows proxy.test, and a proxy.
+	px, err := testproxy.Start("127.0.0.1:0", "http", "u", "p")
+	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "exit routes in alpha's netmap", func() bool {
-		st, err := lcA.Status(ctx)
-		if err != nil {
-			return false
-		}
-		for _, p := range st.Peer {
-			if p.PrimaryRoutes != nil {
-				for _, r := range p.PrimaryRoutes.All() {
-					if r.Bits() == 0 {
-						return true
-					}
-				}
-			}
-		}
-		return false
-	})
-	waitFor(t, "exit route", func() bool {
-		_, via, _ := d.UserDialPlan(ctx, "tcp", target.String())
-		return via
-	})
+	defer px.Close()
+	proxyAddr = px.Addr()
+	dnsLn, _ := net.Listen("tcp", "127.0.0.1:0")
+	dnsAddr = serveTestDns(t, dnsLn, fakeProxy.As4())
+	target := netip.AddrPortFrom(fakePublic, 7)
+
+	if _, err := a.DialExit(ctx, "tcp", target.String()); err == nil {
+		t.Fatal("DialExit without an exit node")
+	}
+	if a.ExitReady(ctx) {
+		t.Fatal("exit ready without an exit node")
+	}
+	exits, err := a.ExitNodes(ctx)
+	if err != nil || len(exits) != 1 || exits[0].Name != "exit" || exits[0].Mullvad {
+		t.Fatalf("exit nodes: %+v %v", exits, err)
+	}
+	if err := a.SetExitNode(exits[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "exit route", func() bool { return a.ExitReady(ctx) })
+	a.refresh()
+	if st := a.Status(); st.ExitNode != exits[0].ID || !st.ExitReady {
+		t.Fatalf("status: exit %q ready %v", st.ExitNode, st.ExitReady)
+	}
+
+	noOS := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		t.Errorf("OS dial to %s: chain traffic left the exit node", addr)
+		return nil, errors.New("no OS")
+	}
+	read := func(c net.Conn) string {
+		defer c.Close()
+		buf := make([]byte, 2)
+		c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		io.ReadFull(c, buf)
+		return string(buf)
+	}
+	// [EXIT]: by IP, and by name through the exit node's DNS (1.1.1.1).
+	ch, err := chain.Build(chain.Spec{Hops: []chain.Hop{{Kind: chain.KindExit}}}, chain.Env{OS: noOS, Exit: a})
+	if err != nil {
+		t.Fatal(err)
+	}
 	dctx, dcancel := context.WithTimeout(ctx, 10*time.Second)
-	c, err := d.NetstackDialTCP(dctx, target)
+	c, err := ch.Dial(dctx, target.String())
 	dcancel()
 	if err != nil {
 		t.Fatalf("TCP via exit node: %v", err)
 	}
-	buf := make([]byte, 2)
-	c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, err = c.Read(buf)
-	c.Close()
-	if err != nil || string(buf) != "hi" {
-		t.Fatalf("read via exit: %q %v", buf, err)
+	if got := read(c); got != "hi" {
+		t.Fatalf("read via exit: %q", got)
+	}
+	// [EXIT, PROXY] with the proxy given by name: resolved through the exit node, then CONNECT to the echo server.
+	ch2, err := chain.Build(chain.Spec{Hops: []chain.Hop{{Kind: chain.KindExit},
+		{Kind: chain.KindProxy, Proxy: &chain.Endpoint{Host: "proxy.test", Port: 8080, Protocol: "HTTP", Username: "u", Password: "p1"}}}},
+		chain.Env{OS: noOS, Exit: a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dctx, dcancel = context.WithTimeout(ctx, 10*time.Second)
+	c, err = ch2.Dial(dctx, echoAddr)
+	dcancel()
+	if err != nil {
+		t.Fatalf("proxy via exit node: %v", err)
+	}
+	if got := read(c); got != "hi" {
+		t.Fatalf("read via exit + proxy: %q", got)
+	}
+	if len(px.Used()) == 0 {
+		t.Fatal("the proxy saw no login")
 	}
 
 	// UDP: NetstackDialUDP is the same path, but a tsnet node can't stand in for an exit node's UDP forwarding (its
 	// UDP listeners only take flows to addresses it listens on), so that part is checked on a device.
 
-	// Exit node gone: dials through netstack fail (never an OS socket).
+	// Exit node gone: dials through the chain fail (never an OS socket).
 	bs.Close()
 	fctx, fcancel := context.WithTimeout(ctx, 4*time.Second)
 	defer fcancel()
-	if c, err := d.NetstackDialTCP(fctx, target); err == nil {
+	if c, err := ch.Dial(fctx, target.String()); err == nil {
 		c.Close()
 		t.Fatal("dial succeeded with the exit node down")
 	}
-	t.Logf("exit node down: dial fails")
+	// No exit node set: refused at once.
+	if err := a.SetExitNode(""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ch.Dial(ctx, target.String()); err == nil {
+		t.Fatal("dial succeeded without an exit node")
+	}
+}
+
+func serveTestDns(t *testing.T, ln net.Listener, ip [4]byte) string {
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				var l [2]byte
+				if _, err := io.ReadFull(c, l[:]); err != nil {
+					return
+				}
+				q := make([]byte, binary.BigEndian.Uint16(l[:]))
+				io.ReadFull(c, q)
+				var m dnsmessage.Message
+				if m.Unpack(q) != nil || len(m.Questions) == 0 {
+					return
+				}
+				m.Header.Response = true
+				if m.Questions[0].Name.String() != "proxy.test." {
+					m.Header.RCode = dnsmessage.RCodeNameError
+				} else if m.Questions[0].Type == dnsmessage.TypeA {
+					m.Answers = []dnsmessage.Resource{{
+						Header: dnsmessage.ResourceHeader{Name: m.Questions[0].Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+						Body:   &dnsmessage.AResource{A: ip},
+					}}
+				}
+				out, _ := m.Pack()
+				binary.BigEndian.PutUint16(l[:], uint16(len(out)))
+				c.Write(append(l[:], out...))
+			}()
+		}
+	}()
+	return ln.Addr().String()
 }

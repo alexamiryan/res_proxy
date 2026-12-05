@@ -1,0 +1,179 @@
+package tailnet
+
+// Exit nodes (shared/FORMAT.md → Chains, EXIT hops): the node's one exit-node pref, the list of devices that can be
+// one, and DialExit, the chain engine's dialer through it. DialExit only ever dials through the node's netstack and
+// only while the exit route is in place: when the exit node goes away, dials fail; they never fall back to the OS.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"tailscale.com/ipn"
+	"tailscale.com/tailcfg"
+	"tailscale.com/wgengine/netstack"
+)
+
+// ExitNode is a device that can be this node's exit node.
+type ExitNode struct {
+	ID       string `json:"id"` // StableNodeID
+	Name     string `json:"name"`
+	DNSName  string `json:"dnsName"`
+	Online   bool   `json:"online"`
+	OS       string `json:"os"`
+	Selected bool   `json:"selected"`
+	// Location-based exit nodes (Mullvad's, from the tailnet's Mullvad add-on) carry a place and a priority.
+	Mullvad     bool   `json:"mullvad"`
+	Country     string `json:"country"`
+	CountryCode string `json:"countryCode"`
+	City        string `json:"city"`
+	CityCode    string `json:"cityCode"`
+	Priority    int    `json:"priority"`
+}
+
+// ExitNodes lists the devices offered (and approved) as exit nodes, own devices first, then by place / name.
+func (n *Node) ExitNodes(ctx context.Context) ([]ExitNode, error) {
+	lc, err := n.srv.LocalClient()
+	if err != nil {
+		return nil, err
+	}
+	st, err := lc.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []ExitNode{}
+	for _, p := range st.Peer {
+		if !p.ExitNodeOption {
+			continue
+		}
+		e := ExitNode{ID: string(p.ID), Name: p.HostName, DNSName: strings.TrimSuffix(p.DNSName, "."), Online: p.Online,
+			OS: p.OS, Selected: p.ExitNode}
+		if l := p.Location; l != nil {
+			e.Mullvad = true
+			e.Country, e.CountryCode, e.City, e.CityCode, e.Priority = l.Country, l.CountryCode, l.City, l.CityCode, l.Priority
+		}
+		out = append(out, e)
+	}
+	slices.SortFunc(out, func(a, b ExitNode) int {
+		if a.Mullvad != b.Mullvad {
+			if a.Mullvad {
+				return 1
+			}
+			return -1
+		}
+		if c := strings.Compare(a.Country+a.City, b.Country+b.City); c != 0 {
+			return c
+		}
+		if a.Priority != b.Priority {
+			return b.Priority - a.Priority
+		}
+		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+	})
+	return out, nil
+}
+
+// SetExitNode sets the exit-node pref ("" = none). Only this node's own pref: nothing in the tailnet changes.
+func (n *Node) SetExitNode(id string) error {
+	n.mu.Lock()
+	same := n.exitID == id && n.exitSet
+	n.mu.Unlock()
+	if same {
+		return nil
+	}
+	lc, err := n.srv.LocalClient()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, 10*time.Second)
+	defer cancel()
+	if _, err := lc.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{ExitNodeID: tailcfg.StableNodeID(id)}, ExitNodeIDSet: true}); err != nil {
+		return fmt.Errorf("setting the exit node: %w", err)
+	}
+	n.mu.Lock()
+	n.exitID, n.exitSet = id, true
+	n.mu.Unlock()
+	return nil
+}
+
+// ExitNodeID is the exit node this node uses ("" = none).
+func (n *Node) ExitNodeID() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.exitID
+}
+
+// exitProbe is any public address: with an exit node in place tsnet routes it into the tailnet.
+var exitProbe = netip.MustParseAddrPort("1.1.1.1:443")
+
+// ExitReady reports whether traffic to the internet would go through the exit node now.
+func (n *Node) ExitReady(ctx context.Context) bool {
+	return n.ExitNodeID() != "" && n.viaTailnet(ctx, exitProbe)
+}
+
+var errNoExit = errors.New("no exit node is set")
+
+// DialExit connects to addr (ip:port; names are resolved by the caller, through the exit node) over the internet
+// through the exit node. TCP only.
+func (n *Node) DialExit(ctx context.Context, network, addr string) (net.Conn, error) {
+	if !strings.HasPrefix(network, "tcp") {
+		return nil, errors.New("exit node: TCP only")
+	}
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("exit node: %q is not an IP address and port", addr)
+	}
+	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	if n.ExitNodeID() == "" {
+		return nil, errNoExit
+	}
+	sys := n.srv.Sys()
+	if sys == nil {
+		return nil, errors.New("tailnet is not running")
+	}
+	d, ok := sys.Dialer.GetOK()
+	if !ok || d == nil || d.NetstackDialTCP == nil {
+		return nil, errors.New("tailnet is not running")
+	}
+	if _, via, err := d.UserDialPlan(ctx, "tcp", ap.String()); err != nil || !via {
+		// Without the exit route tsnet would use an OS socket: refuse instead.
+		return nil, errors.New("the exit node isn't connected")
+	}
+	return d.NetstackDialTCP(ctx, ap)
+}
+
+// limitNetstack caps the per-connection TCP buffers of tsnet's netstack (exit-node traffic all rides it). False if
+// tsnet's netstack isn't reachable.
+func (n *Node) limitNetstack(send, recv int) bool {
+	if send == 0 && recv == 0 {
+		return true
+	}
+	sys := n.srv.Sys()
+	if sys == nil {
+		return false
+	}
+	impl, ok := sys.Netstack.GetOK()
+	if !ok {
+		return false
+	}
+	ns, ok := impl.(*netstack.Impl)
+	if !ok || ns == nil {
+		return false
+	}
+	good := true
+	if send > 0 {
+		o := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: min(64<<10, send), Max: send}
+		good = ns.SetTransportProtocolOption(tcp.ProtocolNumber, &o) == nil && good
+	}
+	if recv > 0 {
+		o := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: min(128<<10, recv), Max: recv}
+		good = ns.SetTransportProtocolOption(tcp.ProtocolNumber, &o) == nil && good
+	}
+	return good
+}

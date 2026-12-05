@@ -100,7 +100,12 @@ func Build(spec Spec, env Env) (*Chain, error) {
 			if env.Exit == nil {
 				return fail(WithCode("exit", errors.New("the tailnet isn't running, so its exit node can't be used")))
 			}
-			c.base = env.Exit.DialExit
+			// Past the exit node nothing resolves names for us (the OS resolver would answer from here): names,
+			// the proxy's hostname included, go to 1.1.1.1 through the exit node.
+			ex := env.Exit.DialExit
+			raw := func(ctx context.Context, target string) (net.Conn, error) { return ex(ctx, "tcp", target) }
+			c.exitRes, _ = newResolver([]string{"1.1.1.1", "1.0.0.1"}, raw, raw)
+			c.base = c.exitDial(ex)
 		case KindVPN:
 			if i > 0 {
 				return fail(WithCode("unsupported", errors.New("a VPN after an exit node isn't supported yet")))
@@ -125,20 +130,12 @@ func Build(spec Spec, env Env) (*Chain, error) {
 	}
 	// With the VPN last its netstack resolves names with the profile's DNS (1.1.1.1 when it names none), inside
 	// the tunnel; with the proxy last the proxy resolves them.
-	last := c.Last()
-	if last == KindExit {
-		c.exitRes, _ = newResolver([]string{"1.1.1.1", "1.0.0.1"}, c.dialIP, c.dialAuto)
-	}
-	switch {
-	case len(spec.DNS) > 0:
+	if len(spec.DNS) > 0 {
 		r, err := newResolver(spec.DNS, c.dialIP, c.dialAuto)
 		if err != nil {
 			return fail(err)
 		}
 		c.res = r
-	case last == KindExit:
-		// Nothing past the exit node resolves for us; the OS resolver would answer from here.
-		c.res = c.exitRes
 	}
 	return c, nil
 }
@@ -222,18 +219,36 @@ func (c *Chain) dialAuto(ctx context.Context, target string) (net.Conn, error) {
 	if p != nil {
 		return DialUpstream(ctx, c.base, *p, target, c.onRtt)
 	}
-	if c.exitRes != nil {
-		if host, port, err := net.SplitHostPort(target); err == nil {
-			if _, perr := netip.ParseAddr(host); perr != nil {
-				addrs, err := c.exitRes.lookup(ctx, host)
-				if err != nil {
-					return nil, &RefusedError{Msg: fmt.Sprintf("can't resolve %s: %v", host, err)}
-				}
-				target = net.JoinHostPort(addrs[0].String(), port)
+	return c.base(ctx, "tcp", target)
+}
+
+// exitDial: the exit node's dialer with names resolved through it first.
+func (c *Chain) exitDial(ex DialFunc) DialFunc {
+	return func(ctx context.Context, network, target string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(target)
+		if err != nil {
+			return nil, err
+		}
+		if _, perr := netip.ParseAddr(host); perr == nil {
+			return ex(ctx, network, target)
+		}
+		addrs, err := c.exitRes.lookup(ctx, host)
+		if err != nil {
+			return nil, &RefusedError{Msg: fmt.Sprintf("can't resolve %s: %v", host, err)}
+		}
+		var last error
+		for _, a := range addrs {
+			conn, err := ex(ctx, network, net.JoinHostPort(a.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			last = err
+			if ctx.Err() != nil {
+				break
 			}
 		}
+		return nil, last
 	}
-	return c.base(ctx, "tcp", target)
 }
 
 // dialIP dials an address target (the resolver's own queries go through here too).

@@ -44,8 +44,17 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   existing screens and the tunnels keep working while the chain UI and engine land. Setting legacy fields without a
   save (straight on a decoded struct) is undone by the next decode.
 - iOS tunnel (slice 1): starts the active chain with the bridge's `chain` command; `profile` exists only when the chain
-  ends in a proxy (`running` = a chain is up); no rotation for other exits; EXIT hops fail with a message for now.
-  Status has `chainId`, `hops`, `ipWarning`. Data usage counts toward the current proxy hop's provider (none without a
+  ends in a proxy (`running` = a chain is up); no rotation for other exits.
+  Status has `chainId`, `hops`, `ipWarning`.
+- EXIT hops (iOS, Dec 2026): `tailnet.Node.SetExitNode` / `ExitNodes` / `DialExit` (`internal/tailnet/exitnode.go`);
+  `DialExit` takes IPs only, refuses unless the pref is set and `UserDialPlan` says the exit route is up, then
+  `NetstackDialTCP` (never `srv.Dial` / the OS). The chain resolves names behind an exit node (proxy hostname too) with
+  1.1.1.1 through it (`exitDial`). The helper's `state.exit` is `nodeExit{}` (whichever node runs now); commands
+  `tailnetExitNodes`, `tailnetSetExit`, `tailnetStart{exitNode}`. tsnet's netstack gets the same TCP buffer caps as the
+  WireGuard one. `TailnetNode.wantedExit()` = the active chain's exit node while the proxy is on (else none), synced on
+  settings changes; `startUpstream` waits up to 25 s (`waitExit`) for the route, else the usual retry. The app lists exit
+  nodes via `TunnelCommand.exitNodes` (cached in `exit-nodes.json`); Mullvad ones are those with a `Location`. Only this
+  node's own pref changes, nothing in the tailnet. Not on a device yet; UDP and a big upload through it untested. Data usage counts toward the current proxy hop's provider (none without a
   proxy); changing `badIpAction` while connected re-checks the current IP.
 - Plan (Dec 2026): iOS first in device-tested slices (one active chain + home redesign + warn-only; then exit nodes incl.
   Mullvad ones, DNS, per-hop latency; then rules, imports, widgets / Shortcuts / pause, copying chains over the tailnet;
@@ -335,6 +344,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 | `App/Assets.xcassets` | App icon (Android's launcher shield, rendered by `scripts/make-icon.swift`) and `AccentColor` |
 | `Tunnel/` | Packet tunnel: `PacketTunnelProvider`, `TunnelController`, `TailnetNode` (tailnet node lifecycle, status poll, crash guard), `Native.swift` (Go bridge + hev wrappers), `TunFd.c` |
 | `App/ChainViews.swift` | Home's chain strip (saved chains as pills: switch, rename, duplicate, delete) and route card (Phone → hops → Internet, tap a hop for its picker, × removes, Add a hop, If the IP fails Block / Warn only, DNS row opening `DnsPicker`). Hops still edited through the legacy pickers reach the active chain via `reconcile` |
+| `App/ExitNodeViews.swift` | `ExitNodePicker`: own devices, then Mullvad's by country; choosing one puts an EXIT hop first (and drops a VPN hop: VPN + exit node isn't supported yet) |
 | `App/DnsViews.swift` | Settings → DNS (default DNS, saved servers: presets or custom, swipe to delete with the chains that use it), `DnsServerEditor`, `DnsPicker` (default or a chain: Default / Automatic / ordered saved servers) |
 | `App/TailnetView.swift` | Tailnet page (setup: auth key or browser sign-in, then "Add this iPhone"; joined: on/off, finish sign-in, expiry, devices, Advanced = name / coordination server, remove) and `TailnetHomeCard` |
 | `scripts/gen-project.py` | Writes `ResProxy.xcodeproj` (no XcodeGen). Re-run after adding/removing files; don't hand-edit the pbxproj. On Windows it writes CRLF (convert to LF) and stamps the version with the commit count |
@@ -350,7 +360,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 - Install/launch on the phone: `xcrun devicectl device install app --device <udid> build/dd/Build/Products/Debug-iphoneos/ResProxy.app`.
   Logs: `xcrun devicectl device …` or Console.app, subsystem `dev.resproxy.tunnel`.
 - Packet tunnels don't run in the Simulator; test the VPN on a device. The UI does: Debug builds take launch env
-  `RP_DEMO=1` (sample account + connected status in memory, nothing saved), `RP_SCREEN=settings|vpn|protection|reputation|advanced|backup|account|vpnpicker|providers|proxypicker|tailnet|tailnetsetup`
+  `RP_DEMO=1` (sample account + connected status in memory, nothing saved), `RP_SCREEN=settings|vpn|protection|reputation|advanced|backup|account|vpnpicker|exitpicker|dns|providers|proxypicker|tailnet|tailnetsetup`
   and `RP_SCROLL=1` (Home scrolled to the bottom), e.g. `SIMCTL_CHILD_RP_DEMO=1 xcrun simctl launch <sim> dev.resproxy`,
   then `xcrun simctl io <sim> screenshot x.png`. Demo edits (chain switches etc.) stay in memory.
 - Tunnel log: Settings → Diagnostics (`diag.log` in the App Group, written by `TunnelController`'s `log`, also to the

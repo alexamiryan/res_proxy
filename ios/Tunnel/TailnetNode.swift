@@ -48,6 +48,7 @@ final class TailnetNode {
 
     /// Settings saved by the app: debounced (text fields save as you type; every spec change restarts the node).
     func settingsChanged() {
+        syncExit()
         let next = currentSpec()
         guard next != spec else { return }
         debounce?.cancel()
@@ -104,7 +105,9 @@ final class TailnetNode {
                 _ = try await Bridge.call("tailnetStart", [
                     "dir": store.tailnetDir.path, "hostname": next.hostname, "authKey": next.authKey,
                     "controlUrl": next.controlUrl, "stateKey": store.tailnetStateKey(), "acceptRoutes": next.acceptRoutes,
+                    "exitNode": wantedExit(),
                 ])
+                exitSet = wantedExit()
                 info.running = true
                 log.info("tailnet: started as \(next.hostname) (\(next.controlUrl.isEmpty ? "Tailscale" : next.controlUrl))")
                 settleTask?.cancel()
@@ -140,6 +143,7 @@ final class TailnetNode {
             _ = try? await Bridge.call("tailnetStop", ["keepRoute": false])
         }
         info.running = false
+        exitSet = nil
     }
 
     /// Removes this device from the tailnet (the coordination server hears it while the node runs), turns the tailnet
@@ -154,6 +158,7 @@ final class TailnetNode {
                 try? FileManager.default.removeItem(at: startingMarker)
             }
             spec = Spec(enabled: false, hostname: "", controlUrl: "", authKey: "")
+            exitSet = nil
             store.clearTailnet() // turns the tailnet off (the settings change then finds nothing to do)
             info = TailnetInfo()
             return e
@@ -244,4 +249,75 @@ final class TailnetNode {
     }
 
     private func publish() { store.saveTailnet(info) }
+
+    // MARK: exit node (EXIT hops)
+
+    /// The exit-node pref as last sent to the node.
+    private var exitSet: String?
+
+    /// The exit node the node should use: the active chain's, while the proxy is on (the node's own traffic doesn't
+    /// care, but nothing should go through someone's exit node when no chain asks for it).
+    func wantedExit() -> String {
+        let s = store.settings()
+        guard s.wasConnected, let h = s.chain.hop(.EXIT) else { return "" }
+        return h.exitNode
+    }
+
+    /// Sends the wanted exit node to a running node when it changed.
+    func syncExit() {
+        let want = wantedExit()
+        guard info.running, want != exitSet else { return }
+        Task { _ = await setExit(want) }
+    }
+
+    /// Sets the node's exit node now; an error message or nil.
+    func setExit(_ id: String) async -> String? {
+        guard info.running else { return "The tailnet isn't running" }
+        do {
+            _ = try await Bridge.call("tailnetSetExit", ["id": id])
+            if exitSet != id { log.info("tailnet: exit node \(id.isEmpty ? "none" : id)") }
+            exitSet = id
+            return nil
+        } catch {
+            log.warning("tailnet: setting the exit node: \(error.localizedDescription)")
+            return error.localizedDescription
+        }
+    }
+
+    /// Waits (up to `seconds`) until the node runs with `id` as its exit node and the exit route is in place. Nil when
+    /// ready, else why not.
+    func waitExit(_ id: String, name: String, seconds: Double = 25) async -> String? {
+        let deadline = Date().addingTimeInterval(seconds)
+        var setErr: String?
+        while Date() < deadline {
+            if info.running {
+                if exitSet != id { setErr = await setExit(id) }
+                if let out = try? await Bridge.call("tailnetStatus"), out["running"] as? Bool == true,
+                   out["state"] as? String == "Running", out["exitNode"] as? String == id, out["exitReady"] as? Bool == true {
+                    return nil
+                }
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if Task.isCancelled { break }
+        }
+        if !info.enabled { return "Turn on the tailnet (Settings → Tailnet) to use the exit node “\(name)”" }
+        if !info.running { return "The tailnet isn't running" + (info.error.map { ": \($0)" } ?? "") }
+        if let setErr { return setErr }
+        let online = store.exitNodes().first { $0.id == id }?.online
+        return "Exit node “\(name)” isn't reachable" + (online == false ? " (offline)" : "")
+    }
+
+    /// The devices that can be the exit node; also kept for the app's picker.
+    func exitNodes() async -> ([TailnetExitNode]?, String?) {
+        guard info.running else { return (nil, info.enabled ? "The tailnet is starting" : "The tailnet is off") }
+        do {
+            let out = try await Bridge.call("tailnetExitNodes")
+            let data = try JSONSerialization.data(withJSONObject: out["nodes"] ?? [])
+            let nodes = try JSONDecoder().decode([TailnetExitNode].self, from: data)
+            store.saveExitNodes(nodes)
+            return (nodes, nil)
+        } catch {
+            return (nil, error.localizedDescription)
+        }
+    }
 }

@@ -27,6 +27,9 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
     public var dialFailingAt: Int64 = 0
     /// How many different addresses those failures were to.
     public var dialFailTargets = 0
+    /// The exit node in use ("" = none) and whether internet traffic would go through it now.
+    public var exitNode = ""
+    public var exitReady = false
 
     public init() {}
 
@@ -47,6 +50,8 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
         dialError = c.v("dialError", "")
         dialFailingAt = c.v("dialFailingAt", Int64(0))
         dialFailTargets = c.v("dialFailTargets", 0)
+        exitNode = c.v("exitNode", "")
+        exitReady = c.v("exitReady", false)
     }
 
     public var running: Bool { state == "Running" }
@@ -54,6 +59,44 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
     /// This device's name to show: the first label of its MagicDNS name.
     public var shortName: String { dnsName.split(separator: ".").first.map(String.init) ?? "" }
     public var ipv4: String? { ips.first { !$0.contains(":") } ?? ips.first }
+}
+
+/// A device that can be the exit node (tailnetExitNodes): one of the user's own, or a Mullvad exit node of the tailnet.
+public struct TailnetExitNode: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public var id = ""
+    public var name = ""
+    public var dnsName = ""
+    public var online = false
+    public var os = ""
+    public var selected = false
+    public var mullvad = false
+    public var country = ""
+    public var countryCode = ""
+    public var city = ""
+    public var cityCode = ""
+    public var priority = 0
+
+    public init(id: String, name: String, online: Bool = true, mullvad: Bool = false, country: String = "",
+                countryCode: String = "", city: String = "") {
+        self.id = id; self.name = name; self.online = online; self.mullvad = mullvad
+        self.country = country; self.countryCode = countryCode; self.city = city
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        id = c.v("id", ""); name = c.v("name", ""); dnsName = c.v("dnsName", ""); online = c.v("online", false)
+        os = c.v("os", ""); selected = c.v("selected", false); mullvad = c.v("mullvad", false)
+        country = c.v("country", ""); countryCode = c.v("countryCode", ""); city = c.v("city", "")
+        cityCode = c.v("cityCode", ""); priority = c.v("priority", 0)
+    }
+
+    /// What a hop shows: the device name, or a Mullvad node's place.
+    public var label: String {
+        if mullvad, !city.isEmpty { return "Mullvad · \(city), \(country)" }
+        if mullvad, !country.isEmpty { return "Mullvad · \(country)" }
+        let short = dnsName.split(separator: ".").first.map(String.init) ?? ""
+        return short.isEmpty ? name : short
+    }
 }
 
 public struct TailnetPeer: Codable, Equatable, Sendable, Identifiable {

@@ -66,6 +66,7 @@ struct RouteCard: View {
     let onVpn: () -> Void
     let onProxy: () -> Void
     @State private var showDns = false
+    @State private var showExit = false
     @State private var confirmDirect: HopKind?
 
     private var s: AppSettings { model.settings }
@@ -86,11 +87,14 @@ struct RouteCard: View {
             }
             connector
             endpoint("globe", "Internet")
-            // Exit nodes come with the tailnet exit-node support; a VPN always goes before the proxy.
-            if chain.hop(.VPN) == nil || chain.hop(.PROXY) == nil {
+            // An exit node goes first, a VPN before the proxy; a VPN together with an exit node isn't supported yet.
+            if chain.hop(.EXIT) == nil && chain.hop(.VPN) == nil || chain.hop(.PROXY) == nil {
                 Divider().padding(.vertical, 8)
                 Menu {
-                    if chain.hop(.VPN) == nil {
+                    if chain.hop(.EXIT) == nil && chain.hop(.VPN) == nil {
+                        Button { showExit = true } label: { Label("Tailnet exit node", systemImage: "point.3.connected.trianglepath.dotted") }
+                    }
+                    if chain.hop(.VPN) == nil && chain.hop(.EXIT) == nil {
                         Button { onVpn() } label: { Label("VPN", systemImage: "lock.shield") }
                     }
                     if chain.hop(.PROXY) == nil {
@@ -125,6 +129,7 @@ struct RouteCard: View {
             }
             .buttonStyle(.plain)
         }
+        .sheet(isPresented: $showExit) { NavigationStack { ExitNodePicker() } }
         .sheet(isPresented: $showDns) {
             NavigationStack {
                 DnsPicker(target: .chain).toolbar {
@@ -164,7 +169,13 @@ struct RouteCard: View {
 
     @ViewBuilder private func hopRow(_ h: Hop) -> some View {
         HStack(spacing: 10) {
-            Button { h.kind == .VPN ? onVpn() : onProxy() } label: {
+            Button {
+                switch h.kind {
+                case .EXIT: showExit = true
+                case .VPN: onVpn()
+                case .PROXY: onProxy()
+                }
+            } label: {
                 HStack(spacing: 10) {
                     Image(systemName: icon(h.kind)).frame(width: 28).foregroundStyle(Brand.green)
                     VStack(alignment: .leading, spacing: 1) {
@@ -192,6 +203,7 @@ struct RouteCard: View {
 
     /// A hop whose VPN is gone (removed elsewhere, e.g. by a backup import): the tunnel refuses it, tap to choose.
     private func missing(_ h: Hop) -> Bool {
+        if h.kind == .EXIT { return !s.tailnet.enabled || h.exitNode.isEmpty }
         guard h.kind == .VPN else { return false }
         switch VpnExit.parse(h.vpn) {
         case .imported(let id): return !model.vpnProfiles.contains { $0.id == id }
@@ -218,7 +230,9 @@ struct RouteCard: View {
 
     private func value(_ h: Hop) -> String {
         switch h.kind {
-        case .EXIT: return h.exitNodeName.isEmpty ? "Exit node" : h.exitNodeName
+        case .EXIT:
+            if !s.tailnet.enabled { return (h.exitNodeName.isEmpty ? "Exit node" : h.exitNodeName) + " — tailnet is off" }
+            return h.exitNodeName.isEmpty ? "Choose an exit node" : h.exitNodeName
         case .VPN:
             switch VpnExit.parse(h.vpn) {
             case .imported(let id): return model.vpnProfiles.first { $0.id == id }?.name ?? "Removed — choose a VPN"

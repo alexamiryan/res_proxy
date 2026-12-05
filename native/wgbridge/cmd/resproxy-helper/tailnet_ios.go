@@ -13,6 +13,8 @@ package main
 //	tailnetIsHost {host}     {match}
 //	tailnetNetworkChanged    re-check interfaces and paths now (network switch)
 //	tailnetLog               the node's last log lines (diagnostics)
+//	tailnetExitNodes         {nodes: [ExitNode]} devices that can be the exit node (own devices, Mullvad's)
+//	tailnetSetExit {id}      use that exit node ("" = none): this node's own pref, nothing in the tailnet changes
 //
 // No inbound: iOS apps rarely listen and are suspended in the background, so peers' connections to this device are
 // refused (the node still answers ping).
@@ -28,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"resproxy/wgbridge/internal/chain"
 	"resproxy/wgbridge/internal/tailnet"
 	"tailscale.com/net/netns"
 )
@@ -52,6 +55,18 @@ func takeNode() *tailnet.Node {
 	n := tsNode
 	tsNode = nil
 	return n
+}
+
+// nodeExit is the chain engine's exit-node dialer: always the node running now (settings restarts and the dial
+// watchdog replace it), failing while there is none.
+type nodeExit struct{}
+
+func (nodeExit) DialExit(ctx context.Context, network, addr string) (net.Conn, error) {
+	n := currentNode()
+	if n == nil {
+		return nil, errors.New("tailnet is not running")
+	}
+	return n.DialExit(ctx, network, addr)
 }
 
 type nodeRouter struct{ n *tailnet.Node }
@@ -107,6 +122,7 @@ func init() {
 			ControlURL   string `json:"controlUrl"`
 			StateKey     string `json:"stateKey"`
 			AcceptRoutes bool   `json:"acceptRoutes"`
+			ExitNode     string `json:"exitNode"`
 		}
 		if err := json.Unmarshal(req.Raw, &a); err != nil {
 			return nil, err
@@ -124,7 +140,9 @@ func init() {
 		st.setTailnet(tailnetDown{})
 		n, err := tailnet.Start(tailnet.Config{
 			Dir: a.Dir, Hostname: a.Hostname, AuthKey: a.AuthKey, ControlURL: a.ControlURL, StateKey: key,
-			AcceptRoutes: a.AcceptRoutes, NoSocks: true, Logf: tsLog.logf,
+			AcceptRoutes: a.AcceptRoutes, NoSocks: true, Logf: tsLog.logf, ExitNode: a.ExitNode,
+			// Exit-node traffic rides tsnet's netstack: the same caps as the WireGuard chain's (memory limit).
+			NetstackSend: chain.NetstackLimits.Send, NetstackRecv: chain.NetstackLimits.Recv,
 		})
 		if err != nil {
 			return nil, err
@@ -205,6 +223,30 @@ func init() {
 			n.NetworkChanged()
 		}
 		return nil, nil
+	}
+	extraCmds["tailnetExitNodes"] = func(st *state, req request) (map[string]any, error) {
+		n := currentNode()
+		if n == nil {
+			return nil, errors.New("tailnet is not running")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		nodes, err := n.ExitNodes(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"nodes": nodes}, nil
+	}
+	extraCmds["tailnetSetExit"] = func(st *state, req request) (map[string]any, error) {
+		var a struct {
+			ID string `json:"id"`
+		}
+		json.Unmarshal(req.Raw, &a)
+		n := currentNode()
+		if n == nil {
+			return nil, errors.New("tailnet is not running")
+		}
+		return nil, n.SetExitNode(a.ID)
 	}
 	extraCmds["tailnetLog"] = func(st *state, req request) (map[string]any, error) {
 		return map[string]any{"text": tsLog.text()}, nil
