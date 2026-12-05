@@ -19,6 +19,9 @@ import (
 
 const Port = 8443
 
+// MaxLocationsBytes bounds the catalog the app may publish (IPRoyal's is about 900 KB): bounded memory, as for receipts.
+const MaxLocationsBytes = 4 << 20
+
 // Policy contains public certificate fingerprints only. Absence means disabled.
 type Policy struct {
 	Clients []Client `json:"clients"`
@@ -123,6 +126,13 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sum := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
 	owner := hex.EncodeToString(sum[:])
+	// The location catalog is read under the lock but written after it: a slow client never holds up Update or the commands.
+	if r.Method == "GET" && (r.URL.Path == "/v1/locations" || strings.HasPrefix(r.URL.Path, "/v1/locations/")) {
+		code, body := b.locationsAnswer(r.URL.Path)
+		w.WriteHeader(code)
+		w.Write(body)
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
@@ -138,33 +148,6 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(w, 200, b.snapshot)
-		return
-	}
-	// The location catalog: the countries alone, or one country with its states and cities, so no answer carries the whole list.
-	if r.Method == "GET" && (r.URL.Path == "/v1/locations" || strings.HasPrefix(r.URL.Path, "/v1/locations/")) {
-		if b.locations == nil {
-			fail(w, 503, "locations_unavailable")
-			return
-		}
-		meta := map[string]any{"provider": b.locations.Provider, "source": b.locations.Source, "fetchedAt": b.locations.FetchedAt}
-		if r.URL.Path == "/v1/locations" {
-			countries := make([]Place, 0, len(b.locations.Countries))
-			for _, c := range b.locations.Countries {
-				countries = append(countries, Place{Code: c.Code, Name: c.Name})
-			}
-			meta["countries"] = countries
-			reply(w, 200, meta)
-			return
-		}
-		code := strings.TrimPrefix(r.URL.Path, "/v1/locations/")
-		for _, c := range b.locations.Countries {
-			if c.Code == code {
-				meta["country"] = c
-				reply(w, 200, meta)
-				return
-			}
-		}
-		fail(w, 404, "unknown_country")
 		return
 	}
 	if r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/v1/operations/") {
@@ -270,8 +253,42 @@ func (b *Bridge) Update(snapshot string, id, result string) {
 		}
 	}
 }
+// locationsAnswer encodes a location answer under the lock: the countries alone, or one country with its states and cities, so no
+// answer carries the whole catalog.
+func (b *Bridge) locationsAnswer(path string) (int, []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	encode := func(code int, v any) (int, []byte) {
+		out, _ := json.Marshal(v)
+		return code, append(out, '\n')
+	}
+	if b.locations == nil {
+		return encode(503, map[string]string{"error": "locations_unavailable"})
+	}
+	meta := map[string]any{"provider": b.locations.Provider, "source": b.locations.Source, "fetchedAt": b.locations.FetchedAt}
+	if path == "/v1/locations" {
+		countries := make([]Place, 0, len(b.locations.Countries))
+		for _, c := range b.locations.Countries {
+			countries = append(countries, Place{Code: c.Code, Name: c.Name})
+		}
+		meta["countries"] = countries
+		return encode(200, meta)
+	}
+	code := strings.TrimPrefix(path, "/v1/locations/")
+	for _, c := range b.locations.Countries {
+		if c.Code == code {
+			meta["country"] = c
+			return encode(200, meta)
+		}
+	}
+	return encode(404, map[string]string{"error": "unknown_country"})
+}
+
 // SetLocations publishes the active provider's location catalog. Invalid JSON keeps the last good catalog; an empty country list clears it.
 func (b *Bridge) SetLocations(catalog string) {
+	if len(catalog) > MaxLocationsBytes {
+		return
+	}
 	var l Locations
 	if json.Unmarshal([]byte(catalog), &l) != nil {
 		return

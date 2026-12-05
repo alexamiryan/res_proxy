@@ -237,6 +237,11 @@ func TestLocations(t *testing.T) {
 	if w := get("/v1/locations"); w.Code != 200 {
 		t.Fatal(w.Code)
 	}
+	// A catalog over the cap is not taken: the last good one stays.
+	b.SetLocations(`{"provider":"IPROYAL","countries":[{"code":"xx","name":"` + strings.Repeat("x", MaxLocationsBytes) + `"}]}`)
+	if w := get("/v1/locations"); w.Code != 200 || strings.Contains(w.Body.String(), `"xx"`) {
+		t.Fatal(w.Code)
+	}
 	b.SetLocations(`{"provider":"IPROYAL","countries":[]}`)
 	if w := get("/v1/locations"); w.Code != 503 {
 		t.Fatal(w.Code)

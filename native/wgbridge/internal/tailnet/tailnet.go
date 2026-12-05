@@ -629,6 +629,9 @@ func closeWrite(c net.Conn) {
 
 // ControlLocations publishes the active provider's location catalog to the RPC listener, now or when it starts.
 func (n *Node) ControlLocations(catalog string) {
+	if len(catalog) > control.MaxLocationsBytes {
+		return
+	}
 	n.controlMu.Lock()
 	defer n.controlMu.Unlock()
 	n.controlLocations = catalog
