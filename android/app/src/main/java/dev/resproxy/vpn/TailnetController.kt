@@ -301,7 +301,10 @@ class TailnetController(
             .setAutoCancel(true)
             .setContentIntent(PendingIntent.getActivity(context, id, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
             .build()
-        runCatching { context.getSystemService(NotificationManager::class.java).notify(id, n) }
+        val nm = context.getSystemService(NotificationManager::class.java)
+        // Notifications off: it waits for the Import page instead (shown the next time the app is open).
+        if (!nm.areNotificationsEnabled()) dev.resproxy.ui.IncomingImport.text.value = sh.text
+        else runCatching { nm.notify(id, n) }
     }
 
     private suspend fun pollStatus() {
