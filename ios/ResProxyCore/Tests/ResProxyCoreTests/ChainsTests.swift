@@ -1,0 +1,81 @@
+import Foundation
+import XCTest
+@testable import ResProxyCore
+
+final class ChainsTests: XCTestCase {
+    func decode(_ json: String) throws -> AppSettings { try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8)) }
+
+    func testSchema3BuildsOneChainFromLegacyFields() throws {
+        let s = try decode(#"{"schema":3,"provider":"GEONODE","location":{"country":"fr"},"chainEnabled":true,"vpnExit":"mullvad:se","proxyType":"RESIDENTIAL"}"#)
+        XCTAssertEqual(s.schema, 4)
+        XCTAssertEqual(s.chains.count, 1)
+        XCTAssertEqual(s.activeChain, "main")
+        XCTAssertEqual(s.chain.hops.map(\.kind), [.VPN, .PROXY])
+        XCTAssertEqual(s.chain.hops[0].vpn, "mullvad:se")
+        XCTAssertEqual(s.chain.hops[1].provider, .GEONODE)
+        XCTAssertEqual(s.chain.hops[1].location.country, "fr")
+        // Not chained: proxy only.
+        XCTAssertEqual(try decode(#"{"schema":3,"chainEnabled":false,"vpnExit":"mullvad:se"}"#).chain.hops.map(\.kind), [.PROXY])
+        // Fresh settings have a chain too.
+        XCTAssertEqual(AppSettings().chain.hops.map(\.kind), [.PROXY])
+    }
+
+    func testHopsAreValidated() throws {
+        let s = try decode(#"{"schema":4,"chains":[{"id":"a","name":"A","hops":[{"kind":"PROXY"},{"kind":"VPN"}]},{"id":"b","hops":[{"kind":"WARP"},{"kind":"EXIT","exitNode":"n1"},{"kind":"EXIT"},{"kind":"VPN","vpn":"wg:x"}]}],"activeChain":"zzz"}"#)
+        XCTAssertEqual(s.chains[0].hops.map(\.kind), [.PROXY], "nothing after a proxy")
+        XCTAssertEqual(s.chains[1].hops.map(\.kind), [.EXIT, .VPN], "unknown kind and repeats dropped")
+        XCTAssertEqual(s.activeChain, "a", "unknown active chain = the first")
+    }
+
+    func testActiveChainMirrorsLegacyFields() throws {
+        var s = AppSettings()
+        let before = s
+        s.chains.append(Chain(id: "x", name: "Mullvad only", hops: [.vpn("mullvad:de")]))
+        s.chains.append(Chain(id: "y", name: "Geo", hops: [.exit("n1", name: "nas"), .proxy(.GEONODE, location: Location(country: "am"))]))
+        s.activeChain = "x"
+        s.reconcile(before: before)
+        XCTAssertTrue(s.chainEnabled)
+        XCTAssertEqual(s.vpnExit, "mullvad:de")
+        let b2 = s
+        s.activeChain = "y"
+        s.reconcile(before: b2)
+        XCTAssertFalse(s.chainEnabled)
+        XCTAssertEqual(s.vpnExit, "mullvad:de", "kept when the chain has no VPN")
+        XCTAssertEqual(s.provider, .GEONODE)
+        XCTAssertEqual(s.location.country, "am")
+    }
+
+    func testLegacyEditsUpdateActiveChain() throws {
+        var s = AppSettings()
+        var before = s
+        s.location = Location(country: "us", countryName: "United States")
+        s.reconcile(before: before)
+        XCTAssertEqual(s.chain.hop(.PROXY)?.location.country, "us")
+        before = s
+        s.chainEnabled = true; s.vpnExit = "mullvad:se"
+        s.reconcile(before: before)
+        XCTAssertEqual(s.chain.hops.map(\.kind), [.VPN, .PROXY])
+        before = s
+        s.chainEnabled = false
+        s.reconcile(before: before)
+        XCTAssertEqual(s.chain.hops.map(\.kind), [.PROXY])
+    }
+
+    func testInsertable() {
+        let c = Chain(name: "c", hops: [.vpn("x"), .proxy(.IPROYAL)])
+        XCTAssertEqual(c.insertable(at: 0), [.EXIT])
+        XCTAssertEqual(c.insertable(at: 1), [.EXIT])
+        XCTAssertEqual(c.insertable(at: 2), [])
+        XCTAssertEqual(Chain(name: "e", hops: []).insertable(at: 0), [.EXIT, .VPN, .PROXY])
+        XCTAssertEqual(Chain(name: "v", hops: [.vpn("x")]).insertable(at: 0), [.EXIT])
+        XCTAssertEqual(Chain(name: "v", hops: [.vpn("x")]).insertable(at: 1), [.EXIT, .PROXY])
+    }
+
+    func testRulesDecode() throws {
+        let s = try decode(#"{"schema":4,"rules":[{"match":[" Bank.Example.com ",""],"target":"DIRECT"},{"id":"r2","enabled":false,"match":["10.0.0.0/8"],"target":"c1"}],"badIpAction":"WARN"}"#)
+        XCTAssertEqual(s.rules.count, 2)
+        XCTAssertEqual(s.rules[0].match, ["bank.example.com"])
+        XCTAssertFalse(s.rules[1].enabled)
+        XCTAssertEqual(s.badIpAction, .WARN)
+    }
+}

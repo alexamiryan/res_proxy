@@ -158,6 +158,12 @@ export interface AppSettings {
   balanceAlerts: boolean
   lowTrafficMb: number
   lowDays: number
+  /** Saved chains (never empty), the one in use, site rules and what a bad proxy IP does. Chrome only stores them
+   *  (round trips); the legacy fields above mirror the active chain. See shared/FORMAT.md → Chains. */
+  chains: Chain[]
+  activeChain: string
+  rules: Rule[]
+  badIpAction: BadIpAction
   /** Unknown fields from newer app versions are kept so they survive an import/export round trip. */
   [extra: string]: unknown
 }
@@ -188,7 +194,7 @@ export interface MullvadDevice {
  */
 export interface MullvadAccount { number: string; expiry: string; device: MullvadDevice | null; signedOut?: boolean }
 
-export const SCHEMA = 3
+export const SCHEMA = 4
 
 export const emptyLocation = (): Location => ({ country: '', countryName: '', state: '', stateName: '', city: '', cityName: '' })
 
@@ -230,7 +236,7 @@ export const defaultConnection = (): ConnectionSettings => ({
 export const defaultTailnet = (): TailnetSettings =>
   ({ enabled: false, hostname: '', controlUrl: '', acceptInbound: true, loopbackPorts: [], acceptRoutes: true })
 
-export const defaultSettings = (): AppSettings => ({
+export const defaultSettings = (): AppSettings => normalizeChains({
   schema: SCHEMA,
   provider: 'IPROYAL',
   location: emptyLocation(),
@@ -256,6 +262,10 @@ export const defaultSettings = (): AppSettings => ({
   balanceAlerts: true,
   lowTrafficMb: 1024,
   lowDays: 3,
+  chains: [],
+  activeChain: '',
+  rules: [],
+  badIpAction: 'BLOCK',
 })
 
 /** The proxy type in use: settings.proxyType when the provider offers it, else the provider's default. */
@@ -424,12 +434,142 @@ export function normSettings(v: unknown): AppSettings {
     balanceAlerts: bool(o.balanceAlerts, d.balanceAlerts),
     lowTrafficMb: num(o.lowTrafficMb, d.lowTrafficMb),
     lowDays: num(o.lowDays, d.lowDays),
+    chains: num(o.schema, 0) >= 4 && Array.isArray(o.chains) ? o.chains.map(normChain) : [],
+    activeChain: str(o.activeChain),
+    rules: Array.isArray(o.rules) ? o.rules.map(normRule) : [],
+    badIpAction: oneOf(o.badIpAction, BAD_IP_ACTIONS, 'BLOCK'),
   }
   // A missing object (fresh install) is already current; only stored/imported data is upgraded.
   if (!isObj(v)) return d
   if (s.schema < 2) s = { ...s, killSwitch: true, autoConnect: true, autoRotate: true, rotateThreshold: 'SUSPICIOUS', maxRotations: 10 }
   if (s.schema < 3 && s.connection.lifetimeMinutes === 1440) s = { ...s, connection: { ...s.connection, lifetimeMinutes: MAX_LIFETIME_MINUTES } }
-  return { ...s, schema: Math.max(s.schema, SCHEMA) }
+  return normalizeChains({ ...s, schema: Math.max(s.schema, SCHEMA) })
+}
+
+// ---------- chains and rules (shared/FORMAT.md → Chains, Rules) ----------
+
+export type HopKind = 'EXIT' | 'VPN' | 'PROXY'
+export const HOP_KINDS: readonly HopKind[] = ['EXIT', 'VPN', 'PROXY']
+export type BadIpAction = 'BLOCK' | 'WARN'
+export const BAD_IP_ACTIONS: readonly BadIpAction[] = ['BLOCK', 'WARN']
+
+export interface Hop {
+  kind: HopKind
+  exitNode: string
+  exitNodeName: string
+  vpn: string
+  provider: Provider
+  proxyType: ProxyType
+  proxyId: string
+  location: Location
+}
+
+export interface ChainDns { mode: 'AUTO' | 'CUSTOM'; servers: string[] }
+export interface Chain { id: string; name: string; hops: Hop[]; dns: ChainDns }
+export interface Rule { id: string; name: string; enabled: boolean; match: string[]; target: string }
+
+export const hop = (kind: HopKind, f: Partial<Hop> = {}): Hop => ({
+  kind, exitNode: '', exitNodeName: '', vpn: '', provider: 'IPROYAL', proxyType: 'RESIDENTIAL', proxyId: '', location: emptyLocation(), ...f,
+})
+
+/** Each kind once, nothing after a proxy. */
+export function validHops(hops: Hop[]): Hop[] {
+  const out: Hop[] = []
+  const seen = new Set<HopKind>()
+  for (const h of hops) {
+    if (seen.has(h.kind)) continue
+    seen.add(h.kind)
+    out.push(h)
+    if (h.kind === 'PROXY') break
+  }
+  return out
+}
+
+function normHop(v: unknown): Hop | undefined {
+  if (!isObj(v) || !HOP_KINDS.includes(v.kind as HopKind)) return undefined
+  return hop(v.kind as HopKind, {
+    exitNode: str(v.exitNode), exitNodeName: str(v.exitNodeName), vpn: str(v.vpn),
+    provider: oneOf(v.provider, PROVIDERS, 'IPROYAL'), proxyType: oneOf(v.proxyType, PROXY_TYPES, 'RESIDENTIAL'),
+    proxyId: str(v.proxyId), location: normLocation(v.location),
+  })
+}
+
+export function normChain(v: unknown): Chain {
+  const o = isObj(v) ? v : {}
+  const dns = isObj(o.dns) ? o.dns : {}
+  return {
+    id: str(o.id) || randomId(8),
+    name: str(o.name),
+    hops: validHops((Array.isArray(o.hops) ? o.hops : []).map(normHop).filter((h): h is Hop => h !== undefined)),
+    dns: { mode: dns.mode === 'CUSTOM' ? 'CUSTOM' : 'AUTO', servers: strList(dns.servers) },
+  }
+}
+
+export function normRule(v: unknown): Rule {
+  const o = isObj(v) ? v : {}
+  return {
+    id: str(o.id) || randomId(8),
+    name: str(o.name),
+    enabled: bool(o.enabled, true),
+    match: strList(o.match).map((m) => m.trim().toLowerCase()).filter((m) => m !== ''),
+    target: str(o.target, 'DIRECT') || 'DIRECT',
+  }
+}
+
+/** The chain the legacy fields describe: VPN (when chained) then the proxy. */
+export function legacyChain(s: AppSettings): Chain {
+  const hops: Hop[] = []
+  if (s.chainEnabled && s.vpnExit !== '') hops.push(hop('VPN', { vpn: s.vpnExit }))
+  hops.push(hop('PROXY', { provider: s.provider, proxyType: s.proxyType, proxyId: s.proxyId, location: s.location }))
+  return { id: 'main', name: 'My chain', hops, dns: { mode: 'AUTO', servers: [] } }
+}
+
+export const activeChainOf = (s: AppSettings): Chain => s.chains.find((c) => c.id === s.activeChain) ?? s.chains[0] ?? legacyChain(s)
+
+/** Never without a chain, a valid activeChain, legacy fields mirroring it. */
+export function normalizeChains(s: AppSettings): AppSettings {
+  const seen = new Set<string>()
+  let chains = s.chains.filter((c) => !seen.has(c.id) && seen.add(c.id))
+  if (chains.length === 0) chains = [legacyChain(s)]
+  const activeChain = chains.some((c) => c.id === s.activeChain) ? s.activeChain : chains[0].id
+  return mirrorLegacy({ ...s, chains, activeChain })
+}
+
+/** Active chain → legacy fields. */
+export function mirrorLegacy(s: AppSettings): AppSettings {
+  const c = activeChainOf(s)
+  const p = c.hops.find((h) => h.kind === 'PROXY')
+  const v = c.hops.find((h) => h.kind === 'VPN')
+  let out: AppSettings = { ...s, chainEnabled: v !== undefined, vpnExit: v ? v.vpn : s.vpnExit }
+  if (p) out = { ...out, provider: p.provider, proxyType: p.proxyType, proxyId: p.proxyId, location: p.location }
+  return out
+}
+
+/** A save: legacy edits go into the active chain unless the chains themselves changed, then mirror. */
+export function reconcile(before: AppSettings, s: AppSettings): AppSettings {
+  const chainsChanged = JSON.stringify(s.chains) !== JSON.stringify(before.chains) || s.activeChain !== before.activeChain
+  if (!chainsChanged) {
+    const i = s.chains.findIndex((c) => c.id === s.activeChain)
+    if (i >= 0) {
+      let hops = [...s.chains[i].hops]
+      const pi = hops.findIndex((h) => h.kind === 'PROXY')
+      if (pi >= 0 && (s.provider !== before.provider || s.proxyType !== before.proxyType || s.proxyId !== before.proxyId
+          || JSON.stringify(s.location) !== JSON.stringify(before.location))) {
+        hops[pi] = hop('PROXY', { provider: s.provider, proxyType: s.proxyType, proxyId: s.proxyId, location: s.location })
+      }
+      if (s.chainEnabled !== before.chainEnabled || s.vpnExit !== before.vpnExit) {
+        hops = hops.filter((h) => h.kind !== 'VPN')
+        if (s.chainEnabled && s.vpnExit !== '') {
+          const at = hops.findIndex((h) => h.kind === 'PROXY')
+          hops.splice(at < 0 ? hops.length : at, 0, hop('VPN', { vpn: s.vpnExit }))
+        }
+      }
+      const chains = [...s.chains]
+      chains[i] = { ...chains[i], hops: validHops(hops) }
+      s = { ...s, chains }
+    }
+  }
+  return normalizeChains(s)
 }
 
 // ---------- sticky sessions per provider + location ----------

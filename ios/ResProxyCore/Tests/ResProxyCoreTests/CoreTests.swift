@@ -57,10 +57,12 @@ final class BackupTests: XCTestCase {
 
     func testIgnoresUnknownFieldsAndMigratesLegacyChain() throws {
         var p = try JSONDecoder().decode(BackupPayload.self, from: Data(#"{"futureTop":1,"settings":{"futureSetting":"x","connection":{"futureConn":true}},"chain":{"name":"Old","config":"[Interface]"}}"#.utf8))
-        XCTAssertEqual(p.settings.schema, 3)
+        XCTAssertEqual(p.settings.schema, 4)
+        XCTAssertEqual(p.settings.chain.hops.map(\.kind), [.PROXY])
         p.migrateLegacyChain()
         XCTAssertEqual(p.vpnProfiles.count, 1)
         XCTAssertEqual(p.settings.vpnExit, "wg:" + p.vpnProfiles[0].id)
+        XCTAssertEqual(p.settings.chain.hops.map(\.kind), [.PROXY], "not chained: the vpnExit doesn't add a hop")
     }
 }
 
@@ -121,7 +123,7 @@ final class SettingsTests: XCTestCase {
         let s = try decode(#"{"schema":1,"killSwitch":false,"connection":{"lifetimeMinutes":1440}}"#)
         XCTAssertTrue(s.killSwitch)
         XCTAssertEqual(s.connection.lifetimeMinutes, MAX_LIFETIME_MINUTES)
-        XCTAssertEqual(s.schema, 3)
+        XCTAssertEqual(s.schema, 4)
         XCTAssertEqual(try decode(#"{"schema":3,"connection":{"lifetimeMinutes":1440}}"#).connection.lifetimeMinutes, 1440)
     }
 

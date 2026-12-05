@@ -25,6 +25,24 @@ syntax, verdict rules) changes on every platform in the same commit, with the ve
 fields get defaults and are added to Android's `Models.kt` even when only one platform uses them, so backups
 round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-only).
 
+## Chains (schema 4, in progress)
+
+- Settings hold saved `chains` (up to three hops: tailnet `EXIT` node, `VPN`, `PROXY`; each kind once, a proxy only
+  last; none = direct), `activeChain`, site `rules` and `badIpAction` (`shared/FORMAT.md` → Chains, Rules). Models:
+  iOS `ResProxyCore/Chains.swift`, Android `data/Chains.kt`, Chrome `core/models.ts` (Chrome only stores them).
+- The legacy fields (`provider`, `proxyType`, `proxyId`, `location`, `chainEnabled`, `vpnExit`) mirror the active chain.
+  Every save reconciles (`reconcile(before)`: iOS `SharedStore.updateSettings`, Android `SettingsRepository.update`,
+  Chrome `store.updateSettings`): if the chains or the active chain changed they win, otherwise legacy edits (code that
+  still sets provider / location / VPN) are pushed into the active chain; then the legacy fields are mirrored. So
+  existing screens and the tunnels keep working while the chain UI and engine land. Setting legacy fields without a
+  save (straight on a decoded struct) is undone by the next decode.
+- Plan (Dec 2026): iOS first in device-tested slices (one active chain + home redesign + warn-only; then exit nodes incl.
+  Mullvad ones, DNS, per-hop latency; then rules, imports, widgets / Shortcuts / pause, copying chains over the tailnet;
+  VPN → tailnet last, it needs a patched tailscale), then Android. Exit nodes: `internal/tailnet/exitnode_test.go`
+  shows TCP through an exit node and fail-closed when it goes away (dial with `NetstackDialTCP`, never the OS); a tsnet
+  node can't act as an exit node itself (its fallback handlers reject forwarded flows), and UDP through an exit node
+  is untested there. One tailnet node has one exit-node pref: chains in use at once share it.
+
 ## Providers and proxy types
 
 - `Provider.types` (Android `Models.kt`, Chrome `PROVIDER_INFO`, iOS `Provider.types`) is the one capability table:

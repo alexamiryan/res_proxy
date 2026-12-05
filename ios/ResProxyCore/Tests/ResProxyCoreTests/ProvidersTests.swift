@@ -151,12 +151,14 @@ final class ProvidersTests: XCTestCase {
         ]
         var p = BackupPayload()
         p.createdAt = 1
+        let before = p.settings
         p.settings.proxyType = .ISP
         p.settings.proxyId = "i1"
         p.settings.keepIp = [.ISP, .MOBILE]
         p.settings.balanceAlerts = false
         p.settings.lowTrafficMb = 300
         p.settings.lowDays = 7
+        p.settings.reconcile(before: before) // as a save does: the active chain takes the proxy
         p.accounts = [acc, Account(provider: .MOBILEPROXY, apiToken: "mps")]
         let back = try Backup.open(try Backup.seal(p, passphrase: "pw"), passphrase: "pw")
         XCTAssertEqual(back, p)

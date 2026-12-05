@@ -242,6 +242,12 @@ data class AppSettings(
     val balanceAlerts: Boolean = true,
     val lowTrafficMb: Int = 1024,
     val lowDays: Int = 3,
+    /** Saved chains (never empty after [normalizeChains]), the one in use, site rules. See Chains.kt. */
+    val chains: List<Chain> = emptyList(),
+    val activeChain: String = "",
+    val rules: List<Rule> = emptyList(),
+    /** `BLOCK` or `WARN`: what a proxy exit's bad verdict does. Exits without a proxy only warn. */
+    val badIpAction: String = "BLOCK",
 ) {
     /** The selected ISP / mobile proxy of [account] (the first of the type when [proxyId] is gone), or null. */
     fun selectedProxy(account: Account?): StaticProxy? {
@@ -270,7 +276,7 @@ data class AppSettings(
         copy(sessionId = sessions[sessionKey]?.takeIf { !it.expired(now) }?.id.orEmpty())
 
     companion object {
-        const val SCHEMA = 3
+        const val SCHEMA = 4
     }
 }
 

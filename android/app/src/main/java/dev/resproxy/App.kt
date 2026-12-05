@@ -13,6 +13,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.resproxy.data.AccountRepository
 import dev.resproxy.data.AppSettings
+import dev.resproxy.data.normalizeChains
+import dev.resproxy.data.reconcile
 import dev.resproxy.data.BackupPayload
 import dev.resproxy.data.Profile
 import dev.resproxy.data.SecretStore
@@ -93,7 +95,9 @@ class AppContainer(context: Context) {
         settings.setKeys(b.apiKeys)
         settings.update { cur ->
             val exit = if (legacy != null && b.settings.vpnExit.isEmpty()) VpnExit.imported(legacy.id) else b.settings.vpnExit
-            b.settings.copy(wasConnected = false, sessionId = "", vpnExit = exit, proxyId = importedProxyId(cur, b))
+            // Older backups: one chain from the legacy fields; then this install's picks go into the active chain.
+            val imported = if (b.settings.schema < 4) b.settings.copy(chains = emptyList()).normalizeChains() else b.settings.normalizeChains()
+            imported.copy(wasConnected = false, sessionId = "", vpnExit = exit, proxyId = importedProxyId(cur, b)).reconcile(imported)
         }
         accounts.replaceAll(b.accounts)
         b.accounts.forEach { acc -> locationCatalogs[acc.provider]?.let { appScope.launch { it.refresh(acc, force = true) } } }

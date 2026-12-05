@@ -2,7 +2,7 @@
   "version": 1,
   "createdAt": 1762300000000,
   "settings": {
-    "schema": 3,
+    "schema": 4,
     "provider": "GEONODE",
     "location": { "country": "fr", "countryName": "France", "state": "", "stateName": "", "city": "paris", "cityName": "Paris" },
     "sessionId": "",
@@ -40,7 +40,33 @@
     "keepIp": ["ISP"],
     "balanceAlerts": true,
     "lowTrafficMb": 1024,
-    "lowDays": 3
+    "lowDays": 3,
+    "chains": [
+      {
+        "id": "main",
+        "name": "My chain",
+        "hops": [
+          { "kind": "VPN", "exitNode": "", "exitNodeName": "", "vpn": "mullvad:se-got", "provider": "IPROYAL", "proxyType": "RESIDENTIAL", "proxyId": "", "location": { "country": "", "countryName": "", "state": "", "stateName": "", "city": "", "cityName": "" } },
+          { "kind": "PROXY", "exitNode": "", "exitNodeName": "", "vpn": "", "provider": "GEONODE", "proxyType": "RESIDENTIAL", "proxyId": "", "location": { "country": "fr", "countryName": "France", "state": "", "stateName": "", "city": "paris", "cityName": "Paris" } }
+        ],
+        "dns": { "mode": "AUTO", "servers": [] }
+      },
+      {
+        "id": "trv12345",
+        "name": "Travel",
+        "hops": [
+          { "kind": "EXIT", "exitNode": "nAbc123CNTRL", "exitNodeName": "home-nas", "vpn": "", "provider": "IPROYAL", "proxyType": "RESIDENTIAL", "proxyId": "", "location": { "country": "", "countryName": "", "state": "", "stateName": "", "city": "", "cityName": "" } },
+          { "kind": "PROXY", "exitNode": "", "exitNodeName": "", "vpn": "", "provider": "IPROYAL", "proxyType": "RESIDENTIAL", "proxyId": "", "location": { "country": "us", "countryName": "United States", "state": "newyork", "stateName": "New York", "city": "", "cityName": "" } }
+        ],
+        "dns": { "mode": "CUSTOM", "servers": ["9.9.9.9", "https://dns.example.com/dns-query"] }
+      }
+    ],
+    "activeChain": "main",
+    "rules": [
+      { "id": "bank0001", "name": "Bank", "enabled": true, "match": ["bank.example.com"], "target": "DIRECT" },
+      { "id": "lan00002", "name": "", "enabled": false, "match": ["10.0.0.0/8", "192.0.2.7"], "target": "trv12345" }
+    ],
+    "badIpAction": "WARN"
   },
   "accounts": [
     { "provider": "IPROYAL", "username": "ipuser", "password": "ippass", "apiToken": "iptoken", "apiLogin": "", "apiPassword": "", "apiToken2": "", "proxies": [] },

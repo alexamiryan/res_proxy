@@ -85,11 +85,11 @@ keep the ones added by hand). All strings default `""`, numbers `0`, `id` random
 Proxy types per provider (first = default): IPRoyal `RESIDENTIAL, ISP, MOBILE`; Geonode `RESIDENTIAL, ISP`;
 mobileproxy.space `MOBILE`; Custom `RESIDENTIAL`.
 
-### AppSettings (schema 3)
+### AppSettings (schema 4)
 
 | Field | Type / default | Notes |
 |---|---|---|
-| `schema` | int, 3 | below 2: kill switch, auto-connect, auto-rotate on, threshold SUSPICIOUS, 10 rotations. Below 3: lifetime 1440 → 10080 |
+| `schema` | int, 4 | below 2: kill switch, auto-connect, auto-rotate on, threshold SUSPICIOUS, 10 rotations. Below 3: lifetime 1440 → 10080. Below 4 (or `chains` empty): one chain is built from the legacy fields (see Chains) |
 | `provider` | `IPROYAL` \| `GEONODE` \| `MOBILEPROXY` \| `GENERIC` | `GENERIC` is "Custom" in the UI |
 | `location` | `{country, countryName, state, stateName, city, cityName}` | codes are provider targeting tokens, names for display |
 | `sessionId` | string | current sticky session |
@@ -119,6 +119,50 @@ mobileproxy.space `MOBILE`; Custom `RESIDENTIAL`.
 | `balanceAlerts` | bool, true | notify when traffic or time runs low |
 | `lowTrafficMb` | int, 1024 | traffic left below this (MiB) |
 | `lowDays` | int, 3 | a proxy / plan expiring within this many days |
+| `chains` | `[Chain]` | saved chains (see Chains); never empty after decoding |
+| `activeChain` | string | `Chain.id` in use; unknown or empty = the first chain |
+| `rules` | `[Rule]`, `[]` | site rules, first match wins (see Rules) |
+| `badIpAction` | `BLOCK` \| `WARN`, `BLOCK` | a proxy exit whose verdict reaches `rotateThreshold`: block traffic (and auto-rotate) or only warn. Exits without a proxy (VPN, exit node) always only warn |
+
+### Chains
+
+A chain is the path apps' internet traffic takes: up to three hops, each kind at most once, in the order listed, a
+`PROXY` hop only last. No hops = direct. The exit is the last hop. Reaching tailnet devices (`tailnet.enabled`) is
+independent of chains.
+
+`Chain`: `{id, name, hops: [Hop], dns: {mode, servers}}`; `id` random 8 chars, `name` shown on the home screen.
+
+`Hop`: `{kind, exitNode, exitNodeName, vpn, provider, proxyType, proxyId, location}`, unused fields at their defaults
+(`""`, `IPROYAL`, `RESIDENTIAL`, empty location). A hop of an unknown kind is dropped when decoding, and so is any hop
+after a `PROXY` hop or a repeated kind.
+
+| `kind` | Fields | Notes |
+|---|---|---|
+| `EXIT` | `exitNode` (tailnet node StableID), `exitNodeName` (display) | a tailnet exit node: one of the user's devices or a Mullvad exit node of the tailnet. Needs this install in a tailnet |
+| `VPN` | `vpn` | same syntax as `vpnExit`: `wg:<profile id>` or `mullvad:<country \| country-city \| relay hostname>` |
+| `PROXY` | `provider`, `proxyType`, `proxyId`, `location` | as the legacy fields of the same names; sticky sessions stay in `sessions` (per provider + place) |
+
+`dns.mode`: `AUTO` (default) or `CUSTOM`. `AUTO`: a proxy exit resolves names itself; a VPN exit uses the DNS of its
+config; an exit node gets 1.1.1.1 through it; no hops = the network's resolver. `CUSTOM`: `servers` in order, each an IP
+(DNS over TCP, port 53, through the chain) or an `https://` DoH URL (through the chain); with a proxy exit names are
+then resolved first and the proxy is given the IP. Names are never resolved outside the chain.
+
+Legacy fields: the active chain is mirrored into `provider`, `proxyType`, `proxyId`, `location` (from its `PROXY` hop,
+unchanged when it has none), `chainEnabled` and `vpnExit` (from its `VPN` hop: `chainEnabled` = it has one; `vpnExit`
+unchanged when it hasn't) on every save, so Chrome and older builds keep working. Decoding a schema < 4 settings or
+backup (or `chains` empty) builds one chain `{id: "main", name: "My chain"}` with a `VPN` hop (`vpn` = `vpnExit`) when
+`chainEnabled` and `vpnExit` is set, then a `PROXY` hop from the legacy fields, and makes it active. A schema-4 import
+keeps its `chains`; the legacy fields are derived again.
+
+One tailnet node has one exit-node setting: every chain in use at once (the active chain and the targets of rules)
+must name the same exit node (or none). A rule whose chain names another one is skipped with a warning.
+
+### Rules
+
+`Rule`: `{id, name, enabled: true, match: [string], target}`. `match` entries: a domain (subdomains included,
+lowercase, no scheme), an IP, or a CIDR. `target`: a `Chain.id`, `DIRECT` (the device's own connection, no chain) or
+`BLOCK`. Rules apply to apps' internet traffic only (tailnet devices are routed first). A rule whose target chain is
+gone is skipped. Chrome stores them for round trips.
 
 ## Provider presets
 

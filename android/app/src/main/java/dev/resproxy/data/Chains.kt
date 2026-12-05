@@ -1,0 +1,146 @@
+package dev.resproxy.data
+
+import kotlinx.serialization.Serializable
+import java.security.SecureRandom
+
+// Chains and rules (shared/FORMAT.md → Chains, Rules). A chain is the path apps' internet traffic takes: up to three
+// hops (tailnet exit node, VPN, proxy), each kind once, a proxy only last. Kinds and modes are kept as strings so a
+// value from a newer version drops that hop instead of failing the whole settings decode.
+
+enum class HopKind { EXIT, VPN, PROXY }
+
+@Serializable
+data class Hop(
+    val kind: String,
+    /** EXIT: the exit node's StableID and its name for display. */
+    val exitNode: String = "",
+    val exitNodeName: String = "",
+    /** VPN: `wg:<profile id>` or `mullvad:<code>`, as [AppSettings.vpnExit]. */
+    val vpn: String = "",
+    /** PROXY: as the legacy settings fields. */
+    val provider: Provider = Provider.IPROYAL,
+    val proxyType: ProxyType = ProxyType.RESIDENTIAL,
+    val proxyId: String = "",
+    val location: Location = Location(),
+) {
+    val hopKind: HopKind? get() = HopKind.entries.firstOrNull { it.name == kind }
+
+    companion object {
+        fun exit(id: String, name: String) = Hop(HopKind.EXIT.name, exitNode = id, exitNodeName = name)
+        fun vpn(v: String) = Hop(HopKind.VPN.name, vpn = v)
+        fun proxy(p: Provider, t: ProxyType = ProxyType.RESIDENTIAL, proxyId: String = "", location: Location = Location()) =
+            Hop(HopKind.PROXY.name, provider = p, proxyType = t, proxyId = proxyId, location = location)
+    }
+}
+
+@Serializable
+data class ChainDns(
+    /** `AUTO` or `CUSTOM`. */
+    val mode: String = "AUTO",
+    /** IPs (DNS over TCP through the chain) or `https://` DoH URLs. */
+    val servers: List<String> = emptyList(),
+)
+
+@Serializable
+data class Chain(
+    val id: String = chainId(),
+    val name: String = "",
+    val hops: List<Hop> = emptyList(),
+    val dns: ChainDns = ChainDns(),
+) {
+    fun hop(k: HopKind): Hop? = hops.firstOrNull { it.hopKind == k }
+
+    /** Kinds that can be inserted at [index] (0 = right after the device). */
+    fun insertable(index: Int): List<HopKind> = HopKind.entries.filter { k ->
+        hop(k) == null && (index == 0 || hops[index - 1].hopKind != HopKind.PROXY) && (k != HopKind.PROXY || index == hops.size)
+    }
+
+    companion object {
+        /** Known kinds, each once, nothing after a proxy. */
+        fun valid(hops: List<Hop>): List<Hop> {
+            val out = mutableListOf<Hop>()
+            val seen = mutableSetOf<HopKind>()
+            for (h in hops) {
+                val k = h.hopKind ?: continue
+                if (!seen.add(k)) continue
+                out += h
+                if (k == HopKind.PROXY) break
+            }
+            return out
+        }
+    }
+}
+
+@Serializable
+data class Rule(
+    val id: String = chainId(),
+    val name: String = "",
+    val enabled: Boolean = true,
+    /** Domains (subdomains included), IPs or CIDRs. */
+    val match: List<String> = emptyList(),
+    /** A [Chain.id], [DIRECT] or [BLOCK]. */
+    val target: String = DIRECT,
+) {
+    companion object {
+        const val DIRECT = "DIRECT"
+        const val BLOCK = "BLOCK"
+    }
+}
+
+private val rng = SecureRandom()
+fun chainId(): String = (1..8).map { "abcdefghijklmnopqrstuvwxyz0123456789"[rng.nextInt(36)] }.joinToString("")
+
+/** The chain in use ([AppSettings.activeChain], else the first). */
+val AppSettings.chain: Chain get() = chains.firstOrNull { it.id == activeChain } ?: chains.firstOrNull() ?: legacyChain()
+
+/** The chain the legacy fields describe: VPN (when chained) then the proxy. */
+fun AppSettings.legacyChain(): Chain {
+    val hops = mutableListOf<Hop>()
+    if (chainEnabled && vpnExit.isNotEmpty()) hops += Hop.vpn(vpnExit)
+    hops += Hop.proxy(provider, proxyType, proxyId, location)
+    return Chain("main", "My chain", hops)
+}
+
+/** After decoding: never without a chain, valid hops and rules, a valid active chain, legacy fields mirroring it. */
+fun AppSettings.normalizeChains(): AppSettings {
+    val seen = mutableSetOf<String>()
+    var list = chains.filter { seen.add(it.id) }.map { it.copy(hops = Chain.valid(it.hops), dns = it.dns.copy(mode = if (it.dns.mode == "CUSTOM") "CUSTOM" else "AUTO", servers = it.dns.servers.distinct())) }
+    if (list.isEmpty()) list = listOf(legacyChain())
+    val active = activeChain.takeIf { a -> list.any { it.id == a } } ?: list[0].id
+    val cleanRules = rules.map { r -> r.copy(match = r.match.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()) }
+    val action = if (badIpAction == "WARN") "WARN" else "BLOCK"
+    return copy(chains = list, activeChain = active, rules = cleanRules, badIpAction = action).mirrorLegacy()
+}
+
+/** Active chain → legacy fields (Chrome and older builds read those). */
+fun AppSettings.mirrorLegacy(): AppSettings {
+    val c = chain
+    var s = this
+    c.hop(HopKind.PROXY)?.let { p -> s = s.copy(provider = p.provider, proxyType = p.proxyType, proxyId = p.proxyId, location = p.location) }
+    val v = c.hop(HopKind.VPN)
+    return s.copy(chainEnabled = v != null, vpnExit = v?.vpn ?: s.vpnExit)
+}
+
+/**
+ * A save: legacy edits (code that still sets provider, location, VPN) go into the active chain unless the chains
+ * themselves changed; then the legacy fields mirror the active chain.
+ */
+fun AppSettings.reconcile(before: AppSettings): AppSettings {
+    if (chains != before.chains || activeChain != before.activeChain) return normalizeChains()
+    val i = chains.indexOfFirst { it.id == activeChain }
+    if (i < 0) return normalizeChains()
+    var hops = chains[i].hops
+    val pi = hops.indexOfFirst { it.hopKind == HopKind.PROXY }
+    if (pi >= 0 && (provider != before.provider || proxyType != before.proxyType || proxyId != before.proxyId || location != before.location)) {
+        hops = hops.toMutableList().also { it[pi] = Hop.proxy(provider, proxyType, proxyId, location) }
+    }
+    if (chainEnabled != before.chainEnabled || vpnExit != before.vpnExit) {
+        val l = hops.filter { it.hopKind != HopKind.VPN }.toMutableList()
+        if (chainEnabled && vpnExit.isNotEmpty()) {
+            val at = l.indexOfFirst { it.hopKind == HopKind.PROXY }
+            l.add(if (at < 0) l.size else at, Hop.vpn(vpnExit))
+        }
+        hops = l
+    }
+    return copy(chains = chains.toMutableList().also { it[i] = it[i].copy(hops = Chain.valid(hops)) }).normalizeChains()
+}

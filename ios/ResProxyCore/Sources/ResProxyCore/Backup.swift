@@ -69,7 +69,9 @@ public struct BackupPayload: Codable, Equatable, Sendable {
         guard vpnProfiles.isEmpty, let ch = chain, !ch.config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let p = VpnProfile(name: ch.name.isEmpty ? "VPN" : ch.name, config: ch.config)
         vpnProfiles = [p]
+        let before = settings
         if settings.vpnExit.isEmpty { settings.vpnExit = VpnExit.imported(id: p.id).stringValue }
+        settings.reconcile(before: before) // the chain built from the legacy fields follows
     }
 }
 

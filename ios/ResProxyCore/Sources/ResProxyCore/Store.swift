@@ -62,6 +62,7 @@ public final class SharedStore: @unchecked Sendable {
         var s = readJSON("settings.json", AppSettings.self) ?? AppSettings()
         let before = s
         f(&s)
+        s.reconcile(before: before)
         if s != before { writeJSON("settings.json", s) }
         lock.unlock()
         if s != before && notify { Notify.post(Notify.settingsChanged) }

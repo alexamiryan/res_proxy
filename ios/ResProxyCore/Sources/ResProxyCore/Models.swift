@@ -70,7 +70,7 @@ public enum Verdict: String, Codable, CaseIterable, Sendable {
 }
 
 public let MAX_LIFETIME_MINUTES = 7 * 1440
-public let SETTINGS_SCHEMA = 3
+public let SETTINGS_SCHEMA = 4
 
 // MARK: - decoding helpers (missing or wrong-typed fields fall back to defaults, unknown fields are ignored)
 
@@ -361,8 +361,13 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var balanceAlerts = true
     public var lowTrafficMb = 1024
     public var lowDays = 3
+    /// Saved chains (never empty), the one in use, site rules and what a bad proxy IP does. See Chains.swift.
+    public var chains: [Chain] = []
+    public var activeChain = ""
+    public var rules: [Rule] = []
+    public var badIpAction: BadIpAction = .BLOCK
 
-    public init() {}
+    public init() { normalizeChains() }
 
     /// Fills defaults and applies the same schema upgrades as Android's SettingsRepository.
     public init(from decoder: Decoder) throws {
@@ -400,11 +405,16 @@ public struct AppSettings: Codable, Equatable, Sendable {
         balanceAlerts = c.v("balanceAlerts", true)
         lowTrafficMb = c.int("lowTrafficMb", 1024)
         lowDays = c.int("lowDays", 3)
+        if schema >= 4 { chains = c.v("chains", [Chain]()) }
+        activeChain = c.v("activeChain", "")
+        rules = c.v("rules", [Rule]())
+        badIpAction = c.e("badIpAction", BadIpAction.BLOCK)
         if schema < 2 {
             killSwitch = true; autoConnect = true; autoRotate = true; rotateThreshold = .SUSPICIOUS; maxRotations = 10
         }
         if schema < 3 && connection.lifetimeMinutes == 1440 { connection.lifetimeMinutes = MAX_LIFETIME_MINUTES }
         schema = max(schema, SETTINGS_SCHEMA)
+        normalizeChains()
     }
 
     // MARK: proxy type and static proxies

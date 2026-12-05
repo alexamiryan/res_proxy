@@ -3,7 +3,7 @@
 
 import {
   type Account, type ApiKeys, type AppSettings, type MullvadAccount, type Provider, type VpnProfile,
-  normAccount, normApiKeys, normSettings, normVpnProfile, emptyApiKeys,
+  normAccount, normApiKeys, normSettings, reconcile, normVpnProfile, emptyApiKeys,
 } from '../core/models'
 import { b64, unb64 } from '../core/backup'
 
@@ -81,7 +81,8 @@ let settingsQueue: Promise<unknown> = Promise.resolve()
 /** Serialized read-modify-write, so concurrent updates never drop each other's changes. */
 export function updateSettings(fn: (s: AppSettings) => AppSettings): Promise<AppSettings> {
   const run = settingsQueue.then(async () => {
-    const next = fn(await loadSettings())
+    const before = await loadSettings()
+    const next = reconcile(before, fn(before))
     await chrome.storage.local.set({ settings: next })
     return next
   })

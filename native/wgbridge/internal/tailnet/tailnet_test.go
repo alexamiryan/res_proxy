@@ -27,7 +27,9 @@ import (
 	"tailscale.com/types/views"
 )
 
-func startControl(t *testing.T) string {
+func startControl(t *testing.T) string { return startControlServer(t).HTTPTestServer.URL }
+
+func startControlServer(t *testing.T) *testcontrol.Server {
 	netns.SetEnabled(false)
 	t.Cleanup(func() { netns.SetEnabled(true) })
 	derpMap := integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1")
@@ -40,7 +42,7 @@ func startControl(t *testing.T) string {
 	control.HTTPTestServer = httptest.NewUnstartedServer(control)
 	control.HTTPTestServer.Start()
 	t.Cleanup(control.HTTPTestServer.Close)
-	return control.HTTPTestServer.URL
+	return control
 }
 
 func startNode(t *testing.T, controlURL, name string, cfg Config) *Node {

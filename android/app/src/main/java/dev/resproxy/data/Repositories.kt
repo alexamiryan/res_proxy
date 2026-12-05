@@ -78,7 +78,7 @@ class AccountRepository(private val store: DataStore<Preferences>, private val s
 
 class SettingsRepository(private val store: DataStore<Preferences>, private val secrets: SecretStore) {
 
-    val settings: Flow<AppSettings> = store.data.map { prefs -> upgrade(decode(prefs)) }
+    val settings: Flow<AppSettings> = store.data.map { prefs -> upgrade(decode(prefs)).normalizeChains() }
 
     val apiKeys: Flow<ApiKeys> = store.data.map { prefs ->
         prefs[KEYS]?.let {
@@ -91,7 +91,8 @@ class SettingsRepository(private val store: DataStore<Preferences>, private val 
 
     suspend fun update(block: (AppSettings) -> AppSettings) {
         store.edit { prefs ->
-            prefs[SETTINGS] = json.encodeToString(AppSettings.serializer(), block(upgrade(decode(prefs))))
+            val before = upgrade(decode(prefs)).normalizeChains()
+            prefs[SETTINGS] = json.encodeToString(AppSettings.serializer(), block(before).reconcile(before))
         }
     }
 
@@ -124,6 +125,8 @@ class SettingsRepository(private val store: DataStore<Preferences>, private val 
         if (u.schema < 2) u = u.copy(killSwitch = true, autoConnect = true, autoRotate = true, rotateThreshold = Verdict.SUSPICIOUS, maxRotations = 10)
         // The old 24 h default becomes the maximum; a lifetime the user picked themselves is kept.
         if (u.schema < 3 && u.connection.lifetimeMinutes == 1440) u = u.copy(connection = u.connection.copy(lifetimeMinutes = MAX_LIFETIME_MINUTES))
+        // 3 → 4: one chain from the legacy fields (normalizeChains builds it from an empty list).
+        if (u.schema < 4) u = u.copy(chains = emptyList())
         return u.copy(schema = AppSettings.SCHEMA)
     }
 

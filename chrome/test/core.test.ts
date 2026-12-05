@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { open, seal, normPayload, WrongPassphraseError, looksLikeBackup } from '../src/core/backup'
 import { buildEndpoint, parseProxyLine, type Profile } from '../src/core/presets'
-import { defaultSettings, emptyAccount, normSettings, restoreSession, withSession, sessionKey, MAX_LIFETIME_MINUTES } from '../src/core/models'
+import { defaultSettings, emptyAccount, normSettings, restoreSession, withSession, sessionKey, MAX_LIFETIME_MINUTES, reconcile, activeChainOf } from '../src/core/models'
 import { aggregate, interpretDnsbl, Parsers, dnsblName, parseEcho, isDeadExitStatus } from '../src/core/reputation'
 import { parseWireGuard, parseRelays, pickRelay, relayLabel, wgQuick, parseDevices } from '../src/core/vpn'
 import { buildPac, evalPac, normalizeSite } from '../src/core/pac'
@@ -77,8 +77,40 @@ describe('settings', () => {
     const s = normSettings({ schema: 1, killSwitch: false, connection: { lifetimeMinutes: 1440 } })
     expect(s.killSwitch).toBe(true)
     expect(s.connection.lifetimeMinutes).toBe(MAX_LIFETIME_MINUTES)
-    expect(s.schema).toBe(3)
+    expect(s.schema).toBe(4)
     expect(normSettings({ schema: 3, connection: { lifetimeMinutes: 1440 } }).connection.lifetimeMinutes).toBe(1440)
+  })
+
+  it('builds one chain from the legacy fields (schema < 4)', () => {
+    const s = normSettings({ schema: 3, provider: 'GEONODE', location: { country: 'fr' }, chainEnabled: true, vpnExit: 'mullvad:se' })
+    expect(s.activeChain).toBe('main')
+    expect(s.chains).toHaveLength(1)
+    expect(s.chains[0].hops.map((h) => h.kind)).toEqual(['VPN', 'PROXY'])
+    expect(s.chains[0].hops[1].provider).toBe('GEONODE')
+    expect(normSettings({ schema: 3, chainEnabled: false, vpnExit: 'mullvad:se' }).chains[0].hops.map((h) => h.kind)).toEqual(['PROXY'])
+    expect(defaultSettings().chains[0].hops.map((h) => h.kind)).toEqual(['PROXY'])
+  })
+
+  it('validates hops and mirrors the active chain', () => {
+    const s = normSettings({ schema: 4, activeChain: 'zzz', chains: [
+      { id: 'a', name: 'A', hops: [{ kind: 'PROXY' }, { kind: 'VPN' }] },
+      { id: 'b', hops: [{ kind: 'WARP' }, { kind: 'EXIT', exitNode: 'n1' }, { kind: 'EXIT' }, { kind: 'VPN', vpn: 'wg:x' }] }] })
+    expect(s.chains[0].hops.map((h) => h.kind)).toEqual(['PROXY'])
+    expect(s.chains[1].hops.map((h) => h.kind)).toEqual(['EXIT', 'VPN'])
+    expect(s.activeChain).toBe('a')
+    const b = reconcile(s, { ...s, activeChain: 'b' })
+    expect(b.chainEnabled).toBe(true)
+    expect(b.vpnExit).toBe('wg:x')
+  })
+
+  it('legacy edits update the active chain', () => {
+    const s = defaultSettings()
+    const a = reconcile(s, { ...s, chainEnabled: true, vpnExit: 'mullvad:se' })
+    expect(activeChainOf(a).hops.map((h) => h.kind)).toEqual(['VPN', 'PROXY'])
+    const b = reconcile(a, { ...a, location: { ...a.location, country: 'us' } })
+    expect(activeChainOf(b).hops[1].location.country).toBe('us')
+    const c = reconcile(b, { ...b, chainEnabled: false })
+    expect(activeChainOf(c).hops.map((h) => h.kind)).toEqual(['PROXY'])
   })
 
   it('keeps Android\'s tailnet settings with defaults', () => {
