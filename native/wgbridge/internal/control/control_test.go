@@ -187,3 +187,58 @@ func TestFreshnessCapacityAndRestartIdentity(t *testing.T) {
 		t.Fatal("unbounded command queue")
 	}
 }
+
+func TestLocations(t *testing.T) {
+	clientCert := certificate(t)
+	parsed, _ := x509.ParseCertificate(clientCert.Certificate[0])
+	path := filepath.Join(t.TempDir(), "clients.json")
+	policy(t, path, clientCert, "read")
+	b := New(path)
+	get := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", path, nil)
+		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{parsed}}
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, r)
+		return w
+	}
+	if w := get("/v1/locations"); w.Code != 503 || !strings.Contains(w.Body.String(), "locations_unavailable") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	b.SetLocations(`{"provider":"IPROYAL","source":"LIVE","fetchedAt":1796487404251,"countries":[` +
+		`{"code":"ae","name":"United Arab Emirates","states":[{"code":"dubai","name":"Dubai","cities":[{"code":"dubai","name":"Dubai"}]}],"cities":[{"code":"dubai","name":"Dubai"}]},` +
+		`{"code":"am","name":"Armenia","cities":[{"code":"yerevan","name":"Yerevan"}]}]}`)
+	// The country list carries no states or cities; a read-only client may read it.
+	w := get("/v1/locations")
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var list struct {
+		Provider  string
+		Source    string
+		FetchedAt int64
+		Countries []Place
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil || list.Provider != "IPROYAL" || list.Source != "LIVE" || list.FetchedAt != 1796487404251 {
+		t.Fatal(err, w.Body.String())
+	}
+	if len(list.Countries) != 2 || list.Countries[0].Code != "ae" || list.Countries[0].States != nil || list.Countries[0].Cities != nil {
+		t.Fatal(w.Body.String())
+	}
+	w = get("/v1/locations/ae")
+	var one struct{ Country Place }
+	if err := json.Unmarshal(w.Body.Bytes(), &one); w.Code != 200 || err != nil || one.Country.Name != "United Arab Emirates" || len(one.Country.States) != 1 || one.Country.States[0].Cities[0].Code != "dubai" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := get("/v1/locations/zz"); w.Code != 404 {
+		t.Fatal(w.Code)
+	}
+	// Bad JSON keeps the last good catalog; an empty list clears it.
+	b.SetLocations("{")
+	if w := get("/v1/locations"); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	b.SetLocations(`{"provider":"IPROYAL","countries":[]}`)
+	if w := get("/v1/locations"); w.Code != 503 {
+		t.Fatal(w.Code)
+	}
+}

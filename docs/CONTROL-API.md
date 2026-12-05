@@ -96,6 +96,8 @@ Responses are JSON and `Cache-Control: no-store`. Do not log private keys or TLS
 | POST `/v1/location` | `{"country":"us","state":"","city":""}` | Replace target location; omitted fields become empty |
 | POST `/v1/vpn` | `{"exit":"wg:PROFILE_ID"}` | Select existing VPN; also `mullvad:CODE`, or empty string for no chain |
 | GET `/v1/operations/ID` | none | Dispatch receipt belonging to this client certificate |
+| GET `/v1/locations` | none | The active provider's location catalog: countries only (`code`, `name`), with `provider`, `source` (`BUILT_IN`, `CACHED`, `LIVE`, `NONE`) and `fetchedAt` |
+| GET `/v1/locations/CC` | none | One country of that catalog (`CC` = its two-letter code) with its `states` (each with `cities`) and `cities`; 404 `unknown_country` |
 
 POST requires exact `Content-Type: application/json` and an `Idempotency-Key` header:
 16–80 ASCII letters/digits/hyphens (UUID recommended). Bodies have a 2048-byte limit;
@@ -192,3 +194,13 @@ fallback refusal, and a real tsnet peer-to-peer HTTPS status request using testc
 Device acceptance still requires testing status/connect/disconnect/rotate on a paired
 phone, including Wi-Fi changes, screen-off and proxy-down behavior. Do not assume the
 app's background behavior has been verified just because host integration tests pass.
+
+### Location catalog
+
+The app publishes the catalog of the active provider (the same list its location pickers show: IPRoyal's
+`resi-api /v1/access/countries` or Geonode's targeting options, cached on the device) to the RPC whenever it
+changes, and again after the node restarts; a listener that starts later gets the last one. Both routes need a
+paired `read` or `control` client and answer 503 `locations_unavailable` until a catalog arrives. The country list
+is small; a country with its states and cities is fetched one at a time, so no answer carries the whole catalog
+(about 900 KB for IPRoyal). Codes are what `POST /v1/location` takes. The catalog holds public provider data only:
+no account, credential or session.

@@ -104,6 +104,9 @@ func (n *Node) startControl() error {
 	server := &http.Server{Handler: bridge, TLSConfig: bridge.TLS(cert), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 8192}
 	n.controlListener = ln
 	n.control = bridge
+	if n.controlLocations != "" {
+		bridge.SetLocations(n.controlLocations)
+	}
 	n.controlServer = server
 	go server.Serve(tls.NewListener(netutil.LimitListener(ln, 32), server.TLSConfig))
 	return nil

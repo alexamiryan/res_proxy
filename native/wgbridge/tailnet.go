@@ -193,6 +193,13 @@ func Java_dev_resproxy_net_Tailnet_nativeControlExchange(env *C.JNIEnv, cls C.jc
 	return jStr(env, n.ControlExchange(goStr(env, snapshot), goStr(env, id), goStr(env, result)))
 }
 
+//export Java_dev_resproxy_net_Tailnet_nativeControlLocations
+func Java_dev_resproxy_net_Tailnet_nativeControlLocations(env *C.JNIEnv, cls C.jclass, catalog C.jstring) {
+	if n := node(); n != nil {
+		n.ControlLocations(goStr(env, catalog))
+	}
+}
+
 //export Java_dev_resproxy_net_Tailnet_nativeSetControlEnabled
 func Java_dev_resproxy_net_Tailnet_nativeSetControlEnabled(env *C.JNIEnv, cls C.jclass, enabled C.jboolean) {
 	if n := node(); n != nil {

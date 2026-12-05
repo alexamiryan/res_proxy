@@ -192,6 +192,13 @@ object Tailnet : TailnetRoute {
 
     @JvmStatic private external fun nativeControlExchange(snapshot: String, id: String, result: String): String
 
+    /** The active provider's location catalog for the RPC's read-only `/v1/locations` (public data, no account details). */
+    fun controlLocations(catalog: String) {
+        if (available && running) nativeControlLocations(catalog)
+    }
+
+    @JvmStatic private external fun nativeControlLocations(catalog: String)
+
     const val SOCKS_USER = "tailnet"
     /** DNS server of the tailnet-only VPN (Tailscale's own, inside 100.64/10): answered by [TailnetDns]. */
     const val DNS = "100.100.100.100"

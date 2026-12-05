@@ -99,6 +99,8 @@ type Status struct {
 type Node struct {
 	controlMu       sync.Mutex
 	control         *control.Bridge
+	// The location catalog the app published last; a listener that starts later gets it too (ControlLocations).
+	controlLocations string
 	controlListener net.Listener
 	controlServer   *http.Server
 	cfg             Config
@@ -622,6 +624,16 @@ func pipe(a, b net.Conn) {
 func closeWrite(c net.Conn) {
 	if cw, ok := c.(interface{ CloseWrite() error }); ok {
 		cw.CloseWrite()
+	}
+}
+
+// ControlLocations publishes the active provider's location catalog to the RPC listener, now or when it starts.
+func (n *Node) ControlLocations(catalog string) {
+	n.controlMu.Lock()
+	defer n.controlMu.Unlock()
+	n.controlLocations = catalog
+	if n.control != nil {
+		n.control.SetLocations(catalog)
 	}
 }
 

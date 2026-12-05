@@ -37,6 +37,22 @@ type Operation struct {
 	CreatedAt      int64           `json:"createdAt"`
 	Owner          string          `json:"-"`
 }
+// Place is one entry of the provider's location catalog: a country, a state or a city, with the code the location command takes.
+type Place struct {
+	Code   string  `json:"code"`
+	Name   string  `json:"name"`
+	States []Place `json:"states,omitempty"`
+	Cities []Place `json:"cities,omitempty"`
+}
+
+// Locations is the catalog of the active provider as the app last published it (SetLocations).
+type Locations struct {
+	Provider  string  `json:"provider"`
+	Source    string  `json:"source"`
+	FetchedAt int64   `json:"fetchedAt"`
+	Countries []Place `json:"countries"`
+}
+
 type Bridge struct {
 	mu         sync.Mutex
 	policyPath string
@@ -45,6 +61,7 @@ type Bridge struct {
 	updated    time.Time
 	operations map[string]*Operation
 	queue      []string
+	locations  *Locations
 }
 
 func New(policyPath string) *Bridge {
@@ -121,6 +138,33 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(w, 200, b.snapshot)
+		return
+	}
+	// The location catalog: the countries alone, or one country with its states and cities, so no answer carries the whole list.
+	if r.Method == "GET" && (r.URL.Path == "/v1/locations" || strings.HasPrefix(r.URL.Path, "/v1/locations/")) {
+		if b.locations == nil {
+			fail(w, 503, "locations_unavailable")
+			return
+		}
+		meta := map[string]any{"provider": b.locations.Provider, "source": b.locations.Source, "fetchedAt": b.locations.FetchedAt}
+		if r.URL.Path == "/v1/locations" {
+			countries := make([]Place, 0, len(b.locations.Countries))
+			for _, c := range b.locations.Countries {
+				countries = append(countries, Place{Code: c.Code, Name: c.Name})
+			}
+			meta["countries"] = countries
+			reply(w, 200, meta)
+			return
+		}
+		code := strings.TrimPrefix(r.URL.Path, "/v1/locations/")
+		for _, c := range b.locations.Countries {
+			if c.Code == code {
+				meta["country"] = c
+				reply(w, 200, meta)
+				return
+			}
+		}
+		fail(w, 404, "unknown_country")
 		return
 	}
 	if r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/v1/operations/") {
@@ -226,6 +270,21 @@ func (b *Bridge) Update(snapshot string, id, result string) {
 		}
 	}
 }
+// SetLocations publishes the active provider's location catalog. Invalid JSON keeps the last good catalog; an empty country list clears it.
+func (b *Bridge) SetLocations(catalog string) {
+	var l Locations
+	if json.Unmarshal([]byte(catalog), &l) != nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(l.Countries) == 0 {
+		b.locations = nil
+		return
+	}
+	b.locations = &l
+}
+
 func (b *Bridge) Next() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()

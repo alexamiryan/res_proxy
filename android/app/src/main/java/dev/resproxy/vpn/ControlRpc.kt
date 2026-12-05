@@ -12,6 +12,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import dev.resproxy.data.Provider
+import dev.resproxy.provider.LocationCatalog
+import dev.resproxy.provider.Place
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.*
 
 /** In-process bridge: no exported Android component and no local management socket. */
@@ -23,8 +27,11 @@ internal class ControlRpc(private val context: Context) {
         c.ready.await()
         var acknowledged = ""
         var result = ""
+        // The location catalog last handed to the node: published again when it changes or a new node runs.
+        var publishedLocations = ""
         while (currentCoroutineContext().isActive) {
             try {
+                if (!Tailnet.running) publishedLocations = ""
                 val enabled = c.tailnetSecrets.rpcEnabled.first()
                 Tailnet.setControlEnabled(enabled)
                 if (!enabled) { acknowledged = ""; result = "" }
@@ -57,6 +64,12 @@ internal class ControlRpc(private val context: Context) {
                         })
                         put("tailnetState", c.tailnet.ui.value.status?.state ?: "Starting")
                     }.toString()
+                    val catalog = runCatching { c.locations(s.provider).catalog.value }.getOrNull()
+                    val locationsKey = catalog?.let { "${s.provider.name}:${it.source}:${it.fetchedAt}:${it.countries.size}" } ?: "${s.provider.name}:none"
+                    if (locationsKey != publishedLocations) {
+                        Tailnet.controlLocations(locationsJson(s.provider, catalog))
+                        publishedLocations = locationsKey
+                    }
                     val next = Tailnet.controlExchange(snapshot, acknowledged, result)
                     acknowledged = ""; result = ""
                     if (next.isNotEmpty()) {
@@ -76,6 +89,14 @@ internal class ControlRpc(private val context: Context) {
             delay(250)
         }
     }
+
+    /** The catalog as `/v1/locations` serves it: codes and names only (public provider data, no account or credential). */
+    private fun locationsJson(provider: Provider, catalog: LocationCatalog?): String = buildJsonObject {
+        put("provider", provider.name)
+        put("source", catalog?.source?.name ?: "NONE")
+        put("fetchedAt", catalog?.fetchedAt ?: 0L)
+        put("countries", json.encodeToJsonElement(ListSerializer(Place.serializer()), catalog?.countries.orEmpty()))
+    }.toString()
 
     private suspend fun execute(command: String, body: JsonObject): String {
         val c = context.container

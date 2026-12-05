@@ -583,7 +583,9 @@ reminder to review this file. If nothing here needs to change, the commit can go
   `files/tailnet/control-server.pem`. Private TLS identity: `files/tailnet/control/state.enc`, encrypted under
   the existing Keystore-backed tailnet key. None of these travels in exported backups.
 - `vpn/ControlRpc.kt` runs alongside the node controller and publishes an allowlisted snapshot/dispatches
-  commands via JNI polling. Never serialize whole settings, profiles, accounts or raw errors to RPC.
+  commands via JNI polling. It also publishes the active provider's location catalog (`Tailnet.controlLocations`, only
+  when it changes or a new node runs); the node keeps the last one for a listener that starts later, and the bridge
+  serves it read-only as `GET /v1/locations` (countries) and `/v1/locations/CC` (one country). Never serialize whole settings, profiles, accounts or raw errors to RPC.
   Proxy disconnect preserves tailnet management; no remote tailnet disable or backup import endpoint.
 - Roles are read/control. Check pins on TLS, every request and queued dispatch. Bounded receipts are volatile:
   ten-minute deduplication, 30-second queued expiry, new instanceId on listener restart. `dispatched` means
