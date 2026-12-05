@@ -15,6 +15,8 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
     /// Unix ms; 0 = never / unknown.
     public var keyExpiry: Int64 = 0
     public var peers: [TailnetPeer] = []
+    /// Accepted subnet routes of all devices (CIDRs, sorted), empty unless routes are accepted.
+    public var routes: [String] = []
     public var error = ""
     public var inboundConns: Int64 = 0
     public var outboundConns: Int64 = 0
@@ -30,6 +32,7 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
         magicDnsSuffix = c.v("magicDnsSuffix", "")
         keyExpiry = c.v("keyExpiry", Int64(0))
         peers = c.v("peers", [TailnetPeer]())
+        routes = c.v("routes", [String]())
         error = c.v("error", "")
         inboundConns = c.v("inboundConns", Int64(0))
         outboundConns = c.v("outboundConns", Int64(0))
@@ -48,9 +51,13 @@ public struct TailnetPeer: Codable, Equatable, Sendable, Identifiable {
     public var ips: [String] = []
     public var online = false
     public var os = ""
+    /// Subnets this device routes for us (accepted routes only).
+    public var routes: [String] = []
 
-    public init(hostname: String = "", dnsName: String = "", ips: [String] = [], online: Bool = false, os: String = "") {
+    public init(hostname: String = "", dnsName: String = "", ips: [String] = [], online: Bool = false, os: String = "",
+                routes: [String] = []) {
         self.hostname = hostname; self.dnsName = dnsName; self.ips = ips; self.online = online; self.os = os
+        self.routes = routes
     }
 
     public init(from decoder: Decoder) throws {
@@ -60,6 +67,7 @@ public struct TailnetPeer: Codable, Equatable, Sendable, Identifiable {
         ips = c.v("ips", [String]())
         online = c.v("online", false)
         os = c.v("os", "")
+        routes = c.v("routes", [String]())
     }
 
     public var id: String { dnsName.isEmpty ? hostname : dnsName }
@@ -162,6 +170,77 @@ public enum Tailnet {
         // ::ffff:a.b.c.d is IPv4.
         if mapped.prefix(10).allSatisfy({ $0 == 0 }) && mapped[10] == 0xff && mapped[11] == 0xff { return nil }
         return mapped
+    }
+}
+
+// MARK: CIDR arithmetic (subnet routes in the tunnel's routes)
+
+/// An IPv4 or IPv6 prefix.
+public struct Cidr: Equatable, CustomStringConvertible, Sendable {
+    public let bytes: [UInt8]
+    public let bits: Int
+
+    public init?(_ s: String) {
+        let parts = s.split(separator: "/", maxSplits: 1).map(String.init)
+        let addr: [UInt8]
+        if let v4 = Tailnet.IPv4(parts[0]) { addr = [v4.0, v4.1, v4.2, v4.3] }
+        else if let v6 = Tailnet.IPv6(parts[0]) { addr = v6 }
+        else { return nil }
+        let max = addr.count * 8
+        let bits = parts.count == 2 ? Int(parts[1]) : max
+        guard let bits, bits >= 0, bits <= max else { return nil }
+        self.init(bytes: addr, bits: bits)
+    }
+
+    init(bytes: [UInt8], bits: Int) {
+        // Masked: host bits cleared.
+        var b = bytes
+        for i in 0..<b.count {
+            let keep = max(0, min(8, bits - i * 8))
+            b[i] &= keep == 0 ? 0 : UInt8(truncatingIfNeeded: 0xff << (8 - keep))
+        }
+        self.bytes = b
+        self.bits = bits
+    }
+
+    public var isV4: Bool { bytes.count == 4 }
+    public var address: String {
+        if isV4 { return bytes.map(String.init).joined(separator: ".") }
+        var a = in6_addr()
+        withUnsafeMutableBytes(of: &a) { $0.copyBytes(from: bytes) }
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        inet_ntop(AF_INET6, &a, &buf, socklen_t(buf.count))
+        return String(cString: buf)
+    }
+    /// IPv4 netmask (a.b.c.d).
+    public var netmask: String {
+        Cidr(bytes: [255, 255, 255, 255], bits: bits).bytes.map(String.init).joined(separator: ".")
+    }
+    public var description: String { "\(address)/\(bits)" }
+
+    /// Whether `other` lies inside this prefix.
+    public func contains(_ other: Cidr) -> Bool {
+        other.bytes.count == bytes.count && other.bits >= bits && Cidr(bytes: other.bytes, bits: bits).bytes == bytes
+    }
+    public func overlaps(_ other: Cidr) -> Bool { contains(other) || other.contains(self) }
+
+    /// This prefix minus `holes`: the fewest prefixes covering the rest.
+    public func subtracting(_ holes: [Cidr]) -> [Cidr] {
+        let hs = holes.filter { $0.bytes.count == bytes.count && overlaps($0) }
+        if hs.isEmpty { return [self] }
+        if hs.contains(where: { $0.contains(self) }) { return [] }
+        var hi = bytes
+        hi[bits / 8] |= UInt8(0x80 >> (bits % 8))
+        return Cidr(bytes: bytes, bits: bits + 1).subtracting(hs) + Cidr(bytes: hi, bits: bits + 1).subtracting(hs)
+    }
+}
+
+extension Tailnet {
+    /// The tunnel's LAN-bypass exclusions with accepted subnet routes carved out, so those subnets go into the tunnel
+    /// (and to the tailnet) instead of the local network.
+    public static func excluding(_ lan: [String], routes: [String]) -> [Cidr] {
+        let holes = routes.compactMap(Cidr.init)
+        return lan.compactMap(Cidr.init).flatMap { $0.subtracting(holes) }
     }
 }
 

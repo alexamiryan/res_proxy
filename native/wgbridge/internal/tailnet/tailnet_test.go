@@ -24,6 +24,7 @@ import (
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/views"
 )
 
 func startControl(t *testing.T) string {
@@ -161,6 +162,20 @@ func TestTwoNodes(t *testing.T) {
 			t.Errorf("dial %s through the tailnet front succeeded", target)
 		}
 	}
+	// An address in an accepted subnet route that no peer actually routes (stale or not applied yet) is refused,
+	// never handed to tsnet's OS-dial fallback (that would go past the proxy).
+	a.mu.Lock()
+	a.routes = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	a.mu.Unlock()
+	if !a.IsTailnetHost("192.0.2.1") {
+		t.Error("routed IP not a tailnet host")
+	}
+	if c, err := a.Dial(context.Background(), "192.0.2.1", 80); err == nil {
+		c.Close()
+		t.Error("dial to a route no peer serves succeeded")
+	} else if !strings.Contains(err.Error(), "no device routes") {
+		t.Errorf("dial to unserved route: %v", err)
+	}
 	// Wrong password.
 	bad, _ := proxy.SOCKS5("tcp", "127.0.0.1:"+strconv.Itoa(socksPort), &proxy.Auth{User: SocksUser, Password: "x"}, proxy.Direct)
 	if c, err := bad.Dial("tcp", net.JoinHostPort("beta", strconv.Itoa(port))); err == nil {
@@ -288,5 +303,59 @@ func TestInTailnetRange(t *testing.T) {
 		if got := InTailnetRange(netip.MustParseAddr(s)); got != want {
 			t.Errorf("%s: %v", s, got)
 		}
+	}
+}
+
+func TestSubnetRoutes(t *testing.T) {
+	a, p := netip.MustParseAddr, netip.MustParsePrefix
+	routes := func(ps ...string) *views.Slice[netip.Prefix] {
+		var out []netip.Prefix
+		for _, s := range ps {
+			out = append(out, p(s))
+		}
+		v := views.SliceOf(out)
+		return &v
+	}
+	st := &ipnstate.Status{
+		BackendState: "Running",
+		TailscaleIPs: []netip.Addr{a("100.64.0.2")},
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			key.NewNode().Public(): {DNSName: "router.tail1.ts.net.", TailscaleIPs: []netip.Addr{a("100.64.0.3")},
+				PrimaryRoutes: routes("192.168.1.0/24", "0.0.0.0/0", "::/0", "198.19.0.0/16", "100.64.0.0/24", "10.1.2.3/16")},
+			key.NewNode().Public(): {DNSName: "other.tail1.ts.net.", TailscaleIPs: []netip.Addr{a("100.64.0.4")},
+				PrimaryRoutes: routes("192.168.1.0/24", "fd00:1::/64")},
+		},
+	}
+	n := &Node{acceptRoutes: true}
+	n.apply(st)
+	s := n.Status()
+	if got := strings.Join(s.Routes, " "); got != "10.1.0.0/16 192.168.1.0/24 fd00:1::/64" {
+		t.Errorf("routes = %q", got)
+	}
+	for _, pe := range s.Peers {
+		if pe.DNSName == "router.tail1.ts.net" && strings.Join(pe.Routes, " ") != "192.168.1.0/24 10.1.0.0/16" {
+			t.Errorf("router routes = %v", pe.Routes)
+		}
+	}
+	for host, want := range map[string]bool{
+		"192.168.1.2": true, "::ffff:192.168.1.2": true, "10.1.200.1": true, "fd00:1::5": true,
+		"192.168.2.1": false, "8.8.8.8": false, "198.19.0.5": false, "10.2.0.1": false,
+	} {
+		if got := n.IsTailnetHost(host); got != want {
+			t.Errorf("IsTailnetHost(%q) = %v, want %v", host, got, want)
+		}
+		if _, ok := n.resolve(host); ok != want {
+			t.Errorf("resolve(%q) = %v, want %v", host, ok, want)
+		}
+	}
+	// Not accepted: no routes, and their addresses aren't the tailnet's.
+	off := &Node{}
+	off.apply(st)
+	if len(off.Status().Routes) != 0 || off.IsTailnetHost("192.168.1.2") {
+		t.Errorf("routes used while not accepted: %v", off.Status().Routes)
+	}
+	b, _ := json.Marshal(off.Status())
+	if strings.Contains(string(b), "null") {
+		t.Fatalf("null in %s", b)
 	}
 }

@@ -139,6 +139,7 @@ private struct TailnetJoined: View {
             }
             devices(st)
         }
+        routesSection
         TailnetAdvanced(joined: true)
         Section {
             Button("Remove this iPhone from the tailnet", role: .destructive) { confirmRemove = true }.disabled(busy)
@@ -178,6 +179,24 @@ private struct TailnetJoined: View {
         return st.error.isEmpty ? nil : st.error
     }
 
+    /// Subnet routes other devices advertise (e.g. a home network behind a subnet router).
+    @ViewBuilder private var routesSection: some View {
+        let routes = model.tailnet.status?.routes ?? []
+        Section {
+            Toggle("Use subnet routes", isOn: Binding(get: { model.settings.tailnet.acceptRoutes },
+                                                       set: { v in model.updateSettings { $0.tailnet.acceptRoutes = v } }))
+                .tint(Brand.green)
+        } footer: {
+            if !model.settings.tailnet.acceptRoutes {
+                Text("Networks other devices share (like your home network behind a subnet router) aren't used.")
+            } else if routes.isEmpty {
+                Text("Reach networks other devices share, like your home network behind a subnet router. None are shared right now (approve them in the Tailscale admin console).")
+            } else {
+                Text("Reached through the tailnet, with the proxy on or off: \(routes.joined(separator: ", ")).")
+            }
+        }
+    }
+
     @ViewBuilder private func devices(_ st: TailnetStatus) -> some View {
         let online = st.peers.filter(\.online)
         let offline = st.peers.filter { !$0.online }
@@ -205,6 +224,9 @@ private struct TailnetJoined: View {
                 Text(verbatim: p.shortName)
                 Text(verbatim: [p.ipv4 ?? "", p.os].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.footnote).foregroundStyle(.secondary)
+                if !p.routes.isEmpty {
+                    Text(verbatim: "Routes " + p.routes.joined(separator: ", ")).font(.footnote).foregroundStyle(.secondary)
+                }
             }
         }
         .contextMenu {

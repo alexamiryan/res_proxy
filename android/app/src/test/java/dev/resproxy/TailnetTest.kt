@@ -250,9 +250,10 @@ class TailnetTest {
         assertEquals(TailnetSettings(), old.tailnet)
         assertFalse(old.tailnet.enabled)
         assertTrue(old.tailnet.acceptInbound)
-        val s = AppSettings(tailnet = TailnetSettings(enabled = true, hostname = "phone", controlUrl = "https://hs.example", acceptInbound = false, loopbackPorts = setOf(8022)))
+        assertTrue(old.tailnet.acceptRoutes)
+        val s = AppSettings(tailnet = TailnetSettings(enabled = true, hostname = "phone", controlUrl = "https://hs.example", acceptInbound = false, loopbackPorts = setOf(8022), acceptRoutes = false))
         val text = json.encodeToString(AppSettings.serializer(), s)
-        assertTrue(text.contains("\"tailnet\":{\"enabled\":true,\"hostname\":\"phone\",\"controlUrl\":\"https://hs.example\",\"acceptInbound\":false,\"loopbackPorts\":[8022]}"))
+        assertTrue(text.contains("\"tailnet\":{\"enabled\":true,\"hostname\":\"phone\",\"controlUrl\":\"https://hs.example\",\"acceptInbound\":false,\"loopbackPorts\":[8022],\"acceptRoutes\":false}"))
         assertEquals(s, json.decodeFromString(AppSettings.serializer(), text))
     }
 }

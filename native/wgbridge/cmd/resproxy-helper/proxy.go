@@ -24,8 +24,8 @@ type state struct {
 	token    string
 	upstream endpoint
 	wg       *wgTunnel
-	socks    *socksServer // iOS: the relay hev talks to
-	gate     *gate        // iOS: closed until the exit IP passed the check; the Chrome helper keeps it open
+	socks    *socksServer  // iOS: the relay hev talks to
+	gate     *gate         // iOS: closed until the exit IP passed the check; the Chrome helper keeps it open
 	tailnet  tailnetRouter // iOS: asked first for every SOCKS connection; nil = no tailnet
 	ts       tailnetConns
 
@@ -381,7 +381,9 @@ func (s *state) forward(c net.Conn, req *http.Request) {
 	io.Copy(&countWriter{w: c, n: &s.down}, up)
 }
 
-func (s *state) pipe(c net.Conn, br *bufio.Reader, up net.Conn) { pipeCounted(c, br, up, &s.up, &s.down) }
+func (s *state) pipe(c net.Conn, br *bufio.Reader, up net.Conn) {
+	pipeCounted(c, br, up, &s.up, &s.down)
+}
 
 // pipeCounted copies both ways, counting the client's upload in upN and its download in downN as the bytes flow
 // (tunnels stay open for minutes), not when they close.

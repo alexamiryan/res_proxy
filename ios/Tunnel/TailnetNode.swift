@@ -17,7 +17,9 @@ final class TailnetNode {
     var onChange: (() -> Void)?
 
     /// What the node is (re)started from: a change restarts it.
-    private struct Spec: Equatable { var enabled: Bool; var hostname: String; var controlUrl: String; var authKey: String }
+    private struct Spec: Equatable {
+        var enabled: Bool; var hostname: String; var controlUrl: String; var authKey: String; var acceptRoutes = true
+    }
     private var spec: Spec?
     private var debounce: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
@@ -66,7 +68,8 @@ final class TailnetNode {
     private func currentSpec() -> Spec {
         let t = store.settings().tailnet
         return Spec(enabled: t.enabled, hostname: Tailnet.hostname(t.hostname, model: UIDevice.current.model),
-                    controlUrl: t.controlUrl.trimmingCharacters(in: .whitespaces), authKey: store.tailnetAuthKey())
+                    controlUrl: t.controlUrl.trimmingCharacters(in: .whitespaces), authKey: store.tailnetAuthKey(),
+                    acceptRoutes: t.acceptRoutes)
     }
 
     private func apply(_ next: Spec) async {
@@ -96,7 +99,7 @@ final class TailnetNode {
             do {
                 _ = try await Bridge.call("tailnetStart", [
                     "dir": store.tailnetDir.path, "hostname": next.hostname, "authKey": next.authKey,
-                    "controlUrl": next.controlUrl, "stateKey": store.tailnetStateKey(),
+                    "controlUrl": next.controlUrl, "stateKey": store.tailnetStateKey(), "acceptRoutes": next.acceptRoutes,
                 ])
                 info.running = true
                 log.info("tailnet: started as \(next.hostname) (\(next.controlUrl.isEmpty ? "Tailscale" : next.controlUrl))")
@@ -196,7 +199,10 @@ final class TailnetNode {
         }
         if st != before { publish() }
         // DNS of the tailnet-only tunnel follows the suffix and device names.
-        if before?.running != st.running || Tailnet.matchDomains(before) != Tailnet.matchDomains(st) { onChange?() }
+        if before?.running != st.running || Tailnet.matchDomains(before) != Tailnet.matchDomains(st) || before?.routes != st.routes {
+            if before?.routes != st.routes, !st.routes.isEmpty { log.info("tailnet: subnet routes \(st.routes.joined(separator: ", "))") }
+            onChange?()
+        }
     }
 
     private func publish() { store.saveTailnet(info) }

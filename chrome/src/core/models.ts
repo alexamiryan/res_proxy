@@ -119,13 +119,14 @@ export interface ConnectionSettings {
 
 export interface SavedSession { id: string; createdAt: number; lifetimeMinutes: number }
 
-/** Android's tailnet membership (kept for round trips; the extension doesn't use it). */
+/** Tailnet membership of the Android and iOS apps (kept for round trips; the extension doesn't use it). */
 export interface TailnetSettings {
   enabled: boolean
   hostname: string
   controlUrl: string
   acceptInbound: boolean
   loopbackPorts: number[]
+  acceptRoutes: boolean
 }
 
 export interface AppSettings {
@@ -227,7 +228,7 @@ export const defaultConnection = (): ConnectionSettings => ({
 })
 
 export const defaultTailnet = (): TailnetSettings =>
-  ({ enabled: false, hostname: '', controlUrl: '', acceptInbound: true, loopbackPorts: [] })
+  ({ enabled: false, hostname: '', controlUrl: '', acceptInbound: true, loopbackPorts: [], acceptRoutes: true })
 
 export const defaultSettings = (): AppSettings => ({
   schema: SCHEMA,
@@ -377,6 +378,7 @@ function normTailnet(v: unknown): TailnetSettings {
     controlUrl: str(o.controlUrl),
     acceptInbound: bool(o.acceptInbound, d.acceptInbound),
     loopbackPorts: ports,
+    acceptRoutes: bool(o.acceptRoutes, d.acceptRoutes),
   }
 }
 

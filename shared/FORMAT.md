@@ -112,7 +112,7 @@ mobileproxy.space `MOBILE`; Custom `RESIDENTIAL`.
 | `vpnExit` | string | `wg:<profile id>` or `mullvad:<country \| country-city \| relay hostname>` |
 | `bypassLan` | bool, true | |
 | `sessions` | `{"PROVIDER\|country\|state\|city": {id, createdAt, lifetimeMinutes}}` | sticky session per place; expired one minute early |
-| `tailnet` | `{enabled: false, hostname: "", controlUrl: "", acceptInbound: true, loopbackPorts: []}` | Android only (Chrome and iOS keep it). `hostname` empty = `resproxy-<model>`, `controlUrl` empty = Tailscale, `loopbackPorts` sorted unique 1–65535. The auth key and node key are per install and never in a backup |
+| `tailnet` | `{enabled: false, hostname: "", controlUrl: "", acceptInbound: true, loopbackPorts: [], acceptRoutes: true}` | Android and iOS (Chrome keeps it). `hostname` empty = `resproxy-<model>`, `controlUrl` empty = Tailscale, `loopbackPorts` sorted unique 1–65535 (`acceptInbound` and `loopbackPorts` Android only). `acceptRoutes`: use subnet routes other devices advertise (iOS; Android keeps it, routes stay off there for now). The auth key and node key are per install and never in a backup |
 | `proxyType` | `RESIDENTIAL` \| `ISP` \| `MOBILE`, `RESIDENTIAL` | which product of `provider` is used |
 | `proxyId` | string | selected `StaticProxy.id` for ISP / mobile; gone or empty = first proxy of that type |
 | `keepIp` | `[ProxyType]`, `["ISP"]` | never change the IP on its own (no auto-rotate, no dead-exit switch); New IP / picking another IP asks twice |

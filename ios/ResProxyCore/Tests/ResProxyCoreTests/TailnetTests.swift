@@ -100,4 +100,44 @@ final class TailnetTests: XCTestCase {
         XCTAssertLessThan(FakeIp.cacheSize, 16_382)
         for (net, _) in FakeIp.slices { XCTAssertFalse(Tailnet.inRange(net)) }
     }
+
+    func testCidr() {
+        XCTAssertEqual(Cidr("192.168.1.7/24")?.description, "192.168.1.0/24")
+        XCTAssertEqual(Cidr("192.168.1.0/24")?.netmask, "255.255.255.0")
+        XCTAssertEqual(Cidr("10.1.2.3/12")?.netmask, "255.240.0.0")
+        XCTAssertEqual(Cidr("fd00:1::5/64")?.description, "fd00:1::/64")
+        XCTAssertEqual(Cidr("1.2.3.4")?.bits, 32)
+        XCTAssertNil(Cidr("nas/24"))
+        XCTAssertNil(Cidr("10.0.0.0/33"))
+        XCTAssertTrue(Cidr("192.168.0.0/16")!.contains(Cidr("192.168.1.0/24")!))
+        XCTAssertFalse(Cidr("192.168.1.0/24")!.contains(Cidr("192.168.0.0/16")!))
+        XCTAssertFalse(Cidr("10.0.0.0/8")!.overlaps(Cidr("fd00::/8")!))
+    }
+
+    func testExcludingCarvesRoutes() {
+        let lan = ["10.0.0.0/8", "192.168.0.0/16", "fd00::/8"]
+        XCTAssertEqual(Tailnet.excluding(lan, routes: []).map(\.description), lan)
+        let ex = Tailnet.excluding(lan, routes: ["192.168.1.0/24", "10.0.0.0/8", "fd00:1::/64", "8.8.8.0/24"])
+        let s = ex.map(\.description)
+        XCTAssertFalse(s.contains("10.0.0.0/8"))
+        XCTAssertTrue(ex.filter(\.isV4).allSatisfy { !$0.overlaps(Cidr("192.168.1.0/24")!) && !$0.overlaps(Cidr("10.0.0.0/8")!) })
+        XCTAssertTrue(ex.contains { $0.contains(Cidr("192.168.2.0/24")!) })
+        XCTAssertTrue(ex.contains { $0.contains(Cidr("192.168.0.0/24")!) })
+        XCTAssertEqual(ex.filter(\.isV4).count, 8) // 192.168/16 minus a /24 = 8 prefixes
+        XCTAssertFalse(ex.contains { $0.overlaps(Cidr("fd00:1::/64")!) })
+        XCTAssertTrue(ex.contains { $0.contains(Cidr("fd00:2::/64")!) })
+        // Total size is kept: 2^16 - 2^8 addresses left in 192.168/16.
+        let v4 = ex.filter(\.isV4).map { 1 << (32 - $0.bits) }.reduce(0, +)
+        XCTAssertEqual(v4, (1 << 16) - (1 << 8))
+    }
+
+    func testStatusRoutes() throws {
+        let st = try JSONDecoder().decode(TailnetStatus.self, from: Data(#"{"routes":["192.168.1.0/24"],"peers":[{"dnsName":"pi.t.ts.net","routes":["192.168.1.0/24"]},{"dnsName":"x"}]}"#.utf8))
+        XCTAssertEqual(st.routes, ["192.168.1.0/24"])
+        XCTAssertEqual(st.peers[0].routes, ["192.168.1.0/24"])
+        XCTAssertEqual(st.peers[1].routes, [])
+        XCTAssertTrue(AppSettings().tailnet.acceptRoutes)
+        XCTAssertFalse(try JSONDecoder().decode(TailnetSettings.self, from: Data(#"{"acceptRoutes":false}"#.utf8)).acceptRoutes)
+        XCTAssertTrue(try JSONDecoder().decode(TailnetSettings.self, from: Data("{}".utf8)).acceptRoutes)
+    }
 }

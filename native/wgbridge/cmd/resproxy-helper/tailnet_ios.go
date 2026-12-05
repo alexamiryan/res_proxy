@@ -101,11 +101,12 @@ func init() {
 
 	extraCmds["tailnetStart"] = func(st *state, req request) (map[string]any, error) {
 		var a struct {
-			Dir        string `json:"dir"`
-			Hostname   string `json:"hostname"`
-			AuthKey    string `json:"authKey"`
-			ControlURL string `json:"controlUrl"`
-			StateKey   string `json:"stateKey"`
+			Dir          string `json:"dir"`
+			Hostname     string `json:"hostname"`
+			AuthKey      string `json:"authKey"`
+			ControlURL   string `json:"controlUrl"`
+			StateKey     string `json:"stateKey"`
+			AcceptRoutes bool   `json:"acceptRoutes"`
 		}
 		if err := json.Unmarshal(req.Raw, &a); err != nil {
 			return nil, err
@@ -123,7 +124,7 @@ func init() {
 		st.setTailnet(tailnetDown{})
 		n, err := tailnet.Start(tailnet.Config{
 			Dir: a.Dir, Hostname: a.Hostname, AuthKey: a.AuthKey, ControlURL: a.ControlURL, StateKey: key,
-			NoSocks: true, Logf: tsLog.logf,
+			AcceptRoutes: a.AcceptRoutes, NoSocks: true, Logf: tsLog.logf,
 		})
 		if err != nil {
 			return nil, err

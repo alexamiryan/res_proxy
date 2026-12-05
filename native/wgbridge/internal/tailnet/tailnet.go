@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"tailscale.com/envknob"
+	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/logtail"
 	"tailscale.com/net/socks5"
@@ -54,6 +55,9 @@ type Config struct {
 	LoopbackPorts []int
 	// Logf receives tsnet's backend log (verbose). Nil = discard.
 	Logf func(format string, args ...any)
+	// AcceptRoutes uses subnet routes other devices advertise (e.g. a home LAN behind a subnet router). Set on every
+	// start, both ways (tsnet's default differs per OS).
+	AcceptRoutes bool
 	// NoSocks skips the outbound SOCKS5 front: the caller is in the same process and uses [Node.Dial] (iOS).
 	NoSocks bool
 	// ephemeral registers an ephemeral node (tests).
@@ -67,6 +71,8 @@ type Peer struct {
 	IPs      []string `json:"ips"`
 	Online   bool     `json:"online"`
 	OS       string   `json:"os"`
+	// Routes are the subnets this device routes for us (only with AcceptRoutes; exit-node routes left out).
+	Routes []string `json:"routes"`
 }
 
 // Status of the node. State is ipn.State's name: NoState, NeedsLogin, NeedsMachineAuth, Stopped, Starting, Running.
@@ -78,10 +84,12 @@ type Status struct {
 	MagicDNSSuffix string   `json:"magicDnsSuffix"`
 	KeyExpiry      int64    `json:"keyExpiry"` // unix ms, 0 = never / unknown
 	Peers          []Peer   `json:"peers"`
-	SocksPort      int      `json:"socksPort"`
-	Error          string   `json:"error"`
-	InboundConns   int64    `json:"inboundConns"`
-	OutboundConns  int64    `json:"outboundConns"`
+	// Routes are all accepted subnet routes (Config.AcceptRoutes), sorted: the apps' tunnel routes them in.
+	Routes        []string `json:"routes"`
+	SocksPort     int      `json:"socksPort"`
+	Error         string   `json:"error"`
+	InboundConns  int64    `json:"inboundConns"`
+	OutboundConns int64    `json:"outboundConns"`
 }
 
 // Node is a running tailnet node.
@@ -93,13 +101,16 @@ type Node struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 
-	mu      sync.Mutex
-	status  Status
-	names   map[string]netip.Addr   // lowercase MagicDNS name / short name → IP
-	dns     map[string][]netip.Addr // the same names (and our own) → all their IPs, for DNS answers
-	addrs   map[netip.Addr]bool     // tailnet IPs of peers and self
-	self    []netip.Addr
-	updated time.Time
+	mu     sync.Mutex
+	status Status
+	names  map[string]netip.Addr   // lowercase MagicDNS name / short name → IP
+	dns    map[string][]netip.Addr // the same names (and our own) → all their IPs, for DNS answers
+	addrs  map[netip.Addr]bool     // tailnet IPs of peers and self
+	routes []netip.Prefix          // accepted subnet routes of peers
+	// acceptRoutes: AcceptRoutes was asked for and the pref is set.
+	acceptRoutes bool
+	self         []netip.Addr
+	updated      time.Time
 
 	inbound, outbound counter
 }
@@ -172,6 +183,7 @@ func Start(cfg Config) (*Node, error) {
 		srv.Close()
 		return nil, err
 	}
+	n.acceptRoutes = n.setRouteAll(cfg.AcceptRoutes) && cfg.AcceptRoutes
 	if cfg.NoSocks {
 		go n.poll()
 		return n, nil
@@ -273,6 +285,35 @@ func (n *Node) refresh() {
 	n.apply(st)
 }
 
+// setRouteAll sets the RouteAll pref (whether subnet routes are used). False if that failed.
+func (n *Node) setRouteAll(on bool) bool {
+	lc, err := n.srv.LocalClient()
+	if err == nil {
+		ctx, cancel := context.WithTimeout(n.ctx, 10*time.Second)
+		_, err = lc.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{RouteAll: on}, RouteAllSet: true})
+		cancel()
+	}
+	if err != nil && n.cfg.Logf != nil {
+		n.cfg.Logf("resproxy: setting RouteAll=%v: %v", on, err)
+	}
+	return err == nil
+}
+
+// subnetRoute filters a peer's primary route: no exit-node defaults, nothing inside Tailscale's own ranges or the
+// apps' tunnel and fake-IP ranges (198.18.0.0/15).
+func subnetRoute(p netip.Prefix) bool {
+	p = p.Masked()
+	if p.Bits() == 0 || !p.IsValid() {
+		return false
+	}
+	for _, r := range []netip.Prefix{cgnat, ula, tunNet} {
+		if r.Overlaps(p) && r.Bits() <= p.Bits() {
+			return false
+		}
+	}
+	return !p.Overlaps(tunNet)
+}
+
 func (n *Node) setError(err error) {
 	n.mu.Lock()
 	n.status.Error = err.Error()
@@ -300,8 +341,20 @@ func (n *Node) apply(st *ipnstate.Status) {
 		}
 		addNames(dns, out.DNSName, self)
 	}
+	n.mu.Lock()
+	accept := n.acceptRoutes
+	n.mu.Unlock()
+	var routes []netip.Prefix
 	for _, p := range st.Peer {
 		peer := Peer{HostName: p.HostName, DNSName: strings.TrimSuffix(p.DNSName, "."), Online: p.Online, OS: p.OS}
+		if accept && p.PrimaryRoutes != nil {
+			for _, r := range p.PrimaryRoutes.All() {
+				if subnetRoute(r) {
+					routes = append(routes, r.Masked())
+					peer.Routes = append(peer.Routes, r.Masked().String())
+				}
+			}
+		}
 		for _, a := range p.TailscaleIPs {
 			peer.IPs = append(peer.IPs, a.String())
 			addrs[a] = true
@@ -321,12 +374,22 @@ func (n *Node) apply(st *ipnstate.Status) {
 		}
 	}
 	slices.SortFunc(out.Peers, func(a, b Peer) int { return strings.Compare(a.DNSName, b.DNSName) })
+	slices.SortFunc(routes, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return a.Bits() - b.Bits()
+	})
+	routes = slices.Compact(routes)
+	for _, r := range routes {
+		out.Routes = append(out.Routes, r.String())
+	}
 	n.mu.Lock()
 	out.SocksPort = 0
 	if n.socks != nil {
 		out.SocksPort = n.socks.Addr().(*net.TCPAddr).Port
 	}
-	n.status, n.names, n.dns, n.addrs, n.self, n.updated = out, names, dns, addrs, self, time.Now()
+	n.status, n.names, n.dns, n.addrs, n.self, n.routes, n.updated = out, names, dns, addrs, self, routes, time.Now()
 	n.mu.Unlock()
 }
 
@@ -362,8 +425,10 @@ func (n *Node) Status() Status {
 	// Empty lists as [], not null: the app's JSON decoder wants lists.
 	s.Peers = append([]Peer{}, s.Peers...)
 	s.IPs = append([]string{}, s.IPs...)
+	s.Routes = append([]string{}, s.Routes...)
 	for i := range s.Peers {
 		s.Peers[i].IPs = append([]string{}, s.Peers[i].IPs...)
+		s.Peers[i].Routes = append([]string{}, s.Peers[i].Routes...)
 	}
 	s.InboundConns = n.inbound.get()
 	s.OutboundConns = n.outbound.get()
@@ -373,7 +438,20 @@ func (n *Node) Status() Status {
 var (
 	cgnat = netip.MustParsePrefix("100.64.0.0/10")
 	ula   = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+	// tunNet holds the apps' tunnel addresses and hev's fake-IP DNS (Android 198.18.0.0/24 + 198.19/16, iOS the same).
+	tunNet = netip.MustParsePrefix("198.18.0.0/15")
 )
+
+// routedLocked reports whether ip is inside an accepted subnet route. n.mu held.
+func (n *Node) routedLocked(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	for _, r := range n.routes {
+		if r.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
 
 // InTailnetRange reports whether ip is in Tailscale's address ranges (CGNAT 100.64/10 or its IPv6 ULA).
 func InTailnetRange(ip netip.Addr) bool {
@@ -385,11 +463,11 @@ func InTailnetRange(ip netip.Addr) bool {
 // names under the tailnet's MagicDNS suffix, and bare names of peers.
 func (n *Node) IsTailnetHost(host string) bool {
 	h := normHost(host)
-	if ip, err := netip.ParseAddr(h); err == nil {
-		return InTailnetRange(ip)
-	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return InTailnetRange(ip) || n.routedLocked(ip)
+	}
 	if _, ok := n.names[h]; ok {
 		return true
 	}
@@ -417,7 +495,7 @@ func (n *Node) resolve(host string) (netip.Addr, bool) {
 	defer n.mu.Unlock()
 	if ip, err := netip.ParseAddr(h); err == nil {
 		ip = ip.Unmap()
-		return ip, n.addrs[ip]
+		return ip, n.addrs[ip] || n.routedLocked(ip)
 	}
 	ip, ok := n.names[h]
 	return ip, ok
@@ -450,11 +528,30 @@ func (n *Node) dialPeer(ctx context.Context, network, addr string) (net.Conn, er
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	c, err := n.srv.Dial(ctx, "tcp", netip.AddrPortFrom(ip, uint16(port)).String())
+	target := netip.AddrPortFrom(ip, uint16(port))
+	if !InTailnetRange(ip) && !n.viaTailnet(ctx, target) {
+		// tsnet dials what no peer routes with a plain OS socket: that would go past the proxy (and its gate).
+		return nil, fmt.Errorf("tailnet: no device routes %s right now", ip)
+	}
+	c, err := n.srv.Dial(ctx, "tcp", target.String())
 	if err == nil {
 		n.outbound.add()
 	}
 	return c, err
+}
+
+// viaTailnet reports whether tsnet would dial target through the tailnet (a peer routes it), not the OS.
+func (n *Node) viaTailnet(ctx context.Context, target netip.AddrPort) bool {
+	sys := n.srv.Sys()
+	if sys == nil {
+		return false
+	}
+	d, ok := sys.Dialer.GetOK()
+	if !ok || d == nil {
+		return false
+	}
+	_, via, err := d.UserDialPlan(ctx, "tcp", target.String())
+	return err == nil && via
 }
 
 // inboundHandler accepts TCP to this node's tailnet IPs and hands it to a local listener.

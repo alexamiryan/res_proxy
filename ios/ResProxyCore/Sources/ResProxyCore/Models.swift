@@ -314,6 +314,8 @@ public struct TailnetSettings: Codable, Equatable, Sendable {
     public var controlUrl = ""
     public var acceptInbound = true
     public var loopbackPorts: [Int] = []
+    /// Use subnet routes other devices advertise (a home LAN behind a subnet router).
+    public var acceptRoutes = true
 
     public init() {}
 
@@ -324,6 +326,7 @@ public struct TailnetSettings: Codable, Equatable, Sendable {
         controlUrl = c.v("controlUrl", "")
         acceptInbound = c.v("acceptInbound", true)
         loopbackPorts = Array(Set(c.v("loopbackPorts", [Int]()).filter { $0 > 0 && $0 < 65536 })).sorted()
+        acceptRoutes = c.v("acceptRoutes", true)
     }
 }
 

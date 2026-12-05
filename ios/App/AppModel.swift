@@ -113,12 +113,12 @@ final class AppModel: ObservableObject {
             tailnetJoined = "resproxy-iphone"
             var ts = TailnetStatus()
             ts.state = "Running"; ts.ips = ["100.107.33.73", "fd7a:115c:a1e0::6231:214a"]
-            ts.dnsName = "resproxy-iphone.tail1234.ts.net"; ts.magicDnsSuffix = "tail1234.ts.net"
+            ts.dnsName = "resproxy-iphone.tail1234.ts.net"; ts.magicDnsSuffix = "tail1234.ts.net"; ts.routes = ["192.168.1.0/24"]
             ts.keyExpiry = nowMs() + 172 * 86_400_000
             ts.peers = [
                 TailnetPeer(hostname: "laptop", dnsName: "laptop.tail1234.ts.net", ips: ["100.64.25.74"], online: true, os: "macOS"),
                 TailnetPeer(hostname: "nas", dnsName: "nas.tail1234.ts.net", ips: ["100.72.199.11"], online: true, os: "linux"),
-                TailnetPeer(hostname: "pi", dnsName: "pi.tail1234.ts.net", ips: ["100.115.207.50"], online: true, os: "linux"),
+                TailnetPeer(hostname: "pi", dnsName: "pi.tail1234.ts.net", ips: ["100.115.207.50"], online: true, os: "linux", routes: ["192.168.1.0/24"]),
                 TailnetPeer(hostname: "old-phone", dnsName: "old-phone.tail1234.ts.net", ips: ["100.110.85.60"], online: false, os: "android"),
                 TailnetPeer(hostname: "thinkpad", dnsName: "thinkpad.tail1234.ts.net", ips: ["100.65.96.45"], online: false, os: "windows"),
             ]

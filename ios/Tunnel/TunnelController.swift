@@ -105,7 +105,10 @@ final class TunnelController {
     /// The tunnel runs for the tailnet alone: only Tailscale's ranges (and hev's fake-IP range, for tailnet names) are
     /// routed into it, everything else goes direct, without the proxy. No upstream, gate, check or health loop.
     private(set) var tailnetOnly = false
+    /// Tailnet DNS domains and routes the tailnet-only settings were applied with.
     private var tailnetDnsKey: String?
+    /// Accepted subnet routes the proxy-mode settings were applied with (nil: not capturing, or no LAN bypass).
+    private var routesKey: String?
     private var memoryTask: Task<Void, Never>?
 
     /// Which mode a start without an explicit choice (on-demand, iOS restarting the tunnel) brings back: the proxy if
@@ -164,6 +167,8 @@ final class TunnelController {
                              NEIPv4Route(destinationAddress: "198.18.0.0", subnetMask: "255.254.0.0")]
         let v6 = NEIPv6Settings(addresses: [Hev.tunV6], networkPrefixLengths: [128])
         v6.includedRoutes = [Self.tailnetV6Route]
+        let routes = tailnetRoutes()
+        Self.addRoutes(routes, v4, v6)
         ns.ipv4Settings = v4
         ns.ipv6Settings = v6
         let domains = tailnetDnsDomains()
@@ -173,7 +178,7 @@ final class TunnelController {
             dns.searchDomains = Array(domains.prefix(1))
             ns.dnsSettings = dns
         }
-        tailnetDnsKey = domains.joined(separator: ",")
+        tailnetDnsKey = tailnetOnlyKey()
         try await provider.setTunnelNetworkSettings(ns)
         settingsApplied = true
         tunFd = rp_find_tun_fd()
@@ -184,19 +189,50 @@ final class TunnelController {
     /// also resolves where search domains aren't applied.
     private func tailnetDnsDomains() -> [String] { Tailnet.matchDomains(tailnet.info.status) }
 
-    /// The node started, stopped or its names changed.
+    /// Subnet routes other devices advertise, when accepted (the node reports none otherwise).
+    private func tailnetRoutes() -> [String] {
+        guard tailnet.running, store.settings().tailnet.acceptRoutes else { return [] }
+        return tailnet.info.status?.routes ?? []
+    }
+
+    private func tailnetOnlyKey() -> String { tailnetDnsDomains().joined(separator: ",") + "|" + tailnetRoutes().joined(separator: ",") }
+
+    /// Accepted subnet routes into the tunnel: the relay sends their addresses to the tailnet.
+    static func addRoutes(_ routes: [String], _ v4: NEIPv4Settings, _ v6: NEIPv6Settings) {
+        for c in routes.compactMap(Cidr.init) {
+            if c.isV4 {
+                v4.includedRoutes = (v4.includedRoutes ?? []) + [NEIPv4Route(destinationAddress: c.address, subnetMask: c.netmask)]
+            } else {
+                v6.includedRoutes = (v6.includedRoutes ?? []) + [NEIPv6Route(destinationAddress: c.address, networkPrefixLength: NSNumber(value: c.bits))]
+            }
+        }
+    }
+    /// The node started, stopped, or its names or routes changed.
     private func tailnetChanged() {
-        guard tailnetOnly else { return }
+        guard tailnetOnly else {
+            // Proxy mode: only LAN bypass keeps private ranges off the tunnel, so accepted routes need new settings.
+            guard let applied = routesKey, applied != tailnetRoutes().joined(separator: ",") else { return }
+            Task {
+                await lock.run {
+                    guard !tailnetOnly, let applied = routesKey, applied != tailnetRoutes().joined(separator: ",") else { return }
+                    // Same utun and fd: hev keeps running.
+                    do { try await applyNetworkSettings(bypassLan: bypassLan) } catch {
+                        log.warning("tailnet routes: \(error.localizedDescription)")
+                    }
+                }
+            }
+            return
+        }
         if !tailnet.enabled {
             // Proxy off and now the tailnet too: nothing left to run.
             log.info("tailnet turned off with the proxy off: stopping")
             Task { await self.lock.run { await self.teardown(keepTun: false) }; self.provider.cancelTunnelWithError(nil) }
             return
         }
-        guard tailnetDnsDomains().joined(separator: ",") != tailnetDnsKey else { return }
+        guard tailnetOnlyKey() != tailnetDnsKey else { return }
         Task {
             await lock.run {
-                guard tailnetOnly else { return }
+                guard tailnetOnly, tailnetOnlyKey() != tailnetDnsKey else { return }
                 // Same utun and fd: hev keeps running.
                 do { try await applyTailnetOnlySettings() } catch { log.warning("tailnet DNS: \(error.localizedDescription)") }
             }
@@ -400,6 +436,7 @@ final class TunnelController {
         ns.mtu = NSNumber(value: Hev.mtu)
         let v4 = NEIPv4Settings(addresses: [Hev.tunV4], subnetMasks: ["255.255.255.255"])
         let v6 = NEIPv6Settings(addresses: [Hev.tunV6], networkPrefixLengths: [128])
+        routesKey = nil
         if !capture {
             v4.includedRoutes = []
             v6.includedRoutes = []
@@ -414,12 +451,17 @@ final class TunnelController {
             // LAN bypass: private, link-local and multicast ranges stay off the VPN. 198.18.0.0/15 (TUN, hev's fake-IP
             // DNS) and 100.64.0.0/10 (tailnet devices) stay routed; Tailscale's IPv6 range sits inside the excluded
             // fd00::/8, so it is routed explicitly.
-            v4.excludedRoutes = [("10.0.0.0", "255.0.0.0"), ("172.16.0.0", "255.240.0.0"), ("192.168.0.0", "255.255.0.0"),
-                                 ("169.254.0.0", "255.255.0.0"), ("224.0.0.0", "240.0.0.0"), ("255.255.255.255", "255.255.255.255")]
-                .map { NEIPv4Route(destinationAddress: $0.0, subnetMask: $0.1) }
-            v6.excludedRoutes = [("fe80::", 10), ("fd00::", 8), ("ff00::", 8)]
-                .map { NEIPv6Route(destinationAddress: $0.0, networkPrefixLength: NSNumber(value: $0.1)) }
+            // Subnet routes accepted from the tailnet (e.g. a home LAN) are carved out of the exclusions and routed
+            // in, so away from home their addresses reach the tailnet instead of the local network.
+            let routes = tailnetRoutes()
+            let excluded = Tailnet.excluding(Self.lanV4 + Self.lanV6, routes: routes)
+            v4.excludedRoutes = excluded.filter(\.isV4).map { NEIPv4Route(destinationAddress: $0.address, subnetMask: $0.netmask) }
+            v6.excludedRoutes = excluded.filter { !$0.isV4 }
+                .map { NEIPv6Route(destinationAddress: $0.address, networkPrefixLength: NSNumber(value: $0.bits)) }
             v6.includedRoutes = [NEIPv6Route.default(), Self.tailnetV6Route]
+            Self.addRoutes(routes, v4, v6)
+            routesKey = routes.joined(separator: ",")
+            if !routes.isEmpty { log.info("tailnet routes into the tunnel: \(routes.joined(separator: ", "))") }
         }
         ns.ipv4Settings = v4
         ns.ipv6Settings = v6
@@ -432,6 +474,9 @@ final class TunnelController {
         tunFd = rp_find_tun_fd()
         if tunFd < 0 { throw UserError("Couldn't find the tunnel interface") }
     }
+
+    static let lanV4 = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32"]
+    static let lanV6 = ["fe80::/10", "fd00::/8", "ff00::/8"]
 
     static var tailnetV6Route: NEIPv6Route {
         NEIPv6Route(destinationAddress: Tailnet.v6Range.0, networkPrefixLength: NSNumber(value: Tailnet.v6Range.1))

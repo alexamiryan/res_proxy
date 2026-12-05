@@ -173,6 +173,16 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   node state encrypted in the App Group's `tailnet/`; `tailnet_joined` holds the name once it ran logged in (setup UI
   until then); `clearTailnet()` on "Remove this phone". None of it in backups. App: `TailnetView.swift` (setup with auth
   key or browser, joined view, Advanced) and the Home card; status comes with every `TunnelReply` (`tailnet`).
+- **Subnet routes** (`tailnet.acceptRoutes`, default on, iOS only so far): the node sets tsnet's `RouteAll` pref on
+  every start (both ways; tsnet's default is per OS). Peers' primary routes (no exit-node /0, nothing inside 100.64/10,
+  fd7a::/48 or 198.18/15) are in the status (`routes`, per peer too); `IsTailnetHost` / `resolve` accept addresses in
+  them, so the relay sends e.g. 192.168.1.2 to the node before the LAN check. `dialPeer` dials a routed address only
+  if tsnet's `UserDialPlan` says it goes through the tailnet: otherwise tsnet falls back to an OS socket, past the proxy.
+  The tunnel routes them in: tailnet-only adds them to `includedRoutes`; proxy mode with LAN bypass carves them out of
+  the excluded private ranges (`Tailnet.excluding`, `Cidr.subtracting`) and includes them. Route changes reapply the
+  network settings (same utun, hev keeps running). At home on that LAN, its addresses also go through the subnet
+  router (the accepted route wins), like Tailscale's own clients. Android keeps the field for backups; its node runs
+  with `RouteAll` off (TUN route changes there mean a rebuild and a hev restart: not done yet).
 
 ## Invariants (don't break these)
 
@@ -261,7 +271,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 |---|---|
 | `main.go` | Android c-shared lib (wireguard-go + gVisor netstack): `nativeStart/Forward/Stop/Status/Ping` |
 | `tailnet.go` | JNI for `dev.resproxy.net.Tailnet` (own lock, independent of the WireGuard chain) |
-| `internal/tailnet/` | cgo-free tailnet node: tsnet setup (logs off), SOCKS5 front that dials peers only, inbound handler, encrypted state store, interface list from the app. `tailnet_test.go` runs two nodes against tailscale's in-process control server |
+| `internal/tailnet/` | cgo-free tailnet node: tsnet setup (logs off), SOCKS5 front that dials peers (and accepted subnet routes) only, inbound handler, encrypted state store, interface list from the app. `tailnet_test.go` runs two nodes against tailscale's in-process control server |
 | `cmd/tailnettest/` | Throwaway tailnet for manual tests (control server, DERP/STUN, peer `hostpeer` with HTTP on :8080; stdin `dial ip:port`) |
 | `cmd/resproxy-helper/` | Extension helper: native messaging (`main.go`), local proxy (`proxy.go`), SOCKS5/HTTP CONNECT client (`upstream.go`), WireGuard (`wg.go`), fetch/DNS/ping (`misc.go`), self-registration (`install_*.go`) |
 | `cmd/wgtestserver/` | WireGuard test peer (also used by `wg_chain_test.go`) |
