@@ -10,6 +10,9 @@ import dev.resproxy.data.chain
 import dev.resproxy.data.ChainDns
 import dev.resproxy.data.DnsServer
 import dev.resproxy.data.dnsAddresses
+import dev.resproxy.data.directLight
+import dev.resproxy.data.Rule
+import dev.resproxy.data.TailnetSettings
 import dev.resproxy.data.removeDnsServer
 import dev.resproxy.data.normalizeChains
 import dev.resproxy.data.reconcile
@@ -122,5 +125,18 @@ class ChainsTest {
         assertEquals(listOf("tailnet"), s.dnsAddresses(s.chains[1]))
         assertEquals(emptyList<String>(), s.dnsAddresses(s.chains[2]))
         assertEquals("TAILNET", s.chains[1].dns.mode)
+    }
+
+    @Test fun directLight() {
+        val d = Chain("d", "Direct"); val v = Chain("v", "VPN", hops = listOf(Hop.vpn("mullvad:se")))
+        var s = AppSettings(chains = listOf(d, v), activeChain = "d")
+        assertFalse(s.directLight) // tailnet off
+        s = s.copy(tailnet = TailnetSettings(enabled = true))
+        assertTrue(s.directLight)
+        assertFalse(s.copy(activeChain = "v").directLight)
+        assertTrue(s.copy(chains = listOf(d.copy(dns = ChainDns("TAILNET")), v)).directLight)
+        assertFalse(s.copy(chains = listOf(d.copy(dns = ChainDns("CUSTOM", listOf("1.1.1.1"))), v)).directLight)
+        assertFalse(s.copy(rules = listOf(Rule(match = listOf("example.com"), target = Rule.BLOCK))).directLight)
+        assertTrue(s.copy(rules = listOf(Rule(enabled = false, match = listOf("example.com")))).directLight)
     }
 }

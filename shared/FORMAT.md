@@ -171,6 +171,15 @@ must name the same exit node (or none). Only one WireGuard tunnel runs at a time
 chain's VPN (it shares that tunnel) or, when the active chain has none, bring its own (the first such chain). A rule
 whose chain breaks either limit is kept but its sites are refused (never sent through another chain), with a warning.
 
+Direct with the tailnet (`directLight`): the active chain has no hops, the tailnet is enabled, its DNS is automatic or
+the tailnet's (`dnsAddresses` empty or `["tailnet"]`: tailnet names are answered by the light tunnel, other names by the
+network's own DNS) and no enabled rule has sites. Then the apps run it as the light tunnel: only the tailnet's
+ranges and accepted subnet routes go into the VPN (as with the proxy off), everything else goes out directly with the
+device's own IP, which is checked in the background (warn only: on connect, after every network switch and every 30
+min). No kill switch applies (iOS leaves `includeAllNetworks` off; Android keeps the full tunnel while "Block
+connections without VPN" is on). Custom DNS servers or a site rule need to see all traffic, so those keep the full tunnel.
+Nothing is stored for it: it follows from the settings.
+
 ### Rules
 
 `Rule`: `{id, name, enabled: true, match: [string], target}`. `match` entries: a domain (subdomains included,

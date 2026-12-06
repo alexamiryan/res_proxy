@@ -1,7 +1,8 @@
 // Turning the tunnel on and off, shared by the app, its App Intents (Shortcuts, Siri) and the widget extension (widget
 // buttons, the Control Center control). One copy of the rules:
 //   - on-demand off before stopVPNTunnel (else iOS reconnects at once);
-//   - includeAllNetworks = kill switch && proxy (never for the tailnet alone or a pause: everything else goes direct);
+//   - includeAllNetworks = kill switch && proxy && not the light Direct tunnel (never for the tailnet alone, a pause or
+//     Direct with the tailnet: everything else goes direct), and a restart when that changes (`lightChanged`);
 //   - Disconnect with the tailnet on keeps the tunnel for the tailnet (proxyOff, or a restart in tailnet mode when the
 //     kill switch is on);
 //   - wasConnected follows the user's choice.
@@ -58,7 +59,7 @@ final class VpnSwitch {
         proto.serverAddress = "ResProxy"
         // Kill switch: with includeAllNetworks iOS sends nothing outside the tunnel, even while it (re)connects. Not for
         // the tailnet alone or a pause (proxy off): everything but the tailnet goes direct there.
-        proto.includeAllNetworks = s.killSwitch && proxy
+        proto.includeAllNetworks = s.killSwitch && proxy && !s.directLight
         proto.excludeLocalNetworks = s.bypassLan
         proto.disconnectOnSleep = false
         m.protocolConfiguration = proto
@@ -158,9 +159,36 @@ final class VpnSwitch {
     }
 
     /// Makes another saved chain the active one (the running tunnel rebuilds on the settings change).
-    func selectChain(_ id: String) {
+    func selectChain(_ id: String) async {
         guard settings.chains.contains(where: { $0.id == id }), settings.activeChain != id else { return }
+        let before = settings
         store.updateSettings { $0.activeChain = id }
+        await lightChanged(from: before)
+    }
+
+    /// The light Direct tunnel can't run while the configuration still has includeAllNetworks (saved before, e.g. by an
+    /// older build or with another chain active): the tunnel then stays full. Restarts it once without.
+    func reconcileLight() async {
+        if manager == nil { await load() }
+        let s = settings
+        guard s.killSwitch, s.directLight, proxyActive, status.light != true,
+              (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == true else { return }
+        await stopAndWait()
+        guard let m = try? await save(onDemand: s.autoConnect, proxy: true, allowCreate: false) else { return }
+        try? m.connection.startVPNTunnel(options: ["mode": "proxy" as NSString])
+    }
+
+    /// The active chain started or stopped running as the light Direct tunnel (`AppSettings.directLight`). With the
+    /// kill switch on, includeAllNetworks must follow, and only a restart changes it; without, the tunnel switches by
+    /// itself on the settings change.
+    func lightChanged(from before: AppSettings) async {
+        let s = settings
+        guard s.killSwitch, before.directLight != s.directLight else { return }
+        if manager == nil { await load() }
+        guard proxyActive else { return }
+        await stopAndWait()
+        guard let m = try? await save(onDemand: s.autoConnect, proxy: true, allowCreate: false) else { return }
+        try? m.connection.startVPNTunnel(options: ["mode": "proxy" as NSString])
     }
 
     func send(_ msg: TunnelMessage) async -> TunnelReply? {

@@ -114,6 +114,16 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   (and undoes what it just built) instead of leaving rule chains running. Android's rebuild key is made of the
   unresolved hops (round-robin proxy DNS mustn't rebuild them). Both set the exit-node pref to the plan's exit node
   (or none) whenever the active chain has no EXIT hop, also when the last rule goes.
+- Direct with the tailnet (Dec 2026, `AppSettings.directLight`, shared/FORMAT.md → Chains): a hop-less active chain with
+  the tailnet on, automatic or tailnet DNS and no site rule runs as the light tunnel: the tailnet-only routes (`tailnetOnly` is true
+  too) but status phase CONNECTED with `light`, wasConnected on, no gate / health loop / stats; the device's own IP is
+  checked outside the tunnel (warn only, `launchLightCheck`: connect, network switch, every 30 min, Re-check). A
+  settings change that ends or starts it reconnects (`applySettings` / `watchSettings`). iOS: `includeAllNetworks` is
+  off for it (`VpnSwitch.save`), and with the kill switch on `VpnSwitch.lightChanged` restarts the tunnel when the mode
+  flips (the tunnel itself won't go light while the configuration still has includeAllNetworks; `reconcileLight` fixes
+  a configuration saved before, when the app opens). Android: not with
+  "Block connections without VPN" (`lockdown()`, known only once our VPN is up: `connectLight` reconnects full if it
+  turns out on): full tunnel then. Home shows "Direct · tailnet on" and "Your IP".
 - Custom DNS / exit-node DNS: a lookup the DNS server answered (NXDOMAIN, an error code) is a target failure
   (`RefusedError`, reply 4); a server the chain can't reach is a hop failure (`lookupError`, reply 0x80), so a dead
   hop gets repaired instead of looking like dead sites.
@@ -330,13 +340,15 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
    unused, kept for backups): once on, the tunnel keeps trying until an IP passes. Only a bad IP with auto-rotate
    off leaves traffic blocked until "New IP". Failed or UNKNOWN checks are retried by the health loop. Turning
    checks off opens the gate. Tailnet traffic is the deliberate exception: it never uses the exit IP, so it skips the
-   gate (and works while the proxy is down, as long as the relay runs).
+   gate (and works while the proxy is down, as long as the relay runs). So is the light Direct tunnel (Chains → Direct
+   with the tailnet): apps go out directly with the device's own IP, which is only checked (warn only).
    Warn only (`badIpAction = WARN`, and always when the chain doesn't end in a proxy: nothing can change a VPN's
    or exit node's IP from here): the gate still waits for the check, then opens whatever the verdict, with
    `ipWarning` in the status. A chain without a proxy doesn't wait at all: the gate opens once the probe went
    through the chain and the IP is checked in the background (iOS and Android).
 4. **Kill switch** on (default): failures put the tunnel into `PROXY_DOWN` with traffic blocked, and it keeps
-   retrying. Off: traffic goes direct while it keeps retrying.
+   retrying. Off: traffic goes direct while it keeps retrying. It doesn't apply to the light Direct tunnel (nothing
+   there is meant to go through a proxy).
 5. **On stays on.** Once the user turns the tunnel on (`wasConnected`), only Disconnect (app, notification, tile) or
    losing the VPN permission (another VPN app, system settings) turns it off. The same for the tailnet: while
    `tailnet.enabled` the service (as the tailnet-only VPN if the proxy is off) is kept up by the same mechanisms, and

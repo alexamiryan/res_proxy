@@ -38,6 +38,8 @@ struct ProxyEntry: TimelineEntry {
     var verdict: Verdict?
     var pausedUntil: Date?
     var message: String?
+    /// The light Direct tunnel (only the tailnet goes through it).
+    var light = false
 
     /// The proxy runs (the power button's state).
     var on: Bool { [.CONNECTING, .CONNECTED, .ROTATING, .PROXY_DOWN].contains(phase) }
@@ -58,6 +60,7 @@ struct ProxyEntry: TimelineEntry {
         e.verdict = st.report?.verdict
         e.pausedUntil = (st.phase == .PAUSED ? st.pausedUntil : nil).map { Date(timeIntervalSince1970: Double($0) / 1000) }
         e.message = st.message
+        e.light = st.light == true
         return e
     }
 
@@ -75,7 +78,7 @@ struct ProxyEntry: TimelineEntry {
         case .DISCONNECTED: return "Off"
         case .TAILNET_ONLY: return "Proxy off · tailnet on"
         case .CONNECTING: return "Connecting…"
-        case .CONNECTED: return blocked ? "Traffic blocked" : "Connected"
+        case .CONNECTED: return light ? "Direct · tailnet on" : blocked ? "Traffic blocked" : "Connected"
         case .ROTATING: return "New IP…"
         case .PROXY_DOWN: return "Down · blocked"
         case .ERROR: return "Failed"

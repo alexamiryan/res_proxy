@@ -165,6 +165,9 @@ struct RouteCard: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            if let note = directNote {
+                Text(note).font(.caption).foregroundStyle(.secondary).padding(.top, 8)
+            }
         }
         .sheet(isPresented: $showExit) { NavigationStack { ExitNodePicker() } }
         .sheet(isPresented: $showDns) {
@@ -189,6 +192,19 @@ struct RouteCard: View {
         case .EXIT: return "Exit node · IP checks only warn"
         case nil: return "Direct"
         }
+    }
+
+    /// Direct with the tailnet on: only the tailnet goes through ResProxy, unless something needs all traffic.
+    private var directNote: String? {
+        guard chain.hops.isEmpty, s.tailnet.enabled else { return nil }
+        if s.directLight {
+            return "Only the tailnet goes through ResProxy. Apps use this network directly; its IP is still checked."
+                + (s.dnsAddresses(chain).isEmpty ? "" : " Tailnet DNS answers tailnet names, other names use this network's DNS.")
+        }
+        var why: [String] = []
+        if !s.dnsAddresses(chain).isEmpty { why.append("this chain's DNS servers") }
+        if s.rules.contains(where: { $0.enabled && !$0.match.isEmpty }) { why.append("site rules") }
+        return "All traffic goes through ResProxy because of \(why.joined(separator: " and ")). With Automatic or Tailnet DNS and no site rules only the tailnet would."
     }
 
     private var dnsLabel: String { dnsSummary(s, chain.dns) }

@@ -52,6 +52,7 @@ import dev.resproxy.net.MullvadRelay
 import dev.resproxy.data.ProxyType
 import dev.resproxy.data.VpnProfile
 import dev.resproxy.data.chain
+import dev.resproxy.data.dnsAddresses
 import dev.resproxy.data.dnsLabel
 import dev.resproxy.net.TailnetExitNode
 import dev.resproxy.vpn.TunnelStatus
@@ -204,6 +205,16 @@ fun RouteCard(
             Text(if (chain.hops.isEmpty()) "↓ Internet (direct, this phone's own IP)" else "↓ Internet",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(vertical = 4.dp))
+            if (chain.hops.isEmpty() && s.tailnet.enabled) {
+                val why = listOfNotNull(
+                    "this chain's DNS servers".takeIf { s.dnsAddresses(chain).let { it.isNotEmpty() && it != listOf("tailnet") } },
+                    "site rules".takeIf { s.rules.any { it.enabled && it.match.isNotEmpty() } },
+                )
+                Text(if (why.isEmpty()) "Only the tailnet goes through ResProxy. Apps use this network directly; its IP is still checked." +
+                        (if (s.dnsAddresses(chain).isEmpty()) "" else " Tailnet DNS answers tailnet names, other names use this network's DNS.")
+                     else "All traffic goes through ResProxy because of ${why.joinToString(" and ")}. With Automatic or Tailnet DNS and no site rules only the tailnet would.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             val kinds = addable(chain)
             if (kinds.isNotEmpty()) Column {
                 TextButton(onClick = { adding = true }) { Icon(Icons.Default.Add, null); Text(" Add a hop") }

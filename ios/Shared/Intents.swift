@@ -84,7 +84,7 @@ struct SwitchChainIntent: AppIntent, LiveActivityIntent {
     static var parameterSummary: some ParameterSummary { Summary("Use \(\.$chain)") }
 
     @MainActor func perform() async throws -> some IntentResult {
-        VpnSwitch.shared.selectChain(chain.id)
+        await VpnSwitch.shared.selectChain(chain.id)
         return .result()
     }
 }

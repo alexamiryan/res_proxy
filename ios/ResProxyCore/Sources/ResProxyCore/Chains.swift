@@ -254,6 +254,17 @@ extension AppSettings {
         }
     }
 
+    /// The active chain runs as the light tunnel (shared/FORMAT.md → Chains, Direct with the tailnet): no hops, the
+    /// tailnet on, automatic or tailnet DNS and no site rule. Only the tailnet (and accepted subnet routes) goes into the
+    /// tunnel, everything else straight out with the phone's own IP, which is still checked (warn only). Tailnet DNS
+    /// then answers tailnet names; other names use the network's DNS. Anything that needs to see all traffic (rules,
+    /// custom DNS servers) keeps the full tunnel.
+    public var directLight: Bool {
+        let d = dnsAddresses(chain)
+        return chain.hops.isEmpty && tailnet.enabled && (d.isEmpty || d == [ChainDns.tailnet])
+            && !rules.contains { $0.enabled && !$0.match.isEmpty }
+    }
+
     /// Chains (by name) that pick this saved server, and whether the default DNS does.
     public func usersOfDnsServer(_ id: String) -> (chains: [String], global: Bool) {
         (chains.filter { $0.dns.mode == .CUSTOM && $0.dns.servers.contains(id) }.map { $0.name.isEmpty ? "Unnamed" : $0.name },

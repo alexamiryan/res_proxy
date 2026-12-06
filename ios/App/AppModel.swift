@@ -171,7 +171,11 @@ final class AppModel: ObservableObject {
             observe(m)
         }
         refreshStatus()
+        await vpn.reconcileLight()
     }
+
+    /// See VpnSwitch.reconcileLight (also when the app comes to the front).
+    func reconcileLight() async { await vpn.reconcileLight() }
 
     private func observe(_ m: NETunnelProviderManager) {
         if let o = observer { NotificationCenter.default.removeObserver(o) }
@@ -420,6 +424,7 @@ final class AppModel: ObservableObject {
         if demo { f(&settings); settings.reconcile(before: before); return } // nothing saved
         #endif
         settings = store.updateSettings(f)
+        if before.directLight != settings.directLight { Task { await vpn.lightChanged(from: before) } }
         // Kill switch / LAN bypass / auto-connect live on the VPN configuration too. Saving it can restart a running
         // tunnel, so only when one of those changed.
         if manager != nil && (before.killSwitch != settings.killSwitch || before.bypassLan != settings.bypassLan || before.autoConnect != settings.autoConnect) {

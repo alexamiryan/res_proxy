@@ -45,8 +45,9 @@ class ReputationRepository(private val settings: SettingsRepository) {
         .callTimeout(20, TimeUnit.SECONDS)
         .build()
 
-    suspend fun exitIp(localProxyPort: Int): ExitIp = withContext(Dispatchers.IO) {
-        val client = proxiedClient(localProxyPort)
+    /** The exit IP through the local proxy, or with [localProxyPort] null this phone's own (the app is outside its VPN). */
+    suspend fun exitIp(localProxyPort: Int?): ExitIp = withContext(Dispatchers.IO) {
+        val client = localProxyPort?.let(::proxiedClient) ?: direct
         var last: Exception? = null
         for (url in IP_ECHO) {
             try {

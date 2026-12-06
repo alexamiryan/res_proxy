@@ -23,7 +23,9 @@ import androidx.core.content.ContextCompat
 import dev.resproxy.App
 import dev.resproxy.MainActivity
 import dev.resproxy.R
+import dev.resproxy.data.AppSettings
 import dev.resproxy.data.DiagLog
+import dev.resproxy.data.directLight
 import dev.resproxy.data.HopKind
 import dev.resproxy.data.chain
 import dev.resproxy.data.dnsAddresses
@@ -123,6 +125,11 @@ class ProxyVpnService : VpnService() {
     @Volatile private var proxyJustTurnedOn = false
     /** What runs is the tailnet-only VPN (proxy off): only tailnet addresses in the TUN, no proxy. */
     private var tailnetOnly = false
+    /** The light Direct VPN runs (the tailnet-only VPN for a Direct chain, `tailnetOnly` too) for this chain. */
+    @Volatile private var light = false
+    private var lightChain = ""
+    /** The IP last notified as bad (once per IP). */
+    private var lightWarnedIp: String? = null
     /** Tailnet subnet routes the current TUN carries, and whether it needs them (tailnet-only, or LAN bypass). */
     private var tunRoutes: Set<String> = emptySet()
     private var tunRoutesMatter = false
@@ -241,15 +248,15 @@ class ProxyVpnService : VpnService() {
             }
             // The UI asks twice before sending this when the IP is kept (keepIp); the notification then opens the app.
             ACTION_TAILNET_OFF -> scope.launch { container.settings.update { it.copy(tailnet = it.tailnet.copy(enabled = false)) } }
-            ACTION_ROTATE -> if (!active) idle() else scope.launch {
+            ACTION_ROTATE -> if (!active || light) idle() else scope.launch {
                 if (newIp()) launchCheck(force = true)
             }
             // Provider / location change: reuse that place's remembered session (same IP) if it's still alive.
-            ACTION_APPLY_LOCATION -> if (!active) idle() else scope.launch {
+            ACTION_APPLY_LOCATION -> if (!active || light) idle() else scope.launch {
                 switchSession(container.settings.current().sessionId.ifEmpty { Presets.newSessionId() })
                 launchCheck(force = false)
             }
-            ACTION_RECHECK -> if (!active) idle() else launchCheck(force = true)
+            ACTION_RECHECK -> if (!active) idle() else if (light) launchLightCheck(force = true) else launchCheck(force = true)
             // Only a running proxy pauses; Connect, Resume (notification) and Disconnect end it.
             ACTION_PAUSE -> if (!active) idle() else scope.launch {
                 val until = Pause.start(this@ProxyVpnService, intent.getIntExtra(EXTRA_MINUTES, 15))
@@ -408,6 +415,16 @@ class ProxyVpnService : VpnService() {
         combine(container.settings.settings, container.accounts.accounts, container.vpn.profiles, container.vpn.mullvad) { _, _, _, _ -> }
             .debounce(1500)
             .collect {
+                val s = container.settings.current()
+                if (light) {
+                    // Another chain, a hop, a rule, a chain DNS or the tailnet off: the full VPN (or another light one).
+                    if (!s.directLight || s.activeChain != lightChain || lockdown()) connect("leaving the light Direct VPN")
+                    return@collect
+                }
+                if (TunnelState.status.value.isActive && s.directLight && !lockdown()) {
+                    connect("the chain now runs as the light Direct VPN")
+                    return@collect
+                }
                 val built = builtWith ?: return@collect
                 if (!TunnelState.status.value.isActive) return@collect
                 if (!tailnetOnly && profile != null) runCatching { rules.apply() }.onFailure { log("rules", it) }
@@ -444,6 +461,7 @@ class ProxyVpnService : VpnService() {
         container.settings.apiKeys.distinctUntilChanged().drop(1).debounce(1000).collect {
             container.reputation.clearCache()
             val st = TunnelState.status.value
+            if (light) return@collect launchLightCheck(force = true)
             if (st.phase == Phase.CONNECTED && !st.checking) {
                 log("API keys changed, re-checking reputation")
                 launchCheck(force = true)
@@ -504,6 +522,10 @@ class ProxyVpnService : VpnService() {
                 return stopService()
             }
             Pause.until(this)?.let { until -> return enterPause(until, s.tailnet.enabled) }
+            if (s.directLight) {
+                if (!lockdown()) return connectLight(s)
+                log("Direct with the tailnet: \"Block connections without VPN\" is on, so all traffic goes through the VPN")
+            }
             if (s.connection.sticky && s.proxyType == ProxyType.RESIDENTIAL && s.chain.hop(HopKind.PROXY) != null) {
                 // Remember the session for this provider + location (new one if none), so switching back reuses it.
                 container.settings.update { it.withSession(it.sessionId.ifEmpty { Presets.newSessionId() }) }
@@ -585,6 +607,92 @@ class ProxyVpnService : VpnService() {
         log("tailnet-only VPN up (proxy off)" + if (lockdown()) "; \"Block connections without VPN\" is on, so nothing else has internet" else "")
         TunnelState.update {
             TunnelStatus(phase = Phase.TAILNET_ONLY, trafficBlocked = false, connectedAt = System.currentTimeMillis(), message = if (lockdown()) LOCKDOWN_MESSAGE else null)
+        }
+    }
+
+    /**
+     * The light Direct VPN: the tailnet-only VPN, shown as the chain connected, plus a check of this phone's own IP
+     * (warn only) on connect, on every network switch and every 30 minutes.
+     */
+    private suspend fun connectLight(s: AppSettings) {
+        log("chain “${s.chain.name}” is direct with the tailnet on: only the tailnet goes through the VPN")
+        connectTailnetOnly()
+        if (tun == null) return
+        // Android reports "Block connections without VPN" only once our VPN is up: with it nothing outside the VPN has
+        // internet, so the next connect (which sees it now) builds the full one.
+        if (lockdown()) {
+            log("\"Block connections without VPN\" is on: Direct goes through the full VPN instead")
+            reconnectAsync("Block connections without VPN is on")
+            return
+        }
+        light = true
+        lightChain = s.activeChain
+        TunnelState.update {
+            TunnelStatus(phase = Phase.CONNECTED, light = true, trafficBlocked = false, connectedAt = System.currentTimeMillis(),
+                profileId = "chain:" + s.chain.id, profileName = s.chain.name)
+        }
+        workers = workers + scope.launch {
+            while (true) {
+                delay(LIGHT_RECHECK_MS)
+                launchLightCheck(force = false)
+            }
+        }
+        lightNetworkCallback()
+        launchLightCheck(force = false)
+    }
+
+    /** A new network has another IP: check it (the tailnet-only VPN has no network callback of its own). */
+    private fun lightNetworkCallback() {
+        unregisterNetworkCallback()
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val known = java.util.Collections.synchronizedSet(mutableSetOf<Network>())
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            // The first callbacks list what's there (the check on connect covers them); later ones are a switch.
+            override fun onAvailable(network: Network) {
+                if (known.add(network) && light && checkJob?.isActive != true) launchLightCheck(force = false, delayMs = 3_000)
+            }
+            override fun onLost(network: Network) {
+                known.remove(network)
+                if (light) launchLightCheck(force = false, delayMs = 3_000)
+            }
+        }
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        runCatching { cm.registerNetworkCallback(req, cb) }.onSuccess { netCallback = cb }
+    }
+
+    private fun launchLightCheck(force: Boolean, delayMs: Long = 0) {
+        checkJob?.cancel()
+        checkJob = scope.launch {
+            if (delayMs > 0) delay(delayMs)
+            if (!light) return@launch
+            val s = container.settings.current()
+            if (!s.recheckOnConnect && !force) return@launch
+            TunnelState.update { it.copy(checking = true) }
+            val ip = try {
+                container.reputation.exitIp(null).ip
+            } catch (e: Exception) {
+                if (!isActive || !light) return@launch
+                TunnelState.update { it.copy(checking = false, exitIp = null, report = null, ipWarning = "Couldn't check the IP (${e.message})") }
+                return@launch
+            }
+            if (!light) return@launch
+            TunnelState.update { if (it.exitIp == ip) it else it.copy(exitIp = ip, report = null) }
+            val report = container.reputation.check(ip, force)
+            if (!isActive || !light) return@launch
+            val warning = when {
+                report.verdict == Verdict.UNKNOWN -> "No reputation source answered"
+                report.verdict.severity >= s.rotateThreshold.severity -> "IP is ${verdictWord(report.verdict)}"
+                else -> null
+            }
+            if (warning != null && report.verdict != Verdict.UNKNOWN && lightWarnedIp != ip) {
+                lightWarnedIp = ip
+                log("IP $ip is ${verdictWord(report.verdict)} (direct, warn only)")
+                notifyRotation("Your IP $ip is ${verdictWord(report.verdict)}. Apps use it directly (chain “${s.chain.name}”).")
+            }
+            TunnelState.update { it.copy(report = report, checking = false, ipWarning = warning) }
         }
     }
 
@@ -887,6 +995,7 @@ class ProxyVpnService : VpnService() {
         failedRepairs = 0
         hevBase = 0L to 0L; hevLast = 0L to 0L
         tailnetOnly = false
+        light = false
         paused = false
         TunnelState.update { if (it.phase == Phase.ERROR) it else TunnelStatus() }
     }
@@ -1097,7 +1206,7 @@ class ProxyVpnService : VpnService() {
      * after repeated repairs that didn't help, reconnects from scratch.
      */
     private suspend fun repair(reason: String, force: Boolean = false) {
-        if (!TunnelState.status.value.isActive) return
+        if (!TunnelState.status.value.isActive || light) return
         val now = System.currentTimeMillis()
         if (!force && now - lastRepairAt < 60_000) return
         lastRepairAt = now
@@ -1532,6 +1641,19 @@ class ProxyVpnService : VpnService() {
                 .addAction(0, "Disconnect", servicePending(ACTION_DISCONNECT, 2))
                 .build()
         }
+        if (s.light) {
+            val verdict = s.report?.verdict?.takeIf { it != Verdict.UNKNOWN }?.let(::verdictWord)
+            return NotificationCompat.Builder(this, App.CHANNEL_VPN)
+                .setSmallIcon(R.drawable.ic_shield)
+                .setContentTitle("Direct · tailnet on")
+                .setContentText(listOfNotNull(s.exitIp, verdict, tailnetLine()).joinToString(" · "))
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
+                .addAction(0, "Disconnect", servicePending(ACTION_DISCONNECT, 2))
+                .build()
+        }
         if (s.phase == Phase.TAILNET_ONLY) {
             return NotificationCompat.Builder(this, App.CHANNEL_VPN)
                 .setSmallIcon(R.drawable.ic_shield)
@@ -1633,5 +1755,6 @@ class ProxyVpnService : VpnService() {
         private const val KEY_CLASH_WINDOW_MS = 130_000L
         private const val KEY_CLASH_REASON = "VPN server was shared with another profile"
         private const val ENGINE_REASON = "tunnel engine"
+        private const val LIGHT_RECHECK_MS = 30 * 60_000L
     }
 }

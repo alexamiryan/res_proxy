@@ -43,6 +43,9 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     public var ruleChains: [RuleChainStatus]?
     /// PAUSED: when the proxy comes back by itself (ms). Traffic goes direct (the real IP) until then.
     public var pausedUntil: Int64?
+    /// CONNECTED as the light Direct tunnel (`AppSettings.directLight`): only the tailnet goes through it, apps use the
+    /// phone's own network and IP (checked, warn only). No gate, health loop, kill switch or traffic counters.
+    public var light: Bool?
 
     public init(phase: Phase = .DISCONNECTED, message: String? = nil) { self.phase = phase; self.message = message }
 

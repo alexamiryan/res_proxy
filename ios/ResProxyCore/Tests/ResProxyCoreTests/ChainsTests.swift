@@ -215,6 +215,25 @@ final class ChainsTests: XCTestCase {
         XCTAssertEqual(back.chains.map(\.id), ["c", "a", "b"])
         XCTAssertEqual(back.activeChain, "b")
     }
+
+    func testDirectLight() throws {
+        var s = try decode(#"{"schema":4,"activeChain":"d","chains":[{"id":"d","hops":[]},{"id":"v","hops":[{"kind":"VPN","vpn":"mullvad:se"}]}]}"#)
+        XCTAssertFalse(s.directLight) // tailnet off
+        s.tailnet.enabled = true
+        XCTAssertTrue(s.directLight)
+        s.activeChain = "v"
+        XCTAssertFalse(s.directLight) // has a hop
+        s.activeChain = "d"
+        s.chains[0].dns = ChainDns(mode: .TAILNET)
+        XCTAssertTrue(s.directLight) // tailnet names are answered by the light tunnel too
+        s.chains[0].dns = ChainDns(mode: .CUSTOM, servers: ["1.1.1.1"])
+        XCTAssertFalse(s.directLight) // custom DNS needs all traffic
+        s.chains[0].dns = ChainDns()
+        s.rules = [Rule(match: ["example.com"], target: Rule.BLOCK)]
+        XCTAssertFalse(s.directLight)
+        s.rules[0].enabled = false
+        XCTAssertTrue(s.directLight)
+    }
 }
 
 final class ImportsTests: XCTestCase {

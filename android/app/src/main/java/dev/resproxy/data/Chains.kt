@@ -154,6 +154,16 @@ fun AppSettings.dnsAddresses(c: Chain): List<String> {
     }
 }
 
+/**
+ * The active chain runs as the light tunnel (shared/FORMAT.md → Chains, Direct with the tailnet): no hops, the tailnet on,
+ * automatic or tailnet DNS (tailnet names answered by the VPN, the rest by the network's DNS) and no site rule. Only the tailnet (and accepted subnet routes) goes into the VPN, everything else goes
+ * direct with the phone's own IP, which is still checked (warn only). The service also needs "Block connections
+ * without VPN" off (with it, nothing outside the VPN would have internet).
+ */
+val AppSettings.directLight: Boolean
+    get() = chain.hops.isEmpty() && tailnet.enabled && dnsAddresses(chain).let { it.isEmpty() || it == listOf(DNS_TAILNET) } &&
+        rules.none { it.enabled && it.match.isNotEmpty() }
+
 /** The engine's DNS entry for the tailnet's own DNS settings (its nameservers and split DNS). */
 const val DNS_TAILNET = "tailnet"
 

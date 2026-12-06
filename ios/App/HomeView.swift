@@ -60,7 +60,8 @@ struct HomeView: View {
                         .padding(.top, 4)
                 }
                 if active, let w = st.ipWarning {
-                    Label("\(w) — traffic is not blocked", systemImage: "exclamationmark.triangle.fill")
+                    Label(st.light == true ? "Your network's \(w.prefix(1).lowercased() + w.dropFirst())" : "\(w) — traffic is not blocked",
+                          systemImage: "exclamationmark.triangle.fill")
                         .font(.subheadline.weight(.medium)).foregroundStyle(Brand.pending)
                         .padding(.top, 4)
                 }
@@ -151,7 +152,9 @@ struct HomeView: View {
         case .DISCONNECTED: return "Not connected"
         case .TAILNET_ONLY: return "Proxy off · tailnet on"
         case .CONNECTING: return "Connecting…"
-        case .CONNECTED: return !st.trafficBlocked ? "Connected" : st.checking ? "Checking IP · traffic blocked" : "Traffic blocked"
+        case .CONNECTED:
+            if st.light == true { return "Direct · tailnet on" }
+            return !st.trafficBlocked ? "Connected" : st.checking ? "Checking IP · traffic blocked" : "Traffic blocked"
         case .ROTATING: return "Getting a new IP…"
         case .PROXY_DOWN: return hasProxy ? "Proxy down · traffic blocked" : "Connection down · traffic blocked"
         case .ERROR: return "Connection failed"
@@ -359,7 +362,7 @@ struct ConnectionCard: View {
     var body: some View {
         let st = status
         Card(spacing: 4) {
-            CardLabel("Exit IP")
+            CardLabel(st.light == true ? "Your IP" : "Exit IP")
             Text(st.exitIp ?? (st.checking ? "Detecting…" : "—"))
                 .font(.title2.monospaced().weight(.medium)).textSelection(.enabled)
             if let g = st.report?.geo {
@@ -369,6 +372,10 @@ struct ConnectionCard: View {
                 if !net.isEmpty { Text(net.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
             }
             if let c = st.chainName { Text((st.hops?.last == HopKind.VPN.rawValue ? "Exit: VPN " : "Through VPN: ") + c).font(.caption).foregroundStyle(Color.accentColor) }
+            if st.light == true {
+                Text("Apps use this network directly. Only the tailnet goes through ResProxy; the IP is checked after every network switch.")
+                    .font(.caption).foregroundStyle(.secondary).padding(.top, 6)
+            } else {
             Divider().padding(.vertical, 8)
             HStack {
                 Stat(label: "↓ Down", value: "\(formatBytes(st.downBps))/s")
@@ -391,6 +398,7 @@ struct ConnectionCard: View {
                 Label("Speed test", systemImage: "speedometer").font(.subheadline.weight(.medium))
             }
             .padding(.top, 8)
+            }
         }
         .sheet(isPresented: $showSpeed) { NavigationStack { SpeedTestView() } }
     }

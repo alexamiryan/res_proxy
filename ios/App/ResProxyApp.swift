@@ -15,6 +15,7 @@ struct ResProxyApp: App {
                         model.reload()
                         model.startPolling()
                         Task { await model.refreshBalances(force: false) }
+                        Task { await model.reconcileLight() }
                     } else {
                         model.stopPolling()
                     }

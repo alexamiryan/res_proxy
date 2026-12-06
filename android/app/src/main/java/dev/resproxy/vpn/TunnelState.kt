@@ -46,6 +46,11 @@ data class TunnelStatus(
     val ruleChains: List<RuleChainStatus>? = null,
     /** Apps' traffic is held back: the exit IP hasn't passed the reputation check (yet). */
     val trafficBlocked: Boolean = true,
+    /**
+     * CONNECTED as the light Direct VPN (`AppSettings.directLight`): only the tailnet goes through it, apps use the phone's
+     * own network and IP (checked, warn only). No gate, health loop or traffic counters.
+     */
+    val light: Boolean = false,
 ) {
     /** The proxy tunnel runs (connecting, up or retrying). Not while only the tailnet runs. */
     val isActive get() = phase != Phase.DISCONNECTED && phase != Phase.ERROR && phase != Phase.TAILNET_ONLY && phase != Phase.PAUSED

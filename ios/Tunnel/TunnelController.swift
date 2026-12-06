@@ -189,6 +189,105 @@ final class TunnelController {
         }
     }
 
+    // MARK: light Direct (no hops, tailnet on)
+
+    /// The active chain is Direct with the tailnet on (`AppSettings.directLight`): the tunnel is the tailnet-only one
+    /// (only tailnet ranges and accepted routes, `tailnetOnly` is true too), apps use the phone's own network and IP,
+    /// and that IP is checked in the background (warn only). Status phase CONNECTED with `light`.
+    private(set) var light = false
+    /// The IP last notified as bad (once per IP).
+    private var lightWarnedIp: String?
+
+    /// includeAllNetworks (kill switch) is on the configuration: everything would go into a tunnel that routes only the
+    /// tailnet, so the light mode can't run until the app restarts the tunnel without it.
+    private var includesAllNetworks: Bool {
+        (provider.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == true
+    }
+
+    private func connectLight(started: ((Error?) -> Void)?) async {
+        await lock.run {
+            await teardown(keepTun: true)
+            store.updateSettings(notify: false) { $0.wasConnected = true }
+            let s = store.settings()
+            let chain = s.chain
+            tailnetOnly = true
+            light = true
+            status = TunnelStatus(phase: .CONNECTED)
+            status.light = true
+            status.trafficBlocked = false
+            status.chainId = chain.id
+            status.hops = []
+            status.profileId = "chain:" + chain.id
+            status.profileName = chain.name
+            status.connectedAt = nowMs()
+            store.saveStatus(status)
+            log.info("connect: chain “\(chain.name)” [direct], light: only the tailnet goes through the tunnel")
+            await tailnet.useExit("")
+            do {
+                try await applyTailnetOnlySettings()
+            } catch {
+                tailnetOnly = false
+                light = false
+                return fail("Couldn't set up the VPN interface: \(error.localizedDescription)", started)
+            }
+            started?(nil)
+            retries = 0
+            startPathMonitor()
+            await startTailnetRelay()
+            workers = [Task { await self.lightLoop() }]
+        }
+        launchLightCheck(force: false)
+    }
+
+    /// Re-checks every 30 minutes (the IP of a mobile network changes without a switch).
+    private func lightLoop() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 30 * 60 * 1_000_000_000)
+            if Task.isCancelled || !light { return }
+            launchLightCheck(force: false)
+        }
+    }
+
+    private func launchLightCheck(force: Bool, delayNs: UInt64 = 0) {
+        checkTask?.cancel()
+        checkTask = Task { [weak self] in
+            if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
+            guard let self, !Task.isCancelled, self.light else { return }
+            await self.runLightCheck(force: force)
+        }
+    }
+
+    /// The phone's own IP (fetched outside the tunnel) and its reputation: only a warning, nothing is blocked.
+    private func runLightCheck(force: Bool) async {
+        let s = store.settings()
+        guard s.recheckOnConnect || force else { return }
+        update { $0.checking = true }
+        let ip: String
+        do {
+            ip = try await exitIp(proxy: false)
+        } catch {
+            if Task.isCancelled || !light { return }
+            update { $0.checking = false; $0.exitIp = nil; $0.report = nil; $0.ipWarning = "Couldn't check the IP (\(error.localizedDescription))" }
+            return
+        }
+        if Task.isCancelled || !light { return }
+        if ip != status.exitIp { update { $0.exitIp = ip; $0.report = nil } }
+        let report = await check(ip, force: force)
+        if Task.isCancelled || !light { return }
+        var warning: String?
+        if report.verdict == .UNKNOWN {
+            warning = "No reputation source answered"
+        } else if report.verdict.severity >= s.rotateThreshold.severity {
+            warning = "IP is \(report.verdict.word)"
+            if lightWarnedIp != ip {
+                lightWarnedIp = ip
+                log.info("IP \(ip) is \(report.verdict.word) (direct, warn only)")
+                notify("Your IP \(ip) is \(report.verdict.word). Apps use it directly (chain “\(s.chain.name)”).")
+            }
+        }
+        update { $0.report = report; $0.checking = false; $0.ipWarning = warning }
+    }
+
     // MARK: pause
 
     private var pauseTask: Task<Void, Never>?
@@ -268,7 +367,7 @@ final class TunnelController {
         await connect()
         // A pause with the kill switch on restarted the tunnel without includeAllNetworks (the app can't change it
         // from here): say so until the user reconnects from the app.
-        if store.settings().killSwitch, (provider.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == false {
+        if store.settings().killSwitch, !light, (provider.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == false {
             log.warning("pause over: kill switch only partly on (includeAllNetworks off until reconnected from the app)")
             notify("The proxy is back. Turn ResProxy off and on once to restore the full kill switch.", title: "Pause over", id: "pause")
         }
@@ -341,6 +440,8 @@ final class TunnelController {
             }
             return
         }
+        // Light Direct: the settings change (tailnet off) reconnects as the full tunnel.
+        if light && !tailnet.enabled { return }
         if !tailnet.enabled, let until = store.pausedUntil() {
             // Paused: still paused, now without the tailnet's routes.
             Task { await lock.run { await enterPause(until, started: nil) } }
@@ -463,6 +564,20 @@ final class TunnelController {
     }
 
     private func applySettings() async {
+        let s = store.settings()
+        if light {
+            // Another chain, a hop, a rule, a chain DNS or the tailnet off: the full tunnel (or another light one).
+            if !s.directLight || s.activeChain != status.chainId {
+                log.info("settings changed: leaving the light Direct tunnel")
+                await connect()
+            }
+            return
+        }
+        if status.isActive && s.directLight && !includesAllNetworks {
+            log.info("settings changed: the chain now runs as the light Direct tunnel")
+            await connect()
+            return
+        }
         guard let built = builtWith, status.isActive else { return }
         if upstreamUp { await rules.apply() }
         let action = store.settings().chain.badIpAction ?? .BLOCK
@@ -495,6 +610,7 @@ final class TunnelController {
     /// New or removed API keys change which sources a report has: re-check the current IP right away.
     private func apiKeysChanged() {
         reportCache.removeAll()
+        if light { launchLightCheck(force: true); return }
         if status.phase == .CONNECTED && !status.checking {
             log.info("API keys changed, re-checking reputation")
             launchCheck(force: true)
@@ -508,6 +624,10 @@ final class TunnelController {
             // Paused (a retry, an extension restart, on-demand): stay paused until it ends by itself.
             await lock.run { await enterPause(until, started: started) }
             return
+        }
+        if store.settings().directLight {
+            if !includesAllNetworks { return await connectLight(started: started) }
+            log.info("Direct with the tailnet runs light only without the kill switch's includeAllNetworks: full tunnel until the app restarts it")
         }
         await lock.run {
             // Network settings stay applied (same utun) across a reconnect, so nothing leaks meanwhile.
@@ -829,6 +949,7 @@ final class TunnelController {
         failedRepairs = 0
         hevBase = (0, 0); hevLast = (0, 0)
         tailnetOnly = false
+        light = false
         if status.phase != .ERROR { status = TunnelStatus() }
         await rules.stop()
         if !keepTun { store.saveStatus(status); await tailnet.useExit("") }
@@ -967,7 +1088,11 @@ final class TunnelController {
                 self.tailnet.networkChanged(iface: ifaces.first, switched: switched)
                 if switched {
                     log.info("network switched to \(ifaces.first ?? "?")")
-                    if self.tailnetOnly { lost = false; lastIfaces = ifaces; return }
+                    if self.tailnetOnly {
+                        // Light Direct: the new network has another IP.
+                        if self.light { self.launchLightCheck(force: false, delayNs: 3_000_000_000) }
+                        lost = false; lastIfaces = ifaces; return
+                    }
                     pending?.cancel()
                     pending = Task { try? await Task.sleep(nanoseconds: 2_000_000_000); if !Task.isCancelled { await self.repair("network changed", force: true) } }
                 }
@@ -985,14 +1110,14 @@ final class TunnelController {
             if store.pausedUntil() == nil { Task { await self.endPause() } }
             return
         }
-        guard status.isActive else { return }
+        guard status.isActive, !light else { return }
         Task { await self.repair("device woke up", force: false, probeFirst: true) }
     }
 
     /// Rebuilds VPN chain, relay and tunnel engine while keeping the TUN up. Rate-limited unless `force`; after
     /// repeated repairs that didn't help, reconnects from scratch.
     private func repair(_ reason: String, force: Bool = false, probeFirst: Bool = false) async {
-        guard status.isActive else { return }
+        guard status.isActive, !light else { return }
         if probeFirst, upstreamUp, (try? await Bridge.call("probe")) != nil { return }
         let now = Date()
         if !force && now.timeIntervalSince(lastRepairAt) < 60 { return }
@@ -1300,7 +1425,7 @@ final class TunnelController {
     /// "New IP" by the user (the app asks twice first when the IP is kept): residential gets a new sticky session, ISP
     /// the account's next ISP proxy, mobile a new IP from its change-IP link (or the next proxy without one).
     func rotate() {
-        guard status.isActive else { return }
+        guard status.isActive, !light else { return }
         guard let p = profile else {
             update { $0.message = "This chain doesn't end in a proxy: its IP can't be changed here" }
             return
@@ -1381,7 +1506,7 @@ final class TunnelController {
     private static let mobileRotateWaitNs: UInt64 = 15_000_000_000
 
     func applyLocation() {
-        guard status.isActive else { return }
+        guard status.isActive, !light else { return }
         // ISP / mobile have no location or session: a changed selection arrives as a settings change (rebuild).
         guard store.settings().proxyType == .RESIDENTIAL else { return }
         Task {
@@ -1392,6 +1517,7 @@ final class TunnelController {
     }
 
     func recheck() {
+        if light { return launchLightCheck(force: true) }
         guard status.isActive else { return }
         launchCheck(force: true)
     }
@@ -1551,11 +1677,11 @@ final class TunnelController {
         }
     }
 
-    private func exitIp() async throws -> String {
+    private func exitIp(proxy: Bool = true) async throws -> String {
         var last: Error = UserError("no answer")
         for url in Reputation.ipEcho {
             do {
-                let r = try await Bridge.fetch(HTTPRequest(url: url), proxy: true)
+                let r = try await Bridge.fetch(HTTPRequest(url: url), proxy: proxy)
                 guard r.ok else { throw UserError("HTTP \(r.status)") }
                 let ip = Reputation.parseEcho(r.body)
                 if !ip.isEmpty { return ip }

@@ -411,7 +411,7 @@ private fun phaseLabel(s: TunnelStatus) = when (s.phase) {
     // The power button is the proxy's; the tailnet has its own card.
     Phase.DISCONNECTED, Phase.TAILNET_ONLY -> "Not connected"
     Phase.CONNECTING -> "Connecting…"
-    Phase.CONNECTED -> if (!s.trafficBlocked) "Connected" else if (s.checking) "Checking IP · traffic blocked" else "Traffic blocked"
+    Phase.CONNECTED -> if (s.light) "Direct · tailnet on" else if (!s.trafficBlocked) "Connected" else if (s.checking) "Checking IP · traffic blocked" else "Traffic blocked"
     Phase.ROTATING -> "Getting a new IP…"
     Phase.PROXY_DOWN -> "Proxy down · traffic blocked"
     Phase.ERROR -> "Connection failed"
@@ -422,7 +422,7 @@ private fun phaseLabel(s: TunnelStatus) = when (s.phase) {
 private fun ConnectionCard(s: TunnelStatus) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp)) {
-            Text("Exit IP", style = MaterialTheme.typography.labelMedium)
+            Text(if (s.light) "Your IP" else "Exit IP", style = MaterialTheme.typography.labelMedium)
             Text(s.exitIp ?: if (s.checking) "Detecting…" else "—", style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Monospace)
             s.report?.geo?.let { g ->
                 val place = listOfNotNull(g.city, g.region, g.country).distinct().joinToString(", ")
@@ -431,13 +431,18 @@ private fun ConnectionCard(s: TunnelStatus) {
                 if (net.isNotEmpty()) Text(net, style = MaterialTheme.typography.bodySmall)
             }
             s.ipWarning?.let {
-                Text("$it — traffic goes anyway (warn only)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                Text(if (s.light) "Your network's ${it.replaceFirstChar(Char::lowercase)}" else "$it — traffic goes anyway (warn only)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
             s.exitName?.let {
                 Text("Through exit node: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
             }
             s.chainName?.let {
                 Text("Through VPN: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            }
+            if (s.light) {
+                Text("Apps use this network directly. Only the tailnet goes through ResProxy; the IP is checked after every network switch.",
+                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp))
+                return@Column
             }
             HorizontalDivider(Modifier.padding(vertical = 12.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
