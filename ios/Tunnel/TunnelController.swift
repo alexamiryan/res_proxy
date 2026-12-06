@@ -958,14 +958,15 @@ final class TunnelController {
         var lastIfaces: [String] = []
         var pending: Task<Void, Never>?
         m.pathUpdateHandler = { [weak self] path in
-            let ifaces = path.availableInterfaces.map(\.name)
+            let ifaces = path.availableInterfaces.map(\.name).filter { !$0.hasPrefix("utun") && !$0.hasPrefix("ipsec") }
             Task { @MainActor in
                 guard let self else { return }
                 if path.status != .satisfied { lost = true; return }
                 // The first update just lists what's there; a different network after one, or after a loss, is a switch.
-                if !lastIfaces.isEmpty && (lost || ifaces.first != lastIfaces.first) {
+                let switched = !lastIfaces.isEmpty && (lost || ifaces.first != lastIfaces.first)
+                self.tailnet.networkChanged(iface: ifaces.first, switched: switched)
+                if switched {
                     log.info("network switched to \(ifaces.first ?? "?")")
-                    self.tailnet.networkChanged()
                     if self.tailnetOnly { lost = false; lastIfaces = ifaces; return }
                     pending?.cancel()
                     pending = Task { try? await Task.sleep(nanoseconds: 2_000_000_000); if !Task.isCancelled { await self.repair("network changed", force: true) } }

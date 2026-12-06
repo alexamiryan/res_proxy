@@ -11,7 +11,7 @@ package main
 //	tailnetStatus            {running, state, authUrl, ips, dnsName, magicDnsSuffix, keyExpiry, peers, error, …}
 //	tailnetLookup {name}     DNS for the tailnet-only tunnel: {match, ips}
 //	tailnetIsHost {host}     {match}
-//	tailnetNetworkChanged    re-check interfaces and paths now (network switch)
+//	tailnetNetworkChanged    {iface, inject}: the path monitor's interface; inject = re-check paths now (a switch)
 //	tailnetLog               the node's last log lines (diagnostics)
 //	tailnetExitNodes         {nodes: [ExitNode]} devices that can be the exit node (own devices, Mullvad's)
 //	tailnetPingExit          {ms} round trip to the exit node
@@ -35,6 +35,7 @@ import (
 
 	"resproxy/wgbridge/internal/chain"
 	"resproxy/wgbridge/internal/tailnet"
+	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
 )
 
@@ -237,7 +238,21 @@ func init() {
 		return map[string]any{"match": st.tailnetRoute(a.Host) != nil}, nil
 	}
 	extraCmds["tailnetNetworkChanged"] = func(st *state, req request) (map[string]any, error) {
-		if n := currentNode(); n != nil {
+		var a struct {
+			Iface  string `json:"iface"`
+			Inject bool   `json:"inject"`
+		}
+		if err := json.Unmarshal(req.Raw, &a); err != nil {
+			return nil, err
+		}
+		// Inside a packet tunnel the routing table's default route is our own utun, and the extension's delegate
+		// interface stays the one it started on: tailscale never sees Wi-Fi ↔ cellular switches as major changes, so
+		// magicsock kept its old socket and endpoints for minutes (dials to subnet routes timed out after a switch
+		// until the node restarted). Tailscale's own app tells netmon the path monitor's interface the same way.
+		if a.Iface != "" {
+			netmon.UpdateLastKnownDefaultRouteInterface(a.Iface)
+		}
+		if n := currentNode(); n != nil && a.Inject {
 			n.NetworkChanged()
 		}
 		return nil, nil

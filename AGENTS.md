@@ -293,7 +293,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   Dial watchdog: the node reports dials to known devices that failed since the last one that worked (`dialFails`,
   `dialError`, `dialFailingAt` in its status); `TailnetNode.watchDials` logs them and, after ≥3 failures to ≥2 different addresses over ≥45 s,
   dumps the node's log tail into diag.log and restarts the node once per run of failures (at most every 10 min; seen:
-  tailnet hung after several Wi-Fi ↔ cellular switches until turned off and on). Android has the status fields, no watchdog yet.
+  tailnet hung after several Wi-Fi ↔ cellular switches until turned off and on). Within 3 min of a network switch it
+  restarts after ≥3 failures over 15 s, even to one address (a camera behind a subnet router). Android has the status fields, no watchdog yet.
   Proxy and tailnet are independent: `PacketTunnelProvider` starts `connectTailnetOnly` (phase `TAILNET_ONLY`, not
   `isActive`) when the app passes `mode: tailnet` or the proxy is off with the tailnet on; Disconnect with the tailnet
   on sends `proxyOff`, Connect from tailnet-only `proxyOn`: the same utun, but hev and the relay are rebuilt
@@ -654,6 +655,12 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   Mullvad chain got it killed at 48 MB (Go heap 33 MB, past the soft limit): gVisor's per-connection TCP buffers grow
   to 4 MB each. The iOS bridge caps them (`chain.NetstackLimits` in `internal/chain/netstack_tune.go`, send 256 KB / receive 512 KB, set
   through the unexported stack field, guarded by `TestTuneNetstack`), and the relay's copy buffers are pooled.
+- **tsnet can't see network switches from inside a tunnel.** The default route is our utun and the extension's
+  delegate interface stays the one it started on, so Wi-Fi ↔ 5G wasn't a major change: magicsock kept its old socket
+  and endpoints for minutes and dials to peers / subnet routes timed out (late SYN-ACKs: "packet was not handled").
+  The path monitor sends its interface with every update (`tailnetNetworkChanged {iface, inject}` →
+  `netmon.UpdateLastKnownDefaultRouteInterface`, as Tailscale's own app does); Android does the same from its network
+  callback (`Tailnet.setDefaultInterface`, the underlying network's interface).
 - tsnet in the extension: `netns.SetDisableBindConnToInterface(true)` (`tailnet_ios.go`). Otherwise tailscale binds its
   sockets to the "default route" interface, which is our own utun while the proxy runs, and loops into the tunnel.
 - **`Bridge.call` arguments must not be named `id` or `cmd`**: they are the request envelope's, and `Bridge.call` set

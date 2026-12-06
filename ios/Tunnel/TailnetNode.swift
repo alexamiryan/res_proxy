@@ -169,10 +169,17 @@ final class TailnetNode {
     }
 
     /// Network switch: tell the node to re-check paths now.
-    func networkChanged() {
-        guard info.running else { return }
-        Task { _ = try? await Bridge.call("tailnetNetworkChanged") }
+    /// The path monitor's interface (every update) and whether it was a switch. Tailscale can't see switches from inside
+    /// the tunnel by itself (the default route is our utun), so without this its paths stayed on the old network for
+    /// minutes and dials to devices and subnet routes timed out.
+    func networkChanged(iface: String?, switched: Bool) {
+        if switched { switchedAt = Date() }
+        let inject = switched && info.running
+        Task { _ = try? await Bridge.call("tailnetNetworkChanged", ["iface": iface ?? "", "inject": inject]) }
     }
+
+    /// The last network switch: dials failing right after one restart the node sooner (see watchDials).
+    private var switchedAt = Date.distantPast
 
     func recentLog() async -> String {
         (try? await Bridge.call("tailnetLog"))?["text"] as? String ?? ""
@@ -219,8 +226,9 @@ final class TailnetNode {
     /// of failures restarts the node, as that off/on did.
     private func watchDials(_ st: TailnetStatus) {
         if st.dialFails == 0 {
-            if loggedFails > 0 { log.info("tailnet: dials work again") }
-            loggedFails = 0
+            // A restarted node starts with no failures too: only say so once something got through.
+            if loggedFails > 0 && st.outboundConns > 0 { log.info("tailnet: dials work again"); loggedFails = 0 }
+            if !restartedForFails { loggedFails = 0 }
             // A restarted node starts with no failures: only a dial that worked ends the run (a device that is
             // simply offline must not restart the node over and over).
             if st.outboundConns > 0 { restartedForFails = false }
@@ -233,8 +241,13 @@ final class TailnetNode {
         let failingFor = Double(nowMs() - st.dialFailingAt) / 1000
         // Failures to one address are most likely that device being offline: a restart wouldn't help and would drop
         // every other tailnet connection.
-        guard st.running, !restartedForFails, st.dialFails >= 3, st.dialFailTargets >= 2, failingFor >= 45,
-              Date().timeIntervalSince(watchdogAt) > 600 else { return }
+        // Within 3 minutes of a network switch failures are most likely the switch (even to a single device, e.g.
+        // a camera behind a subnet router): restart sooner and regardless of the 10-minute limit.
+        let afterSwitch = Date().timeIntervalSince(switchedAt) < 180 && st.dialFailingAt >= Int64(switchedAt.timeIntervalSince1970 * 1000)
+        let due = afterSwitch ? (st.dialFails >= 3 && failingFor >= 15)
+            : (st.dialFails >= 3 && st.dialFailTargets >= 2 && failingFor >= 45 && Date().timeIntervalSince(watchdogAt) > 600)
+        guard st.running, !restartedForFails, due else { return }
+        if afterSwitch { switchedAt = .distantPast }
         restartedForFails = true
         watchdogAt = Date()
         log.warning("tailnet: dials keep failing for \(Int(failingFor)) s (\(st.dialError)); restarting the node")

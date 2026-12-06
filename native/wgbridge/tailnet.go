@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	"resproxy/wgbridge/internal/tailnet"
+	"tailscale.com/net/netmon"
 )
 
 // Tailnet node (JNI surface of dev.resproxy.net.Tailnet). Its own state and lock: the WireGuard chain's start/stop
@@ -178,6 +179,14 @@ func Java_dev_resproxy_net_Tailnet_nativeSocks(env *C.JNIEnv, cls C.jclass) C.js
 //export Java_dev_resproxy_net_Tailnet_nativeSetInterfaces
 func Java_dev_resproxy_net_Tailnet_nativeSetInterfaces(env *C.JNIEnv, cls C.jclass, spec C.jstring) {
 	tailnet.SetInterfaces(goStr(env, spec))
+}
+
+// nativeSetDefaultInterface: the underlying network's interface. netmon's default route on Android is only what the
+// app reports; without it Wi-Fi ↔ cellular switches didn't count as major changes (no rebind, stale paths).
+//
+//export Java_dev_resproxy_net_Tailnet_nativeSetDefaultInterface
+func Java_dev_resproxy_net_Tailnet_nativeSetDefaultInterface(env *C.JNIEnv, cls C.jclass, name C.jstring) {
+	netmon.UpdateLastKnownDefaultRouteInterface(goStr(env, name))
 }
 
 //export Java_dev_resproxy_net_Tailnet_nativeNetworkChanged

@@ -222,6 +222,12 @@ object Tailnet : TailnetRoute {
         if (available && running) nativeNetworkChanged()
     }
 
+    /** The underlying network's interface (not the VPN's). tsnet only sees a switch as one that needs new sockets and
+     *  paths when the default interface changes, and on Android it can't find it by itself (as Tailscale's app does). */
+    fun setDefaultInterface(name: String?) {
+        if (available && !name.isNullOrEmpty()) nativeSetDefaultInterface(name)
+    }
+
     data class Iface(
         val name: String, val index: Int, val mtu: Int, val up: Boolean, val loopback: Boolean, val p2p: Boolean,
         val multicast: Boolean, val addresses: List<Pair<InetAddress, Int>>,
@@ -279,6 +285,7 @@ object Tailnet : TailnetRoute {
     @JvmStatic private external fun nativeLookup(name: String): String
     @JvmStatic private external fun nativeSetInterfaces(spec: String)
     @JvmStatic private external fun nativeNetworkChanged()
+    @JvmStatic private external fun nativeSetDefaultInterface(name: String)
     @JvmStatic private external fun nativeExitNodes(): String
     @JvmStatic private external fun nativeSetExitNode(id: String): String
     @JvmStatic private external fun nativeExitReady(): Boolean

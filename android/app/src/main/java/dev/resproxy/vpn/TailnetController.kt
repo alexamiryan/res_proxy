@@ -189,6 +189,7 @@ class TailnetController(
         }
         registerNetworkCallback()
         Tailnet.reportInterfaces(TUN_ADDRESSES)
+        Tailnet.setDefaultInterface(underlyingInterface())
         val host = spec.s.hostname.trim().ifEmpty { defaultHostname() }
         runCatching { startingMarker.writeText(System.currentTimeMillis().toString()) }
         val err = Tailnet.start(
@@ -336,6 +337,14 @@ class TailnetController(
         }
     }
 
+    /** The default network's interface (wlan0, rmnet…): the app is outside its own VPN, so this is the real one. */
+    private fun underlyingInterface(): String? = runCatching {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val n = cm.activeNetwork ?: return@runCatching null
+        if (cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) null
+        else cm.getLinkProperties(n)?.interfaceName
+    }.getOrNull()
+
     /** tsnet's own network monitor polls slowly on Android; tell it about switches right away. */
     private fun registerNetworkCallback() {
         if (netCallback != null) return
@@ -347,6 +356,7 @@ class TailnetController(
         val cb = object : ConnectivityManager.NetworkCallback() {
             private fun changed() {
                 Tailnet.reportInterfaces(TUN_ADDRESSES)
+                Tailnet.setDefaultInterface(underlyingInterface())
                 Tailnet.networkChanged()
             }
             override fun onAvailable(network: Network) = changed()
