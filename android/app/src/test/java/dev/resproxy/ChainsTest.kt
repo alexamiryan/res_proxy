@@ -11,6 +11,7 @@ import dev.resproxy.data.ChainDns
 import dev.resproxy.data.DnsServer
 import dev.resproxy.data.dnsAddresses
 import dev.resproxy.data.directLight
+import dev.resproxy.data.tailnetOffEverywhere
 import dev.resproxy.data.Rule
 import dev.resproxy.data.TailnetSettings
 import dev.resproxy.data.removeDnsServer
@@ -156,5 +157,8 @@ class ChainsTest {
         b = s; s = s.copy(rules = listOf(Rule(match = listOf("example.com"), target = "e"))).reconcile(b)
         assertTrue(s.tailnet.enabled) // a site rule's chain needs it
         assertEquals(false, s.chains[0].tailnet)
+        b = s; s = s.copy(rules = emptyList()).tailnetOffEverywhere().reconcile(b)
+        assertEquals(listOf(false, false, true), s.chains.map { it.tailnet })
+        assertFalse(s.tailnet.enabled)
     }
 }

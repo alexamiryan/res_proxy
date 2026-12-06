@@ -1,5 +1,6 @@
 package dev.resproxy.vpn
 
+import dev.resproxy.data.tailnetOffEverywhere
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
@@ -266,7 +267,7 @@ class TailnetController(
             stopLocked()
             e
         }
-        settings.update { it.copy(tailnet = it.tailnet.copy(enabled = false)) }
+        settings.update { it.tailnetOffEverywhere() }
         lock.withLock {
             dir.deleteRecursively()
             secrets.clear()

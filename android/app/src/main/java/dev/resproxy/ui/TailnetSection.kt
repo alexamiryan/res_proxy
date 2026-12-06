@@ -157,8 +157,8 @@ private fun TailnetSetup(s: AppSettings, update: ((AppSettings) -> AppSettings) 
     val canAdd = method == SignIn.BROWSER || keyLooksRight
 
     Hint(
-        "Add this phone to your Tailscale network. Apps on it then reach your other devices by name, whether the proxy " +
-            "is on or off. The Tailscale app isn't needed.",
+        "Add this phone to your Tailscale network. Apps on it then reach your other devices by name while ResProxy is " +
+            "on, in the chains you turn the tailnet on for. Adding it turns ResProxy on. The Tailscale app isn't needed.",
         Modifier.padding(horizontal = 16.dp),
     )
 
@@ -265,7 +265,7 @@ private fun TailnetJoined(s: AppSettings, joinedAs: String?, update: ((AppSettin
             }
         }
         if (st != null && st.error.isNotEmpty() && !st.running && !st.needsLogin) Hint(st.error)
-        if (tunnel.phase == Phase.TAILNET_ONLY && tunnel.message != null) Hint(tunnel.message!!)
+        if ((tunnel.phase == Phase.TAILNET_ONLY || tunnel.phase == Phase.ERROR) && tunnel.message != null) Hint(tunnel.message!!)
         if (st != null && st.running && st.keyExpiry > 0) {
             GroupDivider()
             SettingRow(

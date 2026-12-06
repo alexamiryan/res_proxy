@@ -268,6 +268,14 @@ final class ChainsTests: XCTestCase {
         XCTAssertEqual(s.chains[0].tailnet, false)
         let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
         XCTAssertEqual(back.chains.map(\.tailnet), [false, true, true])
+        // Leaving the tailnet: off everywhere but where an exit node needs it.
+        before = s
+        s.rules = []
+        s.chains[1].tailnet = true
+        s.tailnetOffEverywhere()
+        s.reconcile(before: before)
+        XCTAssertEqual(s.chains.map(\.tailnet), [false, false, true])
+        XCTAssertFalse(s.tailnet.enabled)
     }
 }
 

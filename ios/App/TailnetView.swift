@@ -49,7 +49,7 @@ private struct TailnetSetup: View {
 
     var body: some View {
         Section {
-            Text("Add this iPhone to your Tailscale network. Apps on it then reach your other devices by name, whether the proxy is on or off. The Tailscale app isn't needed.")
+            Text("Add this iPhone to your Tailscale network. Apps on it then reach your other devices by name while ResProxy is on, in the chains you turn the tailnet on for. The Tailscale app isn't needed.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
         Section("How to add this iPhone") {
@@ -78,7 +78,7 @@ private struct TailnetSetup: View {
             }
             .disabled(busy || (method == .key && !keyOk))
         } footer: {
-            Text("iOS runs one VPN at a time: if the Tailscale app's VPN is on, turn it off.")
+            Text("Adding it turns ResProxy on with the current chain. iOS runs one VPN at a time: if the Tailscale app's VPN is on, turn it off.")
         }
         TailnetAdvanced(joined: false)
     }
@@ -121,6 +121,10 @@ private struct TailnetJoined: View {
             .tint(Brand.green)
             if let st, st.needsLogin, !st.authUrl.isEmpty, let url = URL(string: st.authUrl) {
                 Button("Finish signing in") { openURL(url) }
+            }
+            if !model.isActive, let e = model.error {
+                // ResProxy couldn't start (e.g. the chain's proxy has no account yet): the node can't run without it.
+                Text(e).font(.footnote).foregroundStyle(Brand.down)
             }
             if model.settings.tailnet.enabled, let st, st.needsLogin, model.tailnetJoined == nil {
                 Button("Cancel", role: .destructive) { Task { await model.setTailnetEnabled(false) } }

@@ -174,6 +174,10 @@ val AppSettings.directLight: Boolean
 /** The engine's DNS entry for the tailnet's own DNS settings (its nameservers and split DNS). */
 const val DNS_TAILNET = "tailnet"
 
+/** This phone left the tailnet: off in every chain (chains with an exit node keep it, they can't run without). */
+fun AppSettings.tailnetOffEverywhere(): AppSettings =
+    copy(chains = chains.map { it.copy(tailnet = false) }, tailnet = tailnet.copy(enabled = false))
+
 /** The tailnet node runs (while ResProxy is on): the active chain has it on, or a site rule sends traffic to a chain
  *  that does. `tailnet.enabled` mirrors this. */
 val AppSettings.tailnetNeeded: Boolean

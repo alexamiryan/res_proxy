@@ -238,6 +238,12 @@ extension AppSettings {
         tailnet.enabled = tailnetNeeded
     }
 
+    /// This device left the tailnet: off in every chain (chains with an exit node keep it, they can't run without).
+    public mutating func tailnetOffEverywhere() {
+        for i in chains.indices { chains[i].tailnet = false }
+        tailnet.enabled = false
+    }
+
     /// The tailnet node runs (while ResProxy is on): the active chain has it on, or a site rule sends traffic to a chain
     /// that does (its exit node, or tailnet names). `tailnet.enabled` mirrors this.
     public var tailnetNeeded: Bool {

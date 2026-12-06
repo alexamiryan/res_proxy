@@ -224,10 +224,11 @@ apps → TUN → hev → LocalSocksServer (no upstream) → tailnet SOCKS5 front
   only, DNS server `Tailnet.DNS` (100.100.100.100, inside 100.64/10), hev + relay with no upstream, gate or health loop,
   everything else direct. The relay answers its UDP associations itself (`localDns`): DNS only, via `net/TailnetDns.kt`
   (tailnet names from Go's `Node.Lookup`, the rest from the network's resolver, `DnsResolver.rawQuery` on API 29+). No
-  split tunnelling there (all apps but ours). `ACTION_CONNECT` turns the proxy on; Always-on and sticky restarts bring back
-  whatever is on (Always-on turns the proxy on when nothing is); `ACTION_RESUME` (keep-alive, the Tailnet page) starts
-  whatever is on only if nothing runs (toggling the tailnet must not reconnect the proxy); the tailnet toggle with the
-  proxy off starts / stops the service. Connecting without a proxy account turns the proxy back off (no retry loop). Both relays (`LocalSocksServer`, the proxy-only
+  split tunnelling there (all apps but ours). `ACTION_CONNECT` turns ResProxy on (also "Add this phone"); Always-on turns it on, sticky
+  restarts and `ACTION_RESUME` (keep-alive) bring it back only if it was on and nothing runs; the tailnet toggle only
+  edits the active chain (the node follows, light Direct / a pause reconnect for the routes). Connecting without a proxy
+  account turns it back off (no retry loop; the Tailnet page shows why). "Remove this phone" turns the tailnet off in
+  every chain (`tailnetOffEverywhere`; an exit-node chain keeps it and stays broken until the phone joins again). Both relays (`LocalSocksServer`, the proxy-only
   `LocalHttpProxy`) ask `TailnetController.route()` first, before the gate, the fake-IP / LAN checks and relay health:
   matching targets (100.64/10, fd7a:115c:a1e0::/48, names under the MagicDNS suffix, bare peer names) go to the Go
   SOCKS5 front, which dials **only known peers** (never tsnet's `Server.Loopback`/`UserDial`: those send non-tailnet

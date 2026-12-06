@@ -352,7 +352,7 @@ extension SharedStore {
         deleteSecret("tailnetStateKey")
         setTailnetJoined(nil)
         saveTailnet(TailnetInfo())
-        updateSettings { $0.tailnet.enabled = false }
+        updateSettings { $0.tailnetOffEverywhere() }
     }
 }
 
