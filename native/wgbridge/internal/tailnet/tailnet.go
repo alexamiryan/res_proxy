@@ -124,6 +124,7 @@ type Node struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wake      chan struct{} // watchBus → poll
+	started   time.Time
 
 	mu     sync.Mutex
 	status Status
@@ -232,7 +233,7 @@ func Start(cfg Config) (*Node, error) {
 		srv.Store = st
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &Node{cfg: cfg, srv: srv, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), names: map[string]netip.Addr{}, addrs: map[netip.Addr]bool{}}
+	n := &Node{cfg: cfg, srv: srv, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), started: time.Now(), names: map[string]netip.Addr{}, addrs: map[netip.Addr]bool{}}
 	srv.RegisterFallbackTCPHandler(n.inboundHandler)
 	if err := srv.Start(); err != nil {
 		cancel()
@@ -329,7 +330,7 @@ func (n *Node) poll() {
 	for {
 		n.refresh()
 		d := 15 * time.Second
-		if st := n.Status(); st.State != "Running" || !n.hasNetmap() {
+		if st := n.Status(); st.State != "Running" || (!n.hasNetmap() && time.Since(n.started) < 30*time.Second) {
 			d = 2 * time.Second
 		}
 		select {
@@ -351,11 +352,12 @@ func (n *Node) poll() {
 	}
 }
 
-// hasNetmap: control has sent this node its view of the tailnet (it knows its self node's name).
+// hasNetmap: control has sent this node its peers. Not the self node's name or the DNS config: a restarted node has
+// those from its saved state before any peer arrives.
 func (n *Node) hasNetmap() bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.status.DNSName != "" || len(n.status.Peers) > 0
+	return len(n.status.Peers) > 0
 }
 
 // watchBus wakes poll when tailscale reports a change it shows. Per-field peer patches (online, last seen, endpoints)
@@ -378,6 +380,7 @@ func (n *Node) watchBus() {
 		for {
 			nt, err := w.Next()
 			if err != nil {
+				time.Sleep(time.Second)
 				break
 			}
 			if nt.State != nil || nt.SelfChange != nil || len(nt.PeersChanged) > 0 || len(nt.PeersRemoved) > 0 || nt.LoginFinished != nil {

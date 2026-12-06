@@ -338,9 +338,9 @@ class TailnetController(
                     "connections in ${st.inboundConns} out ${st.outboundConns}")
             }
             // A restarted node says "running" at once (saved state), before control sent any device: fast until the
-            // first netmap and for 20 s after a start or a network switch, so routes reach the TUN within a second.
-            val fast = st?.running != true || (st.peers.isEmpty() && st.dnsName.isEmpty()) ||
-                System.currentTimeMillis() - fastSince < 20_000
+            // first devices arrive (at most 30 s after a start or a network switch), so routes reach the TUN within a
+            // second. Each poll serialises every peer: not faster than that, and not for longer.
+            val fast = st?.running != true || (st.peers.isEmpty() && System.currentTimeMillis() - fastSince < 30_000)
             delay(if (fast) 700 else 5_000)
         }
     }

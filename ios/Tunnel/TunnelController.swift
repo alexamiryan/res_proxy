@@ -212,7 +212,20 @@ final class TunnelController {
         var logged = [0, 0, 0]
         var loggedErr: String?
         while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 60 * 1_000_000_000)
+            // hev carries the tailnet (and, with tailnet DNS for all names, every DNS query): light Direct has no health
+            // loop, so a hev thread that ended by itself is restarted here (checked every 5 s).
+            for _ in 0..<12 {
+                try? await Task.sleep(nanoseconds: 5 * 1_000_000_000)
+                if Task.isCancelled || !light { return }
+                if hev.died {
+                    log.warning("light: hev stopped by itself; restarting it")
+                    await lock.run {
+                        guard self.light else { return }
+                        self.hev.stop()
+                        await self.startTailnetRelay()
+                    }
+                }
+            }
             if Task.isCancelled || !light { return }
             minutes += 1
             if minutes % 30 == 0 { launchLightCheck(force: false) }

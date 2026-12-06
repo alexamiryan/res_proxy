@@ -702,9 +702,12 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 - **A restarted tsnet node is "Running" at once** (saved state), before control has sent a single peer. `Node.poll`
   refreshed every 15 s once Running, so peers, subnet routes, tailnet DNS and the exit node's readiness (cached in the
   status) came 5–15 s after every connect. Now `watchBus` (IPN bus, `NotifyPeerPatches` so online / last-seen patches
-  stay small and don't wake it) refreshes on state, self and peer changes, the poll is 2 s until there is a netmap,
-  `Status()` computes `exitReady` live, and both apps poll the status every 0.7 s until the first netmap and for 20 s
-  after a start or network switch. iOS logs `tailnet: netmap N s after start` and tailscale's own lines when > 3 s.
+  stay small and don't wake it) refreshes on state, self and peer changes, the poll is 2 s until the first peers (at
+  most 30 s), `Status()` computes `exitReady` live, and both apps poll the status every 0.7 s until the first peers
+  (at most 30 s after a start or network switch; each poll serialises every peer, hundreds with Mullvad). "Has a
+  netmap" means peers: the self node's name and DNS config are there from the saved state before any peer. iOS logs
+  `tailnet: devices N s after start` and tailscale's own lines when > 3 s. Light Direct has no health loop: its
+  `lightLoop` restarts hev when its thread ended by itself (every 5 s).
 - tsnet in the extension: `netns.SetDisableBindConnToInterface(true)` (`tailnet_ios.go`). Otherwise tailscale binds its
   sockets to the "default route" interface, which is our own utun while the proxy runs, and loops into the tunnel.
 - **`Bridge.call` arguments must not be named `id` or `cmd`**: they are the request envelope's, and `Bridge.call` set

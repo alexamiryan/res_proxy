@@ -90,6 +90,12 @@ func NewPublicDNS(os DialFunc) *PublicDNS {
 	return &PublicDNS{r: r}
 }
 
+// DirectDialer dials host:port outside every tunnel, resolving host with 1.1.1.1 / 8.8.8.8 first, then the system
+// (bootstrapDialer with bootFirst).
+func DirectDialer() func(ctx context.Context, target string) (net.Conn, error) {
+	return bootstrapDialer((&net.Dialer{Timeout: 10 * time.Second}).DialContext, true)
+}
+
 // Exchange passes query q on and returns the answer (with q's ID).
 func (p *PublicDNS) Exchange(ctx context.Context, q []byte) ([]byte, error) {
 	var ps dnsmessage.Parser

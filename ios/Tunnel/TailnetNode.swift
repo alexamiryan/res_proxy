@@ -195,12 +195,12 @@ final class TailnetNode {
     private func pollLoop() async {
         while !Task.isCancelled {
             await refresh()
-            // A restarted node says "running" at once (saved state), before control sent any device: poll fast until
-            // the first netmap (devices or this node's name), and in the first 20 s after a start, so routes and DNS
-            // reach the tunnel's settings within a second instead of at the next 5 s poll.
+            // A restarted node says "running" at once (saved state, its own name and DNS config included), before
+            // control sent any device: poll fast until the first devices arrive (at most 30 s after a start or a
+            // network switch), so routes and DNS reach the tunnel's settings within a second. Each poll serialises
+            // every peer (hundreds with Mullvad): not faster than that, and not for longer.
             let st = info.status
-            let fast = info.running && (st?.running != true || (st?.peers.isEmpty == true && (st?.dnsName ?? "").isEmpty)
-                                        || Date().timeIntervalSince(fastSince) < 20)
+            let fast = info.running && (st?.running != true || (st?.peers.isEmpty != false && Date().timeIntervalSince(fastSince) < 30))
             try? await Task.sleep(nanoseconds: fast ? 700_000_000 : 5_000_000_000)
         }
     }
@@ -211,10 +211,12 @@ final class TailnetNode {
               let st = try? JSONDecoder().decode(TailnetStatus.self, from: data) else { return }
         let before = info.status
         info.status = st
-        if !netmapSeen, st.running, !st.peers.isEmpty || !st.dnsName.isEmpty {
+        let sinceStart = Date().timeIntervalSince(nodeStartedAt)
+        if !netmapSeen, st.running, !st.peers.isEmpty || sinceStart > 30 {
             netmapSeen = true
-            let dt = Date().timeIntervalSince(nodeStartedAt)
-            log.info("tailnet: netmap \(String(format: "%.1f", dt)) s after start, \(st.peers.count) device(s)")
+            let dt = sinceStart
+            log.info(st.peers.isEmpty ? "tailnet: no devices 30 s after start"
+                     : "tailnet: devices \(String(format: "%.1f", dt)) s after start, \(st.peers.count) of them")
             if dt > 3 {
                 let keys = ["control", "dns", "DNS", "fallback", "bootstrap", "dial", "netcheck", "derp", "health", "netmap", "Login", "state"]
                 let lines = await recentLog().split(separator: "\n").filter { l in keys.contains { l.contains($0) } }.suffix(60)
