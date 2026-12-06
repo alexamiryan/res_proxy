@@ -3,6 +3,7 @@ package tailnet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"time"
 
@@ -11,9 +12,13 @@ import (
 	"resproxy/wgbridge/internal/chain"
 )
 
+// ErrDNSFailed: the tailnet's nameservers didn't answer (the caller asks another resolver: Direct never loses DNS).
+var ErrDNSFailed = errors.New("the tailnet's DNS servers didn't answer")
+
 // AnswerDNS answers one raw DNS query of the light Direct tunnel with DNS "tailnet": tailnet names from the node (as
 // Tailscale's 100.100.100.100 would), everything else through fwd (the tailnet's nameservers). chain.ErrNoDNSServer
-// when the tailnet has no nameserver for the name; any other failure is a SERVFAIL answer. n may be nil (not running).
+// when the tailnet has no nameserver for the name (also while the node has no netmap yet), ErrDNSFailed (wrapped) when
+// they didn't answer within 4 s. n may be nil (not running).
 func AnswerDNS(ctx context.Context, n *Node, fwd *chain.DNSForwarder, q []byte) ([]byte, error) {
 	var m dnsmessage.Message
 	if err := m.Unpack(q); err != nil || len(m.Questions) != 1 {
@@ -25,14 +30,14 @@ func AnswerDNS(ctx context.Context, n *Node, fwd *chain.DNSForwarder, q []byte) 
 			return tailnetAnswer(m, ips)
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	resp, err := fwd.Exchange(ctx, q)
 	if errors.Is(err, chain.ErrNoDNSServer) {
 		return nil, err
 	}
 	if err != nil {
-		return reply(m, dnsmessage.RCodeServerFailure, nil)
+		return nil, fmt.Errorf("%w: %v", ErrDNSFailed, err)
 	}
 	return resp, nil
 }

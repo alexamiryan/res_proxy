@@ -142,7 +142,10 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
 - Light DNS on iOS: `matchDomains = [""]` makes 100.100.100.100 the resolver for every name (nil does that only for a
   tunnel with the default route; names went to the network's DNS). The forwarder there resolves DoH hostnames with
   1.1.1.1 first (`NewDNSForwarder(…, bootFirst)`: the system resolver is the forwarder itself); the relay counts its
-  answers (`dnsQueries` / `dnsFailed` / `dnsError` in the status, logged as `light DNS:` every minute when changed).
+  answers (`dnsQueries` / `dnsPublic` / `dnsFailed` / `dnsError` in the status, logged as `light DNS:` every minute
+  when changed). Light Direct never loses DNS: a name the tailnet's DNS can't answer (no netmap yet, node stopped or
+  restarting, its nameservers failing within 4 s: `ErrNoDNSServer` / `tailnet.ErrDNSFailed`) goes to 1.1.1.1 / 8.8.8.8
+  over TCP, directly (`chain.PublicDNS`; iOS) or to the network's resolver (Android, `nativeDnsQuery` returns "").
   The node's `onChange` also fires when the tailnet's nameservers change. A hop-less chain resolves its DoH / DoT
   servers' names with the system, then 1.1.1.1 / 8.8.8.8 (`bootstrapDialer`: the extension's lookups failed after
   network switches). A failed A query never leaves the AAAA answer alone (it was cached and dialled on 5G without IPv6).
@@ -454,8 +457,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 | `App/Assets.xcassets` | App icon (Android's launcher shield, rendered by `scripts/make-icon.swift`) and `AccentColor` |
 | `Tunnel/` | Packet tunnel: `PacketTunnelProvider`, `TunnelController`, `TailnetNode` (tailnet node lifecycle, status poll, crash guard), `Native.swift` (Go bridge + hev wrappers), `TunFd.c` |
 | `App/ChainViews.swift` | Home's chain strip (saved chains as pills: switch, rename, duplicate, delete) and route card (Phone → hops → Internet, tap a hop for its picker, × removes, Add a hop, If the IP fails Block / Warn only, DNS row opening `DnsPicker`). Hops still edited through the legacy pickers reach the active chain via `reconcile` |
-| `App/ExitNodeViews.swift` | `ExitNodePicker`: own devices, then Mullvad's by country; choosing one puts an EXIT hop first (and drops a VPN hop: VPN + exit node isn't supported yet) |
-| `App/SpeedViews.swift` | `SpeedTestView` (home → Exit IP card → Speed test): the bridge's `speedTest` (`cmd/resproxy-helper/speedtest.go`, Cloudflare `__down` / `__up`, ≤ 25 MB down + 10 MB up, 8 s each, through the chain outside the gate) and per-hop latency (`exitPingMs` from `tailnetPingExit`: disco, ICMP for Mullvad nodes; `vpnPingMs`; `proxyPingMs`), also shown on the route card's hop rows |
+| `App/ExitNodeViews.swift` | `ExitNodePicker`: a "Mullvad" row at the top (→ `MullvadCountriesView` → `MullvadCountryView`: best in the country, cities picking their best node; grouping in ResProxyCore `ExitGroup`, as in Tailscale's app), then own exit nodes; a search lists both. Choosing one puts an EXIT hop first (and drops a VPN hop: VPN + exit node isn't supported yet). Android: `ExitNodePickerDialog` pages the same way (`net/Tailnet.kt` `ExitGroup`) |
+| `App/SpeedViews.swift` | `SpeedTestView` (home → Exit IP card → Speed test): the bridge's `speedTest` (`cmd/resproxy-helper/speedtest.go`, Cloudflare `__down` / `__up`, ≤ 25 MB down + 10 MB up, 8 s each, through the chain outside the gate; light Direct: `direct`, the extension's own sockets) and per-hop latency (`exitPingMs` from `tailnetPingExit`: disco, ICMP for Mullvad nodes; `vpnPingMs`; `proxyPingMs`), also shown on the route card's hop rows |
 | `App/RulesViews.swift` | Settings → Site rules: list (toggle, reorder, delete), the rule chains' status from the tunnel, `RuleEditor` (sites one per line, target Direct / Blocked / a chain) |
 | `App/DnsViews.swift` | Settings → DNS (default DNS, saved servers: presets or custom, swipe to delete with the chains that use it), `DnsServerEditor`, `DnsPicker` (default or a chain: Default / Automatic / ordered saved servers) |
 | `App/ImportViews.swift` | Settings → Import (QR scanner, paste, file; preview then save a VPN profile / add proxies / add a chain / open the backup import), `ShareChainView` (chain strip → Share…: link + QR, VPN profile only when ticked), `onOpenURL` for `resproxy://` links and `.conf` files (`AppModel.incoming`). Core: `ResProxyCore/Imports.swift` (`Importer.classify`, `ChainShare`, `shareChain` / `importChain`) |
@@ -482,7 +485,11 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   (`import` shows the text in `RP_IMPORT`) and `RP_SCROLL=1` (Home scrolled to the bottom), e.g. `SIMCTL_CHILD_RP_DEMO=1 xcrun simctl launch <sim> dev.resproxy`,
   then `xcrun simctl io <sim> screenshot x.png`. Demo edits (chain switches etc.) stay in memory.
 - Tunnel log: Settings → Diagnostics (`diag.log` in the App Group, written by `TunnelController`'s `log`, also to the
-  unified log at notice level). devicectl can't read the App Group, so Debug builds copy `diag.log`, `status.json` and
+  unified log at notice level). `RunRecord` (end of `TunnelController.swift`) says at each start how the previous run
+  ended: a Go panic (`go-crash.txt`, the bridge's `crashOutput` → `debug.SetCrashOutput`; a Go panic exits with
+  status 2 and iOS keeps no crash report) or no stop at all (`run.json`, a heartbeat every 10 s). Stop reasons are
+  logged with their names (9 / 11 = another VPN configuration took over or ours was turned off). Crash and jetsam
+  reports: `xcrun devicectl device info files --device <udid> --domain-type systemCrashLogs`. devicectl can't read the App Group, so Debug builds copy `diag.log`, `status.json` and
   `settings.json` to the app's `Library/Caches/diag/` while the app is open:
   `xcrun devicectl device copy from --device <udid> --domain-type appDataContainer --domain-identifier dev.resproxy --source Library/Caches/diag/diag.log --destination diag.log`.
 
@@ -692,6 +699,12 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   The path monitor sends its interface with every update (`tailnetNetworkChanged {iface, inject}` →
   `netmon.UpdateLastKnownDefaultRouteInterface`, as Tailscale's own app does); Android does the same from its network
   callback (`Tailnet.setDefaultInterface`, the underlying network's interface).
+- **A restarted tsnet node is "Running" at once** (saved state), before control has sent a single peer. `Node.poll`
+  refreshed every 15 s once Running, so peers, subnet routes, tailnet DNS and the exit node's readiness (cached in the
+  status) came 5–15 s after every connect. Now `watchBus` (IPN bus, `NotifyPeerPatches` so online / last-seen patches
+  stay small and don't wake it) refreshes on state, self and peer changes, the poll is 2 s until there is a netmap,
+  `Status()` computes `exitReady` live, and both apps poll the status every 0.7 s until the first netmap and for 20 s
+  after a start or network switch. iOS logs `tailnet: netmap N s after start` and tailscale's own lines when > 3 s.
 - tsnet in the extension: `netns.SetDisableBindConnToInterface(true)` (`tailnet_ios.go`). Otherwise tailscale binds its
   sockets to the "default route" interface, which is our own utun while the proxy runs, and loops into the tunnel.
 - **`Bridge.call` arguments must not be named `id` or `cmd`**: they are the request envelope's, and `Bridge.call` set
@@ -710,6 +723,9 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   (`includeAllNetworks`) on and on-demand retrying, the phone has no network until the tunnel runs, and the tunnel
   can't run until validated. Sometimes it recovers in a minute; otherwise turn the VPN off in iOS Settings, open the
   app, reconnect. Easiest: disconnect before installing a new build.
+- Swift's synthesized `Decodable` requires every non-optional key, defaults or not: a reply decoded from Go JSON that
+  lacks a field fails as a whole (`SpeedResult` had `at` / `chainName`, which Go doesn't send: every speed test said
+  "didn't run"). Give such types an `init(from:)` with `decodeIfPresent`, as `TailnetExitNode` does.
 - SwiftUI formats numbers interpolated into `Text("…")` literals by locale (`12,000`): use `Text(verbatim:)` for ports,
   IPs and credentials.
 

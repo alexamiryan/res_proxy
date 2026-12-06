@@ -34,7 +34,7 @@ type state struct {
 	// dns: iOS light Direct tunnel with tailnet DNS: answers apps' DNS sent to localDNSAddr (localdns.go); nil = off.
 	dns atomic.Pointer[dnsHandler]
 	// Local DNS server (localdns.go): queries answered, failed (SERVFAIL), the last failure.
-	dnsN, dnsFail atomic.Int64
+	dnsN, dnsFail, dnsPublic atomic.Int64
 	dnsErr        atomic.Pointer[string]
 
 	conns   sync.Map // net.Conn → struct{}
@@ -226,7 +226,7 @@ func (s *state) status() map[string]any {
 	out["tailnetDown"] = s.ts.down.Load()
 	// DIRECT and rule-chain bytes: also in hev's totals, not the default chain's usage.
 	if s.dns.Load() != nil {
-		out["dnsQueries"], out["dnsFailed"] = s.dnsN.Load(), s.dnsFail.Load()
+		out["dnsQueries"], out["dnsFailed"], out["dnsPublic"] = s.dnsN.Load(), s.dnsFail.Load(), s.dnsPublic.Load()
 		if e := s.dnsErr.Load(); e != nil {
 			out["dnsError"] = *e
 		}

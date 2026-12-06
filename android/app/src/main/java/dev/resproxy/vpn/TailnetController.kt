@@ -108,6 +108,8 @@ class TailnetController(
      * whenever the node (re)starts, cleared when the service tears down or runs without an exit node.
      */
     @Volatile private var desiredExit = ""
+    /** The node started or the network switched: the status is polled fast for a while after (routes, DNS). */
+    @Volatile private var fastSince = 0L
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var enabled = false
 
@@ -210,6 +212,7 @@ class TailnetController(
         } else {
             settleJob?.cancel()
             settleJob = job?.let { j -> CoroutineScope(j).launch { delay(SETTLE_MS); startingMarker.delete() } }
+            fastSince = System.currentTimeMillis()
             DiagLog.log("tailnet: started as $host (" + (spec.s.controlUrl.trim().ifEmpty { "Tailscale" }) + ")")
             // The pref lives in the node's state: a node that ran with an exit node before keeps it unless told otherwise.
             Tailnet.setExitNode(desiredExit)?.let { DiagLog.log("tailnet: exit node ${desiredExit.ifEmpty { "none" }}: $it") }
@@ -334,7 +337,11 @@ class TailnetController(
                 DiagLog.log("tailnet: ${st.state}, ${st.peers.count { it.online }}/${st.peers.size} devices online, " +
                     "connections in ${st.inboundConns} out ${st.outboundConns}")
             }
-            delay(if (st?.running == true) 5_000 else 1_500)
+            // A restarted node says "running" at once (saved state), before control sent any device: fast until the
+            // first netmap and for 20 s after a start or a network switch, so routes reach the TUN within a second.
+            val fast = st?.running != true || (st.peers.isEmpty() && st.dnsName.isEmpty()) ||
+                System.currentTimeMillis() - fastSince < 20_000
+            delay(if (fast) 700 else 5_000)
         }
     }
 
@@ -359,6 +366,7 @@ class TailnetController(
                 Tailnet.reportInterfaces(TUN_ADDRESSES)
                 Tailnet.setDefaultInterface(underlyingInterface())
                 Tailnet.networkChanged()
+                fastSince = System.currentTimeMillis()
             }
             override fun onAvailable(network: Network) = changed()
             override fun onLost(network: Network) = changed()

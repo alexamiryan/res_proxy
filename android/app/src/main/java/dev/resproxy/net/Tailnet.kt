@@ -90,6 +90,32 @@ data class TailnetExitNode(
         else dnsName.substringBefore('.').ifEmpty { name }
 }
 
+/** Mullvad's exit nodes grouped as Tailscale's app shows them (countries, then cities), as on iOS (`ExitGroup`). */
+data class ExitGroup(val name: String, val code: String, val nodes: List<TailnetExitNode>) {
+    /** The node Tailscale picks for a place: online, then the highest Mullvad priority. */
+    val best: TailnetExitNode? get() = nodes.firstOrNull()
+
+    companion object {
+        private fun ordered(ns: List<TailnetExitNode>) =
+            ns.sortedWith(compareBy<TailnetExitNode>({ !it.online }, { -it.priority }, { it.name }))
+
+        fun countries(nodes: List<TailnetExitNode>): List<ExitGroup> = nodes.filter { it.mullvad }.groupBy { it.country }
+            .map { (c, ns) -> ExitGroup(c.ifEmpty { "Other" }, ns.first().countryCode, ordered(ns)) }
+            .sortedBy { it.name.lowercase() }
+
+        fun cities(nodes: List<TailnetExitNode>): List<ExitGroup> = nodes.groupBy { it.city }
+            .map { (c, ns) -> ExitGroup(c.ifEmpty { "Other" }, ns.first().cityCode, ordered(ns)) }
+            .sortedBy { it.name.lowercase() }
+
+        /** The country's flag from its ISO code ("" when it isn't one). */
+        fun flag(code: String): String {
+            val up = code.uppercase()
+            if (up.length != 2 || !up.all { it in 'A'..'Z' }) return ""
+            return up.map { String(Character.toChars(0x1F1E6 + (it - 'A'))) }.joinToString("")
+        }
+    }
+}
+
 @Serializable
 private data class ExitNodeList(val nodes: List<TailnetExitNode> = emptyList(), val error: String = "")
 

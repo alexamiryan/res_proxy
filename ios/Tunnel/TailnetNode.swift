@@ -108,6 +108,8 @@ final class TailnetNode {
                 ])
                 exitSet = desiredExit
                 info.running = true
+                fastSince = Date()
+                nodeStartedAt = Date(); netmapSeen = false
                 log.info("tailnet: started as \(next.hostname) (\(next.controlUrl.isEmpty ? "Tailscale" : next.controlUrl))")
                 settleTask?.cancel()
                 settleTask = Task { [weak self] in
@@ -173,13 +175,18 @@ final class TailnetNode {
     /// the tunnel by itself (the default route is our utun), so without this its paths stayed on the old network for
     /// minutes and dials to devices and subnet routes timed out.
     func networkChanged(iface: String?, switched: Bool) {
-        if switched { switchedAt = Date() }
+        if switched { switchedAt = Date(); fastSince = Date() }
         let inject = switched && info.running
         Task { _ = try? await Bridge.call("tailnetNetworkChanged", ["iface": iface ?? "", "inject": inject]) }
     }
 
     /// The last network switch: dials failing right after one restart the node sooner (see watchDials).
     private var switchedAt = Date.distantPast
+    /// The node started or the network switched: fast status polling for a while after.
+    private var fastSince = Date.distantPast
+    /// Start → first netmap (devices or this node's name), logged once per start; tailscale's own lines when slow.
+    private var nodeStartedAt = Date.distantPast
+    private var netmapSeen = true
 
     func recentLog() async -> String {
         (try? await Bridge.call("tailnetLog"))?["text"] as? String ?? ""
@@ -188,8 +195,13 @@ final class TailnetNode {
     private func pollLoop() async {
         while !Task.isCancelled {
             await refresh()
-            let fast = info.running && info.status?.running != true
-            try? await Task.sleep(nanoseconds: fast ? 1_500_000_000 : 5_000_000_000)
+            // A restarted node says "running" at once (saved state), before control sent any device: poll fast until
+            // the first netmap (devices or this node's name), and in the first 20 s after a start, so routes and DNS
+            // reach the tunnel's settings within a second instead of at the next 5 s poll.
+            let st = info.status
+            let fast = info.running && (st?.running != true || (st?.peers.isEmpty == true && (st?.dnsName ?? "").isEmpty)
+                                        || Date().timeIntervalSince(fastSince) < 20)
+            try? await Task.sleep(nanoseconds: fast ? 700_000_000 : 5_000_000_000)
         }
     }
 
@@ -199,6 +211,16 @@ final class TailnetNode {
               let st = try? JSONDecoder().decode(TailnetStatus.self, from: data) else { return }
         let before = info.status
         info.status = st
+        if !netmapSeen, st.running, !st.peers.isEmpty || !st.dnsName.isEmpty {
+            netmapSeen = true
+            let dt = Date().timeIntervalSince(nodeStartedAt)
+            log.info("tailnet: netmap \(String(format: "%.1f", dt)) s after start, \(st.peers.count) device(s)")
+            if dt > 3 {
+                let keys = ["control", "dns", "DNS", "fallback", "bootstrap", "dial", "netcheck", "derp", "health", "netmap", "Login", "state"]
+                let lines = await recentLog().split(separator: "\n").filter { l in keys.contains { l.contains($0) } }.suffix(60)
+                if !lines.isEmpty { log.info("tailnet log (slow start):\n" + lines.joined(separator: "\n")) }
+            }
+        }
         if st.running {
             let name = st.shortName.isEmpty ? (st.ipv4 ?? "this iPhone") : st.shortName
             if store.tailnetJoined() != name { store.setTailnetJoined(name) }

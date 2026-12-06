@@ -123,6 +123,7 @@ type Node struct {
 	socksPass string
 	ctx       context.Context
 	cancel    context.CancelFunc
+	wake      chan struct{} // watchBus → poll
 
 	mu     sync.Mutex
 	status Status
@@ -231,7 +232,7 @@ func Start(cfg Config) (*Node, error) {
 		srv.Store = st
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &Node{cfg: cfg, srv: srv, ctx: ctx, cancel: cancel, names: map[string]netip.Addr{}, addrs: map[netip.Addr]bool{}}
+	n := &Node{cfg: cfg, srv: srv, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), names: map[string]netip.Addr{}, addrs: map[netip.Addr]bool{}}
 	srv.RegisterFallbackTCPHandler(n.inboundHandler)
 	if err := srv.Start(); err != nil {
 		cancel()
@@ -319,19 +320,74 @@ func (n *Node) NetworkChanged() {
 	}
 }
 
-// poll keeps Status and the peer tables current: fast while logging in, slower once running.
+// poll keeps Status and the peer tables current. It refreshes when tailscale says something it shows changed (state,
+// this node, peers added / changed / removed: watchBus) and otherwise every 15 s, every 2 s until there is a netmap.
+// A restarted node is "Running" at once from its saved state, before control has sent any peer: with only the 15 s
+// timer, subnet routes, tailnet DNS and exit nodes came up 5–15 s after every connect.
 func (n *Node) poll() {
+	go n.watchBus()
 	for {
 		n.refresh()
 		d := 15 * time.Second
-		if n.Status().State != "Running" {
+		if st := n.Status(); st.State != "Running" || !n.hasNetmap() {
 			d = 2 * time.Second
 		}
 		select {
 		case <-n.ctx.Done():
 			return
+		case <-n.wake:
+			// Several notifications come in a burst (state, self, peers): take them in one refresh.
+			select {
+			case <-n.ctx.Done():
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
+			select {
+			case <-n.wake:
+			default:
+			}
 		case <-time.After(d):
 		}
+	}
+}
+
+// hasNetmap: control has sent this node its view of the tailnet (it knows its self node's name).
+func (n *Node) hasNetmap() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.status.DNSName != "" || len(n.status.Peers) > 0
+}
+
+// watchBus wakes poll when tailscale reports a change it shows. Per-field peer patches (online, last seen, endpoints)
+// are only asked for so that they don't arrive promoted to whole nodes; they don't wake it (hundreds of Mullvad
+// peers would keep it refreshing). Routes and new peers arrive as whole nodes.
+func (n *Node) watchBus() {
+	for n.ctx.Err() == nil {
+		lc, err := n.srv.LocalClient()
+		if err != nil {
+			return
+		}
+		w, err := lc.WatchIPNBus(n.ctx, ipn.NotifyPeerPatches)
+		if err != nil {
+			if n.ctx.Err() != nil {
+				return
+			}
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		for {
+			nt, err := w.Next()
+			if err != nil {
+				break
+			}
+			if nt.State != nil || nt.SelfChange != nil || len(nt.PeersChanged) > 0 || len(nt.PeersRemoved) > 0 || nt.LoginFinished != nil {
+				select {
+				case n.wake <- struct{}{}:
+				default:
+				}
+			}
+		}
+		w.Close()
 	}
 }
 
@@ -502,12 +558,6 @@ func (n *Node) apply(st *ipnstate.Status) {
 	for _, r := range routes {
 		out.Routes = append(out.Routes, r.String())
 	}
-	out.ExitNode = n.ExitNodeID()
-	if out.ExitNode != "" {
-		ctx, cancel := context.WithTimeout(n.ctx, 2*time.Second)
-		out.ExitReady = n.ExitReady(ctx)
-		cancel()
-	}
 	n.mu.Lock()
 	out.SocksPort = 0
 	if n.socks != nil {
@@ -544,6 +594,14 @@ func pickIP(ips []netip.Addr) netip.Addr {
 
 // Status returns the last known status.
 func (n *Node) Status() Status {
+	s := n.status0()
+	// Live, not from the last refresh: waiting for an exit node polls this (it was ready only at the next 15 s refresh).
+	s.ExitNode = n.ExitNodeID()
+	s.ExitReady = s.ExitNode != "" && n.exitRouted(exitProbe.Addr())
+	return s
+}
+
+func (n *Node) status0() Status {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	s := n.status

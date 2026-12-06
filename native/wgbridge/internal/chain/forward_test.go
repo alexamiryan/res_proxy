@@ -3,6 +3,7 @@ package chain
 import (
 	"context"
 	"errors"
+	"net"
 	"sync/atomic"
 	"testing"
 
@@ -55,5 +56,28 @@ func TestDnsForwarder(t *testing.T) {
 	none := NewDNSForwarder(&fakeTailnetDNS{}, nil, true)
 	if _, err := none.Exchange(context.Background(), rawQuery(t, 1, "example.com.")); !errors.Is(err, ErrNoDNSServer) {
 		t.Fatalf("want ErrNoDNSServer, got %v", err)
+	}
+}
+
+// PublicDNS (light Direct's DNS when the tailnet's can't answer): 1.1.1.1 / 8.8.8.8, outside every tunnel.
+func TestPublicDNS(t *testing.T) {
+	var n atomic.Int32
+	local := dnsServer(t, [4]byte{1, 2, 3, 4}, &n)
+	var asked []string
+	p := NewPublicDNS(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		asked = append(asked, addr)
+		var d net.Dialer
+		return d.DialContext(ctx, network, local)
+	})
+	resp, err := p.Exchange(context.Background(), rawQuery(t, 99, "example.com."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m dnsmessage.Message
+	if err := m.Unpack(resp); err != nil || m.ID != 99 || len(m.Answers) != 1 {
+		t.Fatalf("answer %+v, %v", m, err)
+	}
+	if len(asked) != 1 || asked[0] != "1.1.1.1:53" {
+		t.Fatalf("asked %v", asked)
 	}
 }

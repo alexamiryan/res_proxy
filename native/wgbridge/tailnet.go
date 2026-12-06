@@ -14,7 +14,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -189,7 +188,7 @@ var dnsForwarder = chain.NewDNSForwarder(nodeExit{}, nil, false)
 
 // nativeDnsQuery: the light Direct VPN with DNS "tailnet" (shared/FORMAT.md → Chains): one raw query (base64) answered
 // from the node and the tailnet's nameservers, asked directly (the app is outside its VPN). "" = the tailnet has no
-// nameserver for it (the app asks the network's); a failure is a SERVFAIL answer.
+// nameserver for it or they didn't answer (the app asks the network's).
 //
 //export Java_dev_resproxy_net_Tailnet_nativeDnsQuery
 func Java_dev_resproxy_net_Tailnet_nativeDnsQuery(env *C.JNIEnv, cls C.jclass, query C.jstring) C.jstring {
@@ -198,11 +197,10 @@ func Java_dev_resproxy_net_Tailnet_nativeDnsQuery(env *C.JNIEnv, cls C.jclass, q
 		return jStr(env, "")
 	}
 	resp, err := tailnet.AnswerDNS(context.Background(), node(), dnsForwarder, q)
-	if errors.Is(err, chain.ErrNoDNSServer) {
-		return jStr(env, "")
-	}
 	if err != nil {
-		resp = tailnet.ServFail(q)
+		// No tailnet server for it, or the tailnet's servers didn't answer: the network's resolver answers instead
+		// (light Direct never loses DNS).
+		return jStr(env, "")
 	}
 	return jStr(env, base64.StdEncoding.EncodeToString(resp))
 }

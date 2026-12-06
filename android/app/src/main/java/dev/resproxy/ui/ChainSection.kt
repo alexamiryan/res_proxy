@@ -57,6 +57,7 @@ import dev.resproxy.data.VpnProfile
 import dev.resproxy.data.chain
 import dev.resproxy.data.dnsAddresses
 import dev.resproxy.data.dnsLabel
+import dev.resproxy.net.ExitGroup
 import dev.resproxy.net.TailnetExitNode
 import dev.resproxy.vpn.TunnelStatus
 import kotlinx.coroutines.Dispatchers
@@ -304,12 +305,16 @@ private fun addable(c: Chain): List<HopKind> = HopKind.entries.filter { k ->
     }
 }
 
-/** Devices this node can use as its exit node: own devices, then Mullvad's by country. */
+private const val MULLVAD = "\u0000mullvad"
+
+/** Devices this node can use as its exit node: Mullvad's behind one row (countries, then cities), then own devices. */
 @Composable
 fun ExitNodePickerDialog(selected: String, onDismiss: () -> Unit, onPick: (TailnetExitNode) -> Unit) {
     val c = LocalContext.current.container
     var nodes by remember { mutableStateOf<List<TailnetExitNode>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    // null = the main list, MULLVAD = Mullvad's countries, else a country's name (its cities).
+    var page by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) { runCatching { c.tailnet.exitNodes() } }
             .onSuccess { nodes = it }
@@ -324,17 +329,51 @@ fun ExitNodePickerDialog(selected: String, onDismiss: () -> Unit, onPick: (Tailn
                 error != null -> Text(error.orEmpty())
                 list == null -> CircularProgressIndicator()
                 list.isEmpty() -> Text("No device in your tailnet offers itself as an exit node.")
+                // As in Tailscale's app: Mullvad (hundreds of nodes) behind one row, then countries, then cities.
                 else -> LazyColumn {
                     val own = list.filter { !it.mullvad }
-                    val mullvad = list.filter { it.mullvad }.sortedWith(compareBy({ it.country }, { it.city }, { -it.priority }))
-                    if (own.isNotEmpty()) item { GroupLabel("Your devices") }
-                    items(own, key = { it.id }) { n ->
-                        PickRow(n.label, if (n.online) n.os.ifEmpty { null } else "Offline", selected = n.id == selected) { onPick(n) }
-                    }
-                    mullvad.groupBy { it.country }.forEach { (country, ns) ->
-                        item { GroupLabel("Mullvad · " + country.ifEmpty { "Other" }) }
-                        items(ns, key = { it.id }) { n ->
-                            PickRow(n.label, n.name.takeIf { it != n.label }, selected = n.id == selected) { onPick(n) }
+                    val mullvad = list.filter { it.mullvad }
+                    val country = page?.let { p -> ExitGroup.countries(mullvad).firstOrNull { it.name == p } }
+                    when {
+                        page == null -> {
+                            if (mullvad.isNotEmpty()) item {
+                                val cur = mullvad.firstOrNull { it.id == selected }
+                                PickRow("Mullvad", cur?.let { it.label + " · in use" }
+                                    ?: "${mullvad.map { it.country }.toSet().size} countries, ${mullvad.size} exit nodes",
+                                    selected = false, trailing = { Text("›", style = MaterialTheme.typography.titleLarge) }) { page = MULLVAD }
+                            }
+                            if (own.isNotEmpty()) item { GroupLabel("Your exit nodes") }
+                            items(own, key = { it.id }) { n ->
+                                PickRow(n.label, if (n.online) n.os.ifEmpty { null } else "Offline", selected = n.id == selected) {
+                                    if (n.online || n.id == selected) onPick(n)
+                                }
+                            }
+                        }
+                        page == MULLVAD || country == null -> {
+                            item { PickRow("‹ Exit nodes", null, selected = false) { page = null } }
+                            items(ExitGroup.countries(mullvad), key = { it.name }) { g ->
+                                val online = g.nodes.count { it.online }
+                                val cities = g.nodes.map { it.city }.toSet().size
+                                PickRow((ExitGroup.flag(g.code) + " " + g.name).trim(),
+                                    (if (cities == 1) "1 city" else "$cities cities") + " · " + (if (online == 0) "offline" else "$online online"),
+                                    selected = g.nodes.any { it.id == selected }) { if (online > 0) page = g.name }
+                            }
+                        }
+                        else -> {
+                            item { PickRow("‹ Mullvad", null, selected = false) { page = MULLVAD } }
+                            country.best?.takeIf { it.online }?.let { b ->
+                                item {
+                                    PickRow("Best in ${country.name}", listOf(b.city, b.name).filter { it.isNotEmpty() }.joinToString(" · "),
+                                        selected = false) { onPick(b) }
+                                }
+                            }
+                            item { GroupLabel("Cities") }
+                            items(ExitGroup.cities(country.nodes), key = { it.name }) { city ->
+                                val b = city.best ?: return@items
+                                val detail = if (city.nodes.size == 1) b.name else "${city.nodes.size} nodes · ${b.name}"
+                                PickRow(city.name, if (b.online) detail else "$detail · offline",
+                                    selected = city.nodes.any { it.id == selected }) { if (b.online) onPick(b) }
+                            }
                         }
                     }
                 }

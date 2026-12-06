@@ -76,6 +76,30 @@ func bootstrapDialer(os DialFunc, bootFirst bool) func(ctx context.Context, targ
 	}
 }
 
+// PublicDNS asks 1.1.1.1 / 8.8.8.8 over TCP outside every tunnel: the light Direct tunnel's DNS when the tailnet's
+// can't answer (no netmap yet, the node stopped or restarting, its nameservers unreachable), so Direct never loses DNS.
+type PublicDNS struct{ r *resolver }
+
+// NewPublicDNS: os dials outside every tunnel (nil = a plain dialer).
+func NewPublicDNS(os DialFunc) *PublicDNS {
+	if os == nil {
+		os = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+	}
+	dialIP := func(ctx context.Context, target string) (net.Conn, error) { return os(ctx, "tcp", target) }
+	r, _ := newResolver([]string{"1.1.1.1", "8.8.8.8"}, dialIP, dialIP)
+	return &PublicDNS{r: r}
+}
+
+// Exchange passes query q on and returns the answer (with q's ID).
+func (p *PublicDNS) Exchange(ctx context.Context, q []byte) ([]byte, error) {
+	var ps dnsmessage.Parser
+	h, err := ps.Start(q)
+	if err != nil {
+		return nil, err
+	}
+	return p.r.exchange(ctx, q, h.ID)
+}
+
 // Exchange passes query q on and returns the answer (with q's ID).
 func (f *DNSForwarder) Exchange(ctx context.Context, q []byte) ([]byte, error) {
 	var p dnsmessage.Parser

@@ -383,3 +383,43 @@ extension SharedStore {
         return n
     }
 }
+
+/// Mullvad's exit nodes (the tailnet's Mullvad add-on) grouped the way Tailscale's app shows them: countries, then cities.
+public struct ExitGroup: Identifiable, Equatable, Sendable {
+    public var name: String
+    public var code: String
+    /// Best first (see `ExitGroup.best`).
+    public var nodes: [TailnetExitNode]
+    public var id: String { code + "|" + name }
+    /// The node Tailscale picks for a place: online, then the highest Mullvad priority.
+    public var best: TailnetExitNode? { nodes.first }
+
+    static func ordered(_ nodes: [TailnetExitNode]) -> [TailnetExitNode] {
+        nodes.sorted { a, b in
+            if a.online != b.online { return a.online }
+            if a.priority != b.priority { return a.priority > b.priority }
+            return a.name < b.name
+        }
+    }
+
+    /// Countries by name; each with all its nodes.
+    public static func countries(_ nodes: [TailnetExitNode]) -> [ExitGroup] {
+        Dictionary(grouping: nodes.filter(\.mullvad), by: \.country)
+            .map { ExitGroup(name: $0.key.isEmpty ? "Other" : $0.key, code: $0.value.first?.countryCode ?? "", nodes: ordered($0.value)) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// The cities of one country's nodes, by name.
+    public static func cities(_ nodes: [TailnetExitNode]) -> [ExitGroup] {
+        Dictionary(grouping: nodes, by: \.city)
+            .map { ExitGroup(name: $0.key.isEmpty ? "Other" : $0.key, code: $0.value.first?.cityCode ?? "", nodes: ordered($0.value)) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// The country's flag from its ISO code ("" when it isn't one).
+    public static func flag(_ code: String) -> String {
+        let up = code.uppercased()
+        guard up.count == 2, up.unicodeScalars.allSatisfy({ $0.value >= 65 && $0.value <= 90 }) else { return "" }
+        return String(String.UnicodeScalarView(up.unicodeScalars.compactMap { UnicodeScalar(127397 + $0.value) }))
+    }
+}

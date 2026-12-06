@@ -50,6 +50,10 @@ var (
 // dnsForwarder: the tailnet's nameservers for the light tunnel's DNS (keeps DoH connections between queries).
 var dnsForwarder = chain.NewDNSForwarder(nodeExit{}, nil, true)
 
+// publicDNS answers what the tailnet's DNS can't (light Direct must never lose DNS). Not the system's resolver: in the
+// light tunnel that is this relay itself.
+var publicDNS = chain.NewPublicDNS(nil)
+
 func currentNode() *tailnet.Node {
 	tsMu.Lock()
 	defer tsMu.Unlock()
@@ -113,7 +117,7 @@ type ringLog struct {
 }
 
 func (r *ringLog) logf(format string, args ...any) {
-	line := time.Now().Format("15:04:05 ") + strings.TrimRight(fmt.Sprintf(format, args...), "\n")
+	line := time.Now().UTC().Format("15:04:05.000 ") + strings.TrimRight(fmt.Sprintf(format, args...), "\n")
 	if len(line) > 400 {
 		line = line[:400]
 	}
@@ -255,6 +259,7 @@ func init() {
 		}
 		st.dnsN.Store(0)
 		st.dnsFail.Store(0)
+		st.dnsPublic.Store(0)
 		st.dnsErr.Store(nil)
 		st.setDNS(func(q []byte) []byte {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -262,9 +267,19 @@ func init() {
 			st.dnsN.Add(1)
 			resp, err := tailnet.AnswerDNS(ctx, currentNode(), dnsForwarder, q)
 			if err != nil {
+				// No tailnet DNS yet (node starting, no netmap) or its servers failed: ask 1.1.1.1 / 8.8.8.8.
+				if !errors.Is(err, chain.ErrNoDNSServer) {
+					e := err.Error()
+					st.dnsErr.Store(&e)
+				}
+				st.dnsPublic.Add(1)
+				if r, perr := publicDNS.Exchange(ctx, q); perr == nil {
+					return r
+				} else if errors.Is(err, chain.ErrNoDNSServer) {
+					e := "1.1.1.1 / 8.8.8.8: " + perr.Error()
+					st.dnsErr.Store(&e)
+				}
 				st.dnsFail.Add(1)
-				e := err.Error()
-				st.dnsErr.Store(&e)
 				return tailnet.ServFail(q)
 			}
 			return resp

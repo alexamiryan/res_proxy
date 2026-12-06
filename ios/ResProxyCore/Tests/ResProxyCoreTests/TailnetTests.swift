@@ -143,3 +143,25 @@ final class TailnetTests: XCTestCase {
         XCTAssertTrue(try JSONDecoder().decode(TailnetSettings.self, from: Data("{}".utf8)).acceptRoutes)
     }
 }
+
+final class ExitGroupTests: XCTestCase {
+    func testMullvadGrouping() {
+        func n(_ id: String, _ country: String, _ cc: String, _ city: String, prio: Int, online: Bool = true) -> TailnetExitNode {
+            var x = TailnetExitNode(id: id, name: id, online: online, mullvad: true, country: country, countryCode: cc, city: city)
+            x.priority = prio
+            return x
+        }
+        let nodes = [n("se1", "Sweden", "SE", "Gothenburg", prio: 10), n("se2", "Sweden", "SE", "Stockholm", prio: 50),
+                     n("se3", "Sweden", "SE", "Stockholm", prio: 90, online: false), n("de1", "Germany", "DE", "Berlin", prio: 5),
+                     TailnetExitNode(id: "nas", name: "nas")]
+        let countries = ExitGroup.countries(nodes)
+        XCTAssertEqual(countries.map(\.name), ["Germany", "Sweden"])
+        // Best = online first, then priority: the offline 90 loses.
+        XCTAssertEqual(countries[1].best?.id, "se2")
+        let cities = ExitGroup.cities(countries[1].nodes)
+        XCTAssertEqual(cities.map(\.name), ["Gothenburg", "Stockholm"])
+        XCTAssertEqual(cities[1].nodes.map(\.id), ["se2", "se3"])
+        XCTAssertEqual(ExitGroup.flag("se"), "🇸🇪")
+        XCTAssertEqual(ExitGroup.flag(""), "")
+    }
+}

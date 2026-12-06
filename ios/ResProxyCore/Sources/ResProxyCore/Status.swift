@@ -141,6 +141,20 @@ public struct SpeedResult: Codable, Equatable, Sendable {
     public var at: Int64 = 0
     public var chainName = ""
     public init() {}
+    // Every key may be missing: the bridge's result has no at / chainName (the synthesized decoder required them, so every
+    // test showed "didn't run").
+    enum CodingKeys: String, CodingKey { case latencyMs, downMbps, upMbps, downBytes, upBytes, error, at, chainName }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        latencyMs = try c.decodeIfPresent(Int.self, forKey: .latencyMs) ?? 0
+        downMbps = try c.decodeIfPresent(Double.self, forKey: .downMbps) ?? 0
+        upMbps = try c.decodeIfPresent(Double.self, forKey: .upMbps) ?? 0
+        downBytes = try c.decodeIfPresent(Int64.self, forKey: .downBytes) ?? 0
+        upBytes = try c.decodeIfPresent(Int64.self, forKey: .upBytes) ?? 0
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        at = try c.decodeIfPresent(Int64.self, forKey: .at) ?? 0
+        chainName = try c.decodeIfPresent(String.self, forKey: .chainName) ?? ""
+    }
 }
 
 /// Darwin notification names (no payload) between app and tunnel.

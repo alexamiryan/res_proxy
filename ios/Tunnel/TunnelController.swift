@@ -209,18 +209,22 @@ final class TunnelController {
     /// Re-checks every 30 minutes (the IP of a mobile network changes without a switch).
     private func lightLoop() async {
         var minutes = 0
-        var logged = (0, 0)
+        var logged = [0, 0, 0]
+        var loggedErr: String?
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 60 * 1_000_000_000)
             if Task.isCancelled || !light { return }
             minutes += 1
             if minutes % 30 == 0 { launchLightCheck(force: false) }
-            // The relay's DNS server (tailnet DNS): what it answered, so "names don't resolve" shows in the log.
-            if let st = try? await Bridge.call("status"), let n = (st["dnsQueries"] as? NSNumber)?.intValue,
-               let f = (st["dnsFailed"] as? NSNumber)?.intValue, (n, f) != logged {
-                let err = (f > logged.1) ? (st["dnsError"] as? String).map { "; last failure: \($0)" } ?? "" : ""
-                logged = (n, f)
-                log.info("light DNS: \(n) queries, \(f) failed\(err)")
+            // The relay's DNS server (tailnet DNS): what it answered, so "names don't resolve" shows in the log. Names
+            // the tailnet's DNS couldn't answer (no netmap yet, its servers unreachable) went to 1.1.1.1 / 8.8.8.8.
+            if let st = try? await Bridge.call("status"), let n = (st["dnsQueries"] as? NSNumber)?.intValue {
+                let now = [n, (st["dnsPublic"] as? NSNumber)?.intValue ?? 0, (st["dnsFailed"] as? NSNumber)?.intValue ?? 0]
+                guard now != logged else { continue }
+                let e = st["dnsError"] as? String
+                let err = (e != nil && e != loggedErr) ? "; last problem: \(e!)" : ""
+                logged = now; loggedErr = e
+                log.info("light DNS: \(now[0]) queries, \(now[1]) via 1.1.1.1 / 8.8.8.8, \(now[2]) failed\(err)")
             }
         }
     }
@@ -481,7 +485,9 @@ final class TunnelController {
         var tick = 0
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
-            memoryPeak = max(memoryPeak, memoryFootprintMB())
+            let mb = memoryFootprintMB()
+            memoryPeak = max(memoryPeak, mb)
+            RunRecord.alive(mb: mb, peak: memoryPeak)
             tick += 1
             if tick % 60 == 0 { await logMemory() }
         }
@@ -1766,12 +1772,17 @@ final class TunnelController {
             if status.isActive || status.phase == .PAUSED { await pause(until: PauseRecord.until(minutes: msg.minutes ?? 15)) }
         case .resume: await resume()
         case .speedTest:
-            guard upstreamUp else { return TunnelReply(status: status, text: "Not connected") }
-            log.info("speed test through “\(store.settings().chain.name)”")
+            // Light Direct has no chain: apps go out directly, so the test does too (the extension's own sockets).
+            guard upstreamUp || light else { return TunnelReply(status: status, text: "Not connected") }
+            log.info("speed test through “\(store.settings().chain.name)”" + (light ? " (direct)" : ""))
             var r = SpeedResult()
-            if let out = try? await Bridge.call("speedTest"),
-               let data = try? JSONSerialization.data(withJSONObject: out),
-               let decoded = try? JSONDecoder().decode(SpeedResult.self, from: data) { r = decoded } else { r.error = "The speed test didn't run" }
+            do {
+                let out = try await Bridge.call("speedTest", light ? ["direct": true] : [:])
+                let data = try JSONSerialization.data(withJSONObject: out)
+                r = try JSONDecoder().decode(SpeedResult.self, from: data)
+            } catch {
+                r.error = "The speed test didn't run: \(error.localizedDescription)"
+            }
             r.at = nowMs(); r.chainName = store.settings().chain.name
             log.info("speed test: \(r.latencyMs) ms, ↓ \(String(format: "%.1f", r.downMbps)) ↑ \(String(format: "%.1f", r.upMbps)) Mbit/s" + (r.error.map { "; \($0)" } ?? ""))
             return TunnelReply(status: status, speed: r)
@@ -1794,4 +1805,53 @@ func memoryFootprintMB() -> Int {
         $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
     }
     return kr == KERN_SUCCESS ? Int(info.phys_footprint / 1_048_576) : -1
+}
+
+/// Why the previous run of the tunnel ended, for diag.log: a Go panic (`go-crash.txt`, written by the runtime through
+/// the bridge's crashOutput) or no stop at all (`run.json` still running: killed by iOS, or a panic before crashOutput).
+/// Either way iOS keeps no crash report for it, and the tunnel just restarted (on-demand) with nothing in the log.
+@MainActor
+enum RunRecord {
+    private struct Beat: Codable { var started: Int64; var at: Int64; var mb: Int; var peak: Int; var stopped: Bool }
+    private static var crashURL: URL { SharedStore.shared.dir.appendingPathComponent("go-crash.txt") }
+    private static var runURL: URL { SharedStore.shared.dir.appendingPathComponent("run.json") }
+    private static var beat: Beat?
+    private static var written = Date.distantPast
+
+    /// The tunnel starts: report how the last run ended, then arm both records.
+    static func begin() async {
+        let fmt = ISO8601DateFormatter()
+        let time = { (ms: Int64) in fmt.string(from: Date(timeIntervalSince1970: Double(ms) / 1000)) }
+        if let text = try? String(contentsOf: crashURL, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false).prefix(80)
+            log.warning("the previous run crashed (Go):\n" + lines.joined(separator: "\n"))
+        } else if let d = try? Data(contentsOf: runURL), let r = try? JSONDecoder().decode(Beat.self, from: d), !r.stopped {
+            log.warning("the previous run ended without a stop: last seen \(time(r.at)), memory \(r.mb) MB (peak \(r.peak)), running since \(time(r.started))")
+        }
+        let now = nowMs()
+        beat = Beat(started: now, at: now, mb: memoryFootprintMB(), peak: 0, stopped: false)
+        save()
+        do { _ = try await Bridge.call("crashOutput", ["path": crashURL.path]) } catch {
+            log.warning("crash output: \(error.localizedDescription)")
+        }
+    }
+
+    /// Every second from the memory loop; written every 10 s.
+    static func alive(mb: Int, peak: Int) {
+        guard beat != nil, Date().timeIntervalSince(written) >= 10 else { return }
+        beat?.at = nowMs(); beat?.mb = mb; beat?.peak = peak
+        save()
+    }
+
+    /// stopTunnel: an ordinary end.
+    static func stopped() {
+        beat?.stopped = true
+        beat?.at = nowMs()
+        save()
+    }
+
+    private static func save() {
+        written = Date()
+        if let b = beat, let d = try? JSONEncoder().encode(b) { try? d.write(to: runURL, options: .atomic) }
+    }
 }

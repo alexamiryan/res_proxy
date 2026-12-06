@@ -20,6 +20,8 @@ type speedArgs struct {
 	MaxDown int64  `json:"maxDown"` // bytes
 	MaxUp   int64  `json:"maxUp"`
 	Seconds int    `json:"seconds"` // per direction
+	// Direct: no chain (iOS light Direct), the helper's own sockets.
+	Direct bool `json:"direct"`
 }
 
 type speedResult struct {
@@ -153,6 +155,12 @@ func (r *timedReader) Read(p []byte) (int, error) {
 var errNoChain = errors.New("relay is not running")
 
 func (s *state) speedTest(a speedArgs) speedResult {
+	if a.Direct {
+		var d net.Dialer
+		return runSpeedTest(func(ctx context.Context, addr string) (net.Conn, error) {
+			return d.DialContext(ctx, "tcp", addr)
+		}, a)
+	}
 	return runSpeedTest(func(ctx context.Context, addr string) (net.Conn, error) {
 		ch, err := s.route()
 		if err != nil {
