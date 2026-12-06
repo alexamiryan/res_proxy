@@ -47,6 +47,9 @@ var (
 	tsNode *tailnet.Node
 )
 
+// dnsForwarder: the tailnet's nameservers for the light tunnel's DNS (keeps DoH connections between queries).
+var dnsForwarder = chain.NewDNSForwarder(nodeExit{}, nil)
+
 func currentNode() *tailnet.Node {
 	tsMu.Lock()
 	defer tsMu.Unlock()
@@ -236,6 +239,28 @@ func init() {
 		}
 		json.Unmarshal(req.Raw, &a)
 		return map[string]any{"match": st.tailnetRoute(a.Host) != nil}, nil
+	}
+	// localDns {on}: the light Direct tunnel with DNS "tailnet": answer apps' DNS (localdns.go) from the node and the
+	// tailnet's nameservers, asked directly.
+	extraCmds["localDns"] = func(st *state, req request) (map[string]any, error) {
+		var a struct {
+			On bool `json:"on"`
+		}
+		if err := json.Unmarshal(req.Raw, &a); err != nil {
+			return nil, err
+		}
+		if !a.On {
+			st.setDNS(nil)
+			return nil, nil
+		}
+		st.setDNS(func(q []byte) []byte {
+			resp, err := tailnet.AnswerDNS(context.Background(), currentNode(), dnsForwarder, q)
+			if err != nil {
+				return tailnet.ServFail(q)
+			}
+			return resp
+		})
+		return nil, nil
 	}
 	extraCmds["tailnetNetworkChanged"] = func(st *state, req request) (map[string]any, error) {
 		var a struct {

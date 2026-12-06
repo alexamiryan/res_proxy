@@ -11,8 +11,10 @@ import "C"
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -20,6 +22,7 @@ import (
 	"time"
 	"unsafe"
 
+	"resproxy/wgbridge/internal/chain"
 	"resproxy/wgbridge/internal/tailnet"
 	"tailscale.com/net/netmon"
 )
@@ -179,6 +182,29 @@ func Java_dev_resproxy_net_Tailnet_nativeSocks(env *C.JNIEnv, cls C.jclass) C.js
 //export Java_dev_resproxy_net_Tailnet_nativeSetInterfaces
 func Java_dev_resproxy_net_Tailnet_nativeSetInterfaces(env *C.JNIEnv, cls C.jclass, spec C.jstring) {
 	tailnet.SetInterfaces(goStr(env, spec))
+}
+
+// dnsForwarder: the tailnet's nameservers for the light Direct VPN's DNS (keeps DoH connections between queries).
+var dnsForwarder = chain.NewDNSForwarder(nodeExit{}, nil)
+
+// nativeDnsQuery: the light Direct VPN with DNS "tailnet" (shared/FORMAT.md → Chains): one raw query (base64) answered
+// from the node and the tailnet's nameservers, asked directly (the app is outside its VPN). "" = the tailnet has no
+// nameserver for it (the app asks the network's); a failure is a SERVFAIL answer.
+//
+//export Java_dev_resproxy_net_Tailnet_nativeDnsQuery
+func Java_dev_resproxy_net_Tailnet_nativeDnsQuery(env *C.JNIEnv, cls C.jclass, query C.jstring) C.jstring {
+	q, err := base64.StdEncoding.DecodeString(goStr(env, query))
+	if err != nil {
+		return jStr(env, "")
+	}
+	resp, err := tailnet.AnswerDNS(context.Background(), node(), dnsForwarder, q)
+	if errors.Is(err, chain.ErrNoDNSServer) {
+		return jStr(env, "")
+	}
+	if err != nil {
+		resp = tailnet.ServFail(q)
+	}
+	return jStr(env, base64.StdEncoding.EncodeToString(resp))
 }
 
 // nativeSetDefaultInterface: the underlying network's interface. netmon's default route on Android is only what the

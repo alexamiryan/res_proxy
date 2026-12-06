@@ -88,10 +88,19 @@ func (t *tailnetResolver) serversFor(host string) []string {
 }
 
 func (t *tailnetResolver) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
+	r := t.resolverFor(host)
+	if r == nil {
+		return nil, errAuto
+	}
+	return r.lookup(ctx, strings.TrimSuffix(strings.ToLower(host), "."))
+}
+
+// resolverFor: the resolver for host's servers (cached per server list), nil when there are none.
+func (t *tailnetResolver) resolverFor(host string) *resolver {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	servers := t.serversFor(host)
 	if len(servers) == 0 {
-		return nil, errAuto
+		return nil
 	}
 	key := strings.Join(servers, " ")
 	t.mu.Lock()
@@ -113,8 +122,5 @@ func (t *tailnetResolver) lookup(ctx context.Context, host string) ([]netip.Addr
 		}
 	}
 	t.mu.Unlock()
-	if r == nil {
-		return nil, errAuto
-	}
-	return r.lookup(ctx, host)
+	return r
 }

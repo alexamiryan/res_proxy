@@ -31,6 +31,8 @@ type state struct {
 	tailnet tailnetRouter    // iOS: asked first for every SOCKS connection; nil = no tailnet
 	ts      tailnetConns
 	rules   ruleState // site rules (rules.go)
+	// dns: iOS light Direct tunnel with tailnet DNS: answers apps' DNS sent to localDNSAddr (localdns.go); nil = off.
+	dns atomic.Pointer[dnsHandler]
 
 	conns   sync.Map // net.Conn → struct{}
 	down    atomic.Int64

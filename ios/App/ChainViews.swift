@@ -199,7 +199,7 @@ struct RouteCard: View {
         guard chain.hops.isEmpty, s.tailnet.enabled else { return nil }
         if s.directLight {
             return "Only the tailnet goes through ResProxy. Apps use this network directly; its IP is still checked."
-                + (s.dnsAddresses(chain).isEmpty ? "" : " Tailnet DNS answers tailnet names, other names use this network's DNS.")
+                + (s.dnsAddresses(chain).isEmpty ? "" : " Names go to the tailnet's DNS servers.")
         }
         var why: [String] = []
         if !s.dnsAddresses(chain).isEmpty { why.append("this chain's DNS servers") }

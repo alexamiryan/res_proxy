@@ -26,6 +26,7 @@ import dev.resproxy.R
 import dev.resproxy.data.AppSettings
 import dev.resproxy.data.DiagLog
 import dev.resproxy.data.directLight
+import dev.resproxy.data.DNS_TAILNET
 import dev.resproxy.data.HopKind
 import dev.resproxy.data.chain
 import dev.resproxy.data.dnsAddresses
@@ -133,7 +134,11 @@ class ProxyVpnService : VpnService() {
     /** Tailnet subnet routes the current TUN carries, and whether it needs them (tailnet-only, or LAN bypass). */
     private var tunRoutes: Set<String> = emptySet()
     private var tunRoutesMatter = false
-    private val tailnetDns by lazy { TailnetDns(Tailnet::lookup) { SystemDns.query(this, it) } }
+    private val tailnetDns by lazy {
+        TailnetDns(Tailnet::lookup) { q -> (if (lightTailnetDns) Tailnet.dnsQuery(q) else null) ?: SystemDns.query(this, q) }
+    }
+    /** Light Direct with DNS "tailnet": names go to the tailnet's nameservers (e.g. NextDNS), not the network's. */
+    @Volatile private var lightTailnetDns = false
     /** Disconnect / revoke in progress: don't restart. */
     @Volatile private var userStopped = false
     private var reconnectFailures = 0
@@ -417,6 +422,7 @@ class ProxyVpnService : VpnService() {
             .collect {
                 val s = container.settings.current()
                 if (light) {
+                    lightTailnetDns = s.dnsAddresses(s.chain) == listOf(DNS_TAILNET)
                     // Another chain, a hop, a rule, a chain DNS or the tailnet off: the full VPN (or another light one).
                     if (!s.directLight || s.activeChain != lightChain || lockdown()) connect("leaving the light Direct VPN")
                     return@collect
@@ -627,6 +633,7 @@ class ProxyVpnService : VpnService() {
         }
         light = true
         lightChain = s.activeChain
+        lightTailnetDns = s.dnsAddresses(s.chain) == listOf(DNS_TAILNET)
         TunnelState.update {
             TunnelStatus(phase = Phase.CONNECTED, light = true, trafficBlocked = false, connectedAt = System.currentTimeMillis(),
                 profileId = "chain:" + s.chain.id, profileName = s.chain.name)
@@ -996,6 +1003,7 @@ class ProxyVpnService : VpnService() {
         hevBase = 0L to 0L; hevLast = 0L to 0L
         tailnetOnly = false
         light = false
+        lightTailnetDns = false
         paused = false
         TunnelState.update { if (it.phase == Phase.ERROR) it else TunnelStatus() }
     }

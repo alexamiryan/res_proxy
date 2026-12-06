@@ -234,6 +234,7 @@ final class TunnelController {
             retries = 0
             startPathMonitor()
             await startTailnetRelay()
+            _ = try? await Bridge.call("localDns", ["on": true])
             workers = [Task { await self.lightLoop() }]
         }
         launchLightCheck(force: false)
@@ -389,7 +390,14 @@ final class TunnelController {
         ns.ipv4Settings = v4
         ns.ipv6Settings = v6
         let domains = tailnetDnsDomains()
-        if !domains.isEmpty {
+        if let (all, match) = lightDns() {
+            // Light Direct with tailnet DNS: the relay's DNS server (Go answers tailnet names and asks the tailnet's
+            // nameservers, e.g. NextDNS) for every name, or only for the tailnet's and split-DNS domains.
+            let dns = NEDNSSettings(servers: [Self.localDns])
+            dns.matchDomains = all ? nil : domains + match
+            dns.searchDomains = Array(domains.prefix(1))
+            ns.dnsSettings = dns
+        } else if !domains.isEmpty {
             let dns = NEDNSSettings(servers: [Hev.mapDns])
             dns.matchDomains = domains
             dns.searchDomains = Array(domains.prefix(1))
@@ -412,7 +420,24 @@ final class TunnelController {
         return tailnet.info.status?.routes ?? []
     }
 
-    private func tailnetOnlyKey() -> String { tailnetDnsDomains().joined(separator: ",") + "|" + tailnetRoutes().joined(separator: ",") }
+    private func tailnetOnlyKey() -> String {
+        let d = lightDns().map { "\($0.all)|\($0.match.joined(separator: ","))" } ?? "-"
+        return tailnetDnsDomains().joined(separator: ",") + "|" + tailnetRoutes().joined(separator: ",") + "|" + d
+    }
+
+    /// The relay's DNS server in the light tunnel (inside 100.64/10, so routed into the tunnel; the address Tailscale
+    /// uses for its own).
+    static let localDns = "100.100.100.100"
+
+    /// Light Direct with DNS "tailnet": nil otherwise. all = the tailnet has global nameservers (every name goes to
+    /// the relay's DNS), else match = its split-DNS domains (other names stay with the network's DNS).
+    private func lightDns() -> (all: Bool, match: [String])? {
+        guard light else { return nil }
+        let s = store.settings()
+        guard s.dnsAddresses(s.chain) == [ChainDns.tailnet], let st = tailnet.info.status, st.running else { return nil }
+        if !st.dnsServers.isEmpty { return (true, []) }
+        return st.dnsDomains.isEmpty ? nil : (false, st.dnsDomains)
+    }
 
     /// Accepted subnet routes into the tunnel: the relay sends their addresses to the tailnet.
     static func addRoutes(_ routes: [String], _ v4: NEIPv4Settings, _ v6: NEIPv6Settings) {
@@ -570,6 +595,12 @@ final class TunnelController {
             if !s.directLight || s.activeChain != status.chainId {
                 log.info("settings changed: leaving the light Direct tunnel")
                 await connect()
+            } else {
+                // Automatic ↔ tailnet DNS: other DNS settings, same utun (hev keeps running).
+                await lock.run {
+                    guard light, tailnetOnlyKey() != tailnetDnsKey else { return }
+                    do { try await applyTailnetOnlySettings() } catch { log.warning("light DNS: \(error.localizedDescription)") }
+                }
             }
             return
         }
@@ -949,6 +980,7 @@ final class TunnelController {
         failedRepairs = 0
         hevBase = (0, 0); hevLast = (0, 0)
         tailnetOnly = false
+        if light { _ = try? await Bridge.call("localDns", ["on": false]) }
         light = false
         if status.phase != .ERROR { status = TunnelStatus() }
         await rules.stop()

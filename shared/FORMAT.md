@@ -172,8 +172,10 @@ chain's VPN (it shares that tunnel) or, when the active chain has none, bring it
 whose chain breaks either limit is kept but its sites are refused (never sent through another chain), with a warning.
 
 Direct with the tailnet (`directLight`): the active chain has no hops, the tailnet is enabled, its DNS is automatic or
-the tailnet's (`dnsAddresses` empty or `["tailnet"]`: tailnet names are answered by the light tunnel, other names by the
-network's own DNS) and no enabled rule has sites. Then the apps run it as the light tunnel: only the tailnet's
+the tailnet's (`dnsAddresses` empty or `["tailnet"]`) and no enabled rule has sites. With the tailnet's DNS the light
+tunnel's DNS server (100.100.100.100) answers tailnet names itself and passes every other query as it is to the tailnet's
+nameservers (split DNS, else global; e.g. a NextDNS DoH URL), asked directly; without global nameservers only the
+tailnet's and split-DNS domains go to it (iOS) or the network's DNS answers the rest (Android). Then the apps run it as the light tunnel: only the tailnet's
 ranges and accepted subnet routes go into the VPN (as with the proxy off), everything else goes out directly with the
 device's own IP, which is checked in the background (warn only: on connect, after every network switch and every 30
 min). No kill switch applies (iOS leaves `includeAllNetworks` off; Android keeps the full tunnel while "Block

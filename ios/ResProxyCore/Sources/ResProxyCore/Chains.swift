@@ -256,8 +256,8 @@ extension AppSettings {
 
     /// The active chain runs as the light tunnel (shared/FORMAT.md → Chains, Direct with the tailnet): no hops, the
     /// tailnet on, automatic or tailnet DNS and no site rule. Only the tailnet (and accepted subnet routes) goes into the
-    /// tunnel, everything else straight out with the phone's own IP, which is still checked (warn only). Tailnet DNS
-    /// then answers tailnet names; other names use the network's DNS. Anything that needs to see all traffic (rules,
+    /// tunnel, everything else straight out with the phone's own IP, which is still checked (warn only). With tailnet
+    /// DNS the tunnel's DNS server asks the tailnet's nameservers directly. Anything that needs to see all traffic (rules,
     /// custom DNS servers) keeps the full tunnel.
     public var directLight: Bool {
         let d = dnsAddresses(chain)

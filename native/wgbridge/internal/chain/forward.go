@@ -1,0 +1,109 @@
+package chain
+
+// The light Direct tunnel with DNS "tailnet" (shared/FORMAT.md → Chains): apps' DNS queries arrive as raw messages
+// (iOS: UDP through hev to the relay; Android: the VPN's DNS server) and are passed on as they are to the tailnet's
+// nameservers (split DNS, else global), directly: nothing else of the light tunnel goes through a chain either.
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"strings"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+// ErrNoDNSServer: the tailnet has no nameserver for this name (the caller answers it some other way).
+var ErrNoDNSServer = errors.New("the tailnet has no DNS server for this name")
+
+// DNSForwarder answers raw DNS queries with the tailnet's DNS settings.
+type DNSForwarder struct{ t *tailnetResolver }
+
+// NewDNSForwarder: os dials outside every tunnel (nil = a plain dialer). Servers on tailnet addresses or accepted
+// subnet routes are reached through the tailnet. A DoH / DoT server's own name is resolved by the system, else by
+// 1.1.1.1 / 8.8.8.8 over TCP.
+func NewDNSForwarder(ts TailnetDNS, os DialFunc) *DNSForwarder {
+	if os == nil {
+		os = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
+	}
+	dialIP := func(ctx context.Context, target string) (net.Conn, error) { return os(ctx, "tcp", target) }
+	boot, _ := newResolver([]string{"1.1.1.1", "8.8.8.8"}, dialIP, dialIP)
+	dialAuto := func(ctx context.Context, target string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(target)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			return dialIP(ctx, target)
+		}
+		lctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		addrs, err := net.DefaultResolver.LookupNetIP(lctx, "ip", host)
+		cancel()
+		if err != nil || len(addrs) == 0 {
+			if addrs, err = boot.lookup(ctx, host); err != nil {
+				return nil, err
+			}
+		}
+		var last error
+		for _, a := range addrs {
+			c, err := dialIP(ctx, net.JoinHostPort(a.Unmap().String(), port))
+			if err == nil {
+				return c, nil
+			}
+			last = err
+		}
+		return nil, last
+	}
+	t, _ := newTailnetResolver(ts, nil, dialIP, dialAuto)
+	return &DNSForwarder{t: t}
+}
+
+// Exchange passes query q on and returns the answer (with q's ID).
+func (f *DNSForwarder) Exchange(ctx context.Context, q []byte) ([]byte, error) {
+	var p dnsmessage.Parser
+	h, err := p.Start(q)
+	if err != nil {
+		return nil, err
+	}
+	qs, err := p.Question()
+	if err != nil {
+		return nil, err
+	}
+	r := f.t.resolverFor(qs.Name.String())
+	if r == nil {
+		return nil, ErrNoDNSServer
+	}
+	return r.exchange(ctx, q, h.ID)
+}
+
+// exchange sends the raw query to each server in turn; the first answer wins.
+func (r *resolver) exchange(ctx context.Context, q []byte, id uint16) ([]byte, error) {
+	var last error
+	for _, server := range r.servers {
+		qq := append([]byte(nil), q...)
+		var resp []byte
+		var err error
+		switch {
+		case strings.HasPrefix(server, "https://"):
+			resp, err = r.doHQuery(ctx, server, qq)
+		case strings.HasPrefix(server, "tls://"):
+			resp, err = r.dotQuery(ctx, strings.TrimPrefix(server, "tls://"), qq)
+		default:
+			resp, err = r.tcpQuery(ctx, server, qq)
+		}
+		if err == nil && len(resp) >= 12 {
+			resp[0], resp[1] = byte(id>>8), byte(id)
+			return resp, nil
+		}
+		if err == nil {
+			err = errors.New("short DNS answer")
+		}
+		last = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, last
+}

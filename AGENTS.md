@@ -123,7 +123,11 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   flips (the tunnel itself won't go light while the configuration still has includeAllNetworks; `reconcileLight` fixes
   a configuration saved before, when the app opens). Android: not with
   "Block connections without VPN" (`lockdown()`, known only once our VPN is up: `connectLight` reconnects full if it
-  turns out on): full tunnel then. Home shows "Direct · tailnet on" and "Your IP".
+  turns out on): full tunnel then. Tailnet DNS in it: `chain.DNSForwarder` + `tailnet.AnswerDNS` (tailnet names from
+  the node, raw queries passed to the tailnet's nameservers, direct; DoH hostnames bootstrapped by the system, else
+  1.1.1.1). iOS: DNS server 100.100.100.100 (`lightDns()`, all names when the tailnet has global nameservers), hev's
+  UDP ASSOCIATE answered for port 53 only by the relay (`localdns.go`, bridge `localDns {on}`); Android: `TailnetDns`
+  forwards to `Tailnet.dnsQuery` (JNI, base64) before the network's resolver. Home shows "Direct · tailnet on" and "Your IP".
 - Custom DNS / exit-node DNS: a lookup the DNS server answered (NXDOMAIN, an error code) is a target failure
   (`RefusedError`, reply 4); a server the chain can't reach is a hop failure (`lookupError`, reply 0x80), so a dead
   hop gets repaired instead of looking like dead sites.

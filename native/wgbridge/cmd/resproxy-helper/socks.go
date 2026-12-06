@@ -228,6 +228,16 @@ func (s *state) serveSocks(ss *socksServer, c net.Conn) {
 		return
 	}
 	port := binary.BigEndian.Uint16(pb[:])
+	if h := s.dns.Load(); h != nil {
+		if req[1] == 3 {
+			s.serveDNSUDP(c, br, *h)
+			return
+		}
+		if req[1] == 1 && host == localDNSAddr && port == 53 {
+			s.serveDNSTCP(c, br, *h)
+			return
+		}
+	}
 	if req[1] != 1 {
 		// UDP ASSOCIATE / BIND: not relayed (apps fall back to TCP; DNS is answered by hev's fake-IP DNS).
 		socksReply(c, 7)

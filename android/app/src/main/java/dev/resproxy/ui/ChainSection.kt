@@ -211,7 +211,7 @@ fun RouteCard(
                     "site rules".takeIf { s.rules.any { it.enabled && it.match.isNotEmpty() } },
                 )
                 Text(if (why.isEmpty()) "Only the tailnet goes through ResProxy. Apps use this network directly; its IP is still checked." +
-                        (if (s.dnsAddresses(chain).isEmpty()) "" else " Tailnet DNS answers tailnet names, other names use this network's DNS.")
+                        (if (s.dnsAddresses(chain).isEmpty()) "" else " Names go to the tailnet's DNS servers.")
                      else "All traffic goes through ResProxy because of ${why.joinToString(" and ")}. With Automatic or Tailnet DNS and no site rules only the tailnet would.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

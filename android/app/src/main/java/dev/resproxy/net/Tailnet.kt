@@ -222,6 +222,16 @@ object Tailnet : TailnetRoute {
         if (available && running) nativeNetworkChanged()
     }
 
+    /**
+     * The light Direct VPN with DNS "tailnet": [query] answered by the node and the tailnet's nameservers (asked
+     * directly); null when the tailnet has no nameserver for it (or isn't running), so the network's DNS answers.
+     */
+    fun dnsQuery(query: ByteArray): ByteArray? {
+        if (!available || !running) return null
+        val out = runCatching { nativeDnsQuery(java.util.Base64.getEncoder().encodeToString(query)) }.getOrNull()
+        return out?.takeIf { it.isNotEmpty() }?.let { java.util.Base64.getDecoder().decode(it) }
+    }
+
     /** The underlying network's interface (not the VPN's). tsnet only sees a switch as one that needs new sockets and
      *  paths when the default interface changes, and on Android it can't find it by itself (as Tailscale's app does). */
     fun setDefaultInterface(name: String?) {
@@ -286,6 +296,7 @@ object Tailnet : TailnetRoute {
     @JvmStatic private external fun nativeSetInterfaces(spec: String)
     @JvmStatic private external fun nativeNetworkChanged()
     @JvmStatic private external fun nativeSetDefaultInterface(name: String)
+    @JvmStatic private external fun nativeDnsQuery(query: String): String
     @JvmStatic private external fun nativeExitNodes(): String
     @JvmStatic private external fun nativeSetExitNode(id: String): String
     @JvmStatic private external fun nativeExitReady(): Boolean

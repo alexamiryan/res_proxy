@@ -1,0 +1,59 @@
+package chain
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+func rawQuery(t *testing.T, id uint16, name string) []byte {
+	t.Helper()
+	q, err := (&dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: id, RecursionDesired: true},
+		Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+	}).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+
+func TestDnsForwarder(t *testing.T) {
+	var global, split atomic.Int32
+	ts := &fakeTailnetDNS{
+		global:  []string{dnsServer(t, [4]byte{9, 9, 9, 9}, &global)},
+		routes:  map[string][]string{"corp.test.": {"100.100.5.5"}},
+		tailnet: dnsServer(t, [4]byte{10, 1, 2, 3}, &split),
+	}
+	f := NewDNSForwarder(ts, nil)
+	ask := func(id uint16, name string) dnsmessage.Message {
+		resp, err := f.Exchange(context.Background(), rawQuery(t, id, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m dnsmessage.Message
+		if err := m.Unpack(resp); err != nil {
+			t.Fatal(err)
+		}
+		if m.ID != id || len(m.Answers) != 1 {
+			t.Fatalf("%s: id %d, %d answers", name, m.ID, len(m.Answers))
+		}
+		return m
+	}
+	// Global nameserver, the answer passed on as it is with the query's ID.
+	if a := ask(4242, "example.com.").Answers[0].Body.(*dnsmessage.AResource).A; a != [4]byte{9, 9, 9, 9} || global.Load() != 1 {
+		t.Fatalf("global: %v (%d queries)", a, global.Load())
+	}
+	// Split DNS: the domain's server, through the tailnet.
+	if a := ask(7, "nas.corp.test.").Answers[0].Body.(*dnsmessage.AResource).A; a != [4]byte{10, 1, 2, 3} || len(ts.dialled) != 1 {
+		t.Fatalf("split: %v via %v", a, ts.dialled)
+	}
+	// No nameserver for the name: the caller decides.
+	none := NewDNSForwarder(&fakeTailnetDNS{}, nil)
+	if _, err := none.Exchange(context.Background(), rawQuery(t, 1, "example.com.")); !errors.Is(err, ErrNoDNSServer) {
+		t.Fatalf("want ErrNoDNSServer, got %v", err)
+	}
+}
