@@ -648,6 +648,14 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   through the unexported stack field, guarded by `TestTuneNetstack`), and the relay's copy buffers are pooled.
 - tsnet in the extension: `netns.SetDisableBindConnToInterface(true)` (`tailnet_ios.go`). Otherwise tailscale binds its
   sockets to the "default route" interface, which is our own utun while the proxy runs, and loops into the tunnel.
+- **`Bridge.call` arguments must not be named `id` or `cmd`**: they are the request envelope's, and `Bridge.call` set
+  `id` to 0 over the argument (Go then failed to decode it and went on with ""). Every exit node chosen was cleared at
+  once ("isn't reachable" for all of them) and site-rule chains never started. The commands take `node` / `chain`;
+  Go handlers check `json.Unmarshal`'s error; `Bridge.call` asserts. Exit-node readiness (`ExitReady`, `DialExit`) asks
+  tsnet's `UseNetstackForIP` (its peer route table), not `UserDialPlan`: where the dialer keeps its own route table an
+  exit node that's selected but not known yet blackholes 0.0.0.0/0 into the tailnet and looked ready. When a chain's
+  exit node doesn't come up, `waitExit` logs `ExitDebug` (prefs, the peer as this node sees it, routing) and
+  tailscale's own lines about it to diag.log.
 - `sys/kern_control.h` isn't in the iOS SDK: `TunFd.c` declares `ctl_info` / `sockaddr_ctl` / `CTLIOCGINFO` itself.
 - Turning on-demand off before `stopVPNTunnel()`, otherwise iOS reconnects right away (Connect automatically).
 - The tunnel and the app share no memory: every settings change goes through `SharedStore` + `Notify.post`.

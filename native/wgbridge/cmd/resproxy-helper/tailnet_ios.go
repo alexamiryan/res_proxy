@@ -15,7 +15,8 @@ package main
 //	tailnetLog               the node's last log lines (diagnostics)
 //	tailnetExitNodes         {nodes: [ExitNode]} devices that can be the exit node (own devices, Mullvad's)
 //	tailnetPingExit          {ms} round trip to the exit node
-//	tailnetSetExit {id}      use that exit node ("" = none): this node's own pref, nothing in the tailnet changes
+//	tailnetExitDebug         {text} one line on what the node sees of its exit node (diagnostics)
+//	tailnetSetExit {node}      use that exit node ("" = none): this node's own pref, nothing in the tailnet changes
 //	tailnetSendShare {peer, text}  send a resproxy://chain link to one of the user's devices (Android takes them)
 //
 // No inbound: iOS apps rarely listen and are suspended in the background, so peers' connections to this device are
@@ -241,9 +242,11 @@ func init() {
 	}
 	extraCmds["tailnetSetExit"] = func(st *state, req request) (map[string]any, error) {
 		var a struct {
-			ID string `json:"id"`
+			ID string `json:"node"` // not "id": that is the request's own (it arrived as 0 and cleared the exit node)
 		}
-		json.Unmarshal(req.Raw, &a)
+		if err := json.Unmarshal(req.Raw, &a); err != nil {
+			return nil, err
+		}
 		n := currentNode()
 		if n == nil {
 			return nil, errors.New("tailnet is not running")
@@ -274,6 +277,15 @@ func init() {
 			return nil, err
 		}
 		return map[string]any{"ms": ms}, nil
+	}
+	extraCmds["tailnetExitDebug"] = func(st *state, req request) (map[string]any, error) {
+		n := currentNode()
+		if n == nil {
+			return map[string]any{"text": "tailnet is not running"}, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return map[string]any{"text": n.ExitDebug(ctx)}, nil
 	}
 	extraCmds["tailnetLog"] = func(st *state, req request) (map[string]any, error) {
 		return map[string]any{"text": tsLog.text()}, nil

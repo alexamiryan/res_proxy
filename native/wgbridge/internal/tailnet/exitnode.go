@@ -79,20 +79,21 @@ func (n *Node) ExitNodes(ctx context.Context) ([]ExitNode, error) {
 	return out, nil
 }
 
-// SetExitNode sets the exit-node pref ("" = none). Only this node's own pref: nothing in the tailnet changes.
+// SetExitNode sets the exit-node pref ("" = none). Only this node's own pref: nothing in the tailnet changes. Compared
+// with tailscale's own prefs, not a cache, so calling it again re-applies a pref that got lost.
 func (n *Node) SetExitNode(id string) error {
-	n.mu.Lock()
-	same := n.exitID == id && n.exitSet
-	n.mu.Unlock()
-	if same {
-		return nil
-	}
 	lc, err := n.srv.LocalClient()
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(n.ctx, 10*time.Second)
 	defer cancel()
+	if p, err := lc.GetPrefs(ctx); err == nil && string(p.ExitNodeID) == id {
+		n.mu.Lock()
+		n.exitID, n.exitSet = id, true
+		n.mu.Unlock()
+		return nil
+	}
 	if _, err := lc.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{ExitNodeID: tailcfg.StableNodeID(id)}, ExitNodeIDSet: true}); err != nil {
 		return fmt.Errorf("setting the exit node: %w", err)
 	}
@@ -114,10 +115,78 @@ var exitProbe = netip.MustParseAddrPort("1.1.1.1:443")
 
 // ExitReady reports whether traffic to the internet would go through the exit node now.
 func (n *Node) ExitReady(ctx context.Context) bool {
-	return n.ExitNodeID() != "" && n.viaTailnet(ctx, exitProbe)
+	return n.ExitNodeID() != "" && n.exitRouted(exitProbe.Addr())
+}
+
+// exitRouted: tsnet hands ip to a peer through its netstack, i.e. the exit node's /0 is in its peer route table. Not
+// UserDialPlan: where the dialer keeps its own route table (desktop builds; iOS and Android only with a control knob)
+// an exit node that is selected but not known yet blackholes 0.0.0.0/0 into the tailnet and looks ready.
+func (n *Node) exitRouted(ip netip.Addr) bool {
+	sys := n.srv.Sys()
+	if sys == nil {
+		return false
+	}
+	d, ok := sys.Dialer.GetOK()
+	return ok && d != nil && d.UseNetstackForIP != nil && d.UseNetstackForIP(ip)
 }
 
 var errNoExit = errors.New("no exit node is set")
+
+// ExitDebug says in one line what the node sees of its exit node (diagnostics log; nothing secret in it).
+func (n *Node) ExitDebug(ctx context.Context) string {
+	lc, err := n.srv.LocalClient()
+	if err != nil {
+		return "no local client: " + err.Error()
+	}
+	var b strings.Builder
+	id := n.ExitNodeID()
+	fmt.Fprintf(&b, "ours %q; ", id)
+	if p, err := lc.GetPrefs(ctx); err != nil {
+		fmt.Fprintf(&b, "prefs: %v; ", err)
+	} else {
+		fmt.Fprintf(&b, "pref %q routeAll %v wantRunning %v; ", p.ExitNodeID, p.RouteAll, p.WantRunning)
+		if id == "" {
+			id = string(p.ExitNodeID)
+		}
+	}
+	if st, err := lc.Status(ctx); err != nil {
+		fmt.Fprintf(&b, "status: %v; ", err)
+	} else {
+		fmt.Fprintf(&b, "%s, %d peers; ", st.BackendState, len(st.Peer))
+		if e := st.ExitNodeStatus; e != nil {
+			fmt.Fprintf(&b, "exitStatus %s online %v; ", e.ID, e.Online)
+		} else {
+			b.WriteString("no exitStatus; ")
+		}
+		found := false
+		for _, p := range st.Peer {
+			if string(p.ID) != id {
+				continue
+			}
+			found = true
+			var allowed []netip.Prefix
+			if p.AllowedIPs != nil {
+				allowed = p.AllowedIPs.AsSlice()
+			}
+			fmt.Fprintf(&b, "peer %s online %v option %v selected %v allowed %v; ", p.HostName, p.Online, p.ExitNodeOption,
+				p.ExitNode, allowed)
+		}
+		if !found {
+			b.WriteString("peer not in the netmap; ")
+		}
+		if len(st.Health) > 0 {
+			fmt.Fprintf(&b, "health %q; ", st.Health)
+		}
+	}
+	if sys := n.srv.Sys(); sys != nil {
+		if d, ok := sys.Dialer.GetOK(); ok && d != nil {
+			_, via, err := d.UserDialPlan(ctx, "tcp", exitProbe.String())
+			fmt.Fprintf(&b, "plan via %v err %v; ", via, err)
+		}
+	}
+	fmt.Fprintf(&b, "routed %v", n.exitRouted(exitProbe.Addr()))
+	return b.String()
+}
 
 // DialExit connects to addr (ip:port; names are resolved by the caller, through the exit node) over the internet
 // through the exit node. TCP only.
@@ -145,7 +214,7 @@ func (n *Node) DialExit(ctx context.Context, node, network, addr string) (net.Co
 	if !ok || d == nil || d.NetstackDialTCP == nil {
 		return nil, errors.New("tailnet is not running")
 	}
-	if _, via, err := d.UserDialPlan(ctx, "tcp", ap.String()); err != nil || !via {
+	if !n.exitRouted(ap.Addr()) {
 		// Without the exit route tsnet would use an OS socket: refuse instead.
 		return nil, errors.New("the exit node isn't connected")
 	}

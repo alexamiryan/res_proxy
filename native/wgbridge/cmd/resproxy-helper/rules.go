@@ -10,8 +10,8 @@ package main
 //     health, and the default chain's rotations and gate don't drop it.
 //   - Domains match the name apps asked for (subdomains included); IPs / CIDRs only targets given as IP addresses.
 //
-// Commands: rules {rules: [{match, target}]}, ruleChain {id, hops, dns, shareVpn}, ruleChainStop {id},
-// ruleGate {id, open}, fetch {chain: id} (through a rule chain, ungated: the tunnel's checks).
+// Commands: rules {rules: [{match, target}]}, ruleChain {chain, hops, dns, shareVpn}, ruleChainStop {chain},
+// ruleGate {chain, open}, fetch {chain} (through a rule chain, ungated: the tunnel's checks).
 
 import (
 	"bufio"
@@ -297,7 +297,7 @@ func (s *state) ruleCommand(req request) (map[string]any, error, bool) {
 		return nil, nil, true
 	case "ruleChain":
 		var a struct {
-			ID       string `json:"id"`
+			ID       string `json:"chain"` // not "id": that is the request's own
 			ShareVPN bool   `json:"shareVpn"`
 			chain.Spec
 		}
@@ -307,9 +307,11 @@ func (s *state) ruleCommand(req request) (map[string]any, error, bool) {
 		return nil, s.startRuleChain(a.ID, a.Spec, a.ShareVPN), true
 	case "ruleChainStop":
 		var a struct {
-			ID string `json:"id"`
+			ID string `json:"chain"`
 		}
-		json.Unmarshal(req.Raw, &a)
+		if err := json.Unmarshal(req.Raw, &a); err != nil {
+			return nil, err, true
+		}
 		if a.ID == "" {
 			s.stopRules()
 		} else {
@@ -318,10 +320,12 @@ func (s *state) ruleCommand(req request) (map[string]any, error, bool) {
 		return nil, nil, true
 	case "ruleGate":
 		var a struct {
-			ID   string `json:"id"`
+			ID   string `json:"chain"`
 			Open bool   `json:"open"`
 		}
-		json.Unmarshal(req.Raw, &a)
+		if err := json.Unmarshal(req.Raw, &a); err != nil {
+			return nil, err, true
+		}
 		rc, err := s.ruleClient(a.ID)
 		if err != nil {
 			return nil, err, true

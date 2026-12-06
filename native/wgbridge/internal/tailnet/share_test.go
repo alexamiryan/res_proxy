@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"tailscale.com/net/netns"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tstest/integration"
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/types/logger"
-	"tailscale.com/net/netns"
-	"tailscale.com/tailcfg"
 )
 
 // twoNodes starts a sender and a receiver (with the chain inbox and inbound to 127.0.0.1) that see each other.

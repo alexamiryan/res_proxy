@@ -18,6 +18,9 @@ enum Bridge {
 
     /// Runs one helper command off the main thread. Throws BridgeError when the reply has ok:false.
     static func call(_ cmd: String, _ args: [String: Any] = [:]) async throws -> [String: Any] {
+        // "id" and "cmd" are the envelope's: an argument named so would be overwritten (it was: every exit node and rule
+        // chain id arrived as 0).
+        assert(args["id"] == nil && args["cmd"] == nil, "Bridge.call: argument named id / cmd")
         var req = args
         req["cmd"] = cmd
         req["id"] = 0

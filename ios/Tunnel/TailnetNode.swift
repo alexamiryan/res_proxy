@@ -281,7 +281,7 @@ final class TailnetNode {
     func setExit(_ id: String) async -> String? {
         guard info.running else { return "The tailnet isn't running" }
         do {
-            _ = try await Bridge.call("tailnetSetExit", ["id": id])
+            _ = try await Bridge.call("tailnetSetExit", ["node": id])
             if exitSet != id { log.info("tailnet: exit node \(id.isEmpty ? "none" : id)") }
             exitSet = id
             return nil
@@ -297,9 +297,15 @@ final class TailnetNode {
         desiredExit = id
         let deadline = Date().addingTimeInterval(seconds)
         var setErr: String?
+        var lastSet = Date.distantPast
         while Date() < deadline {
             if info.running {
-                if exitSet != id { setErr = await setExit(id) }
+                // Again every few seconds while not ready: the bridge compares with tailscale's own pref and re-applies
+                // one that got lost.
+                if exitSet != id || Date().timeIntervalSince(lastSet) > 6 {
+                    setErr = await setExit(id)
+                    lastSet = Date()
+                }
                 if let out = try? await Bridge.call("tailnetStatus"), out["running"] as? Bool == true,
                    out["state"] as? String == "Running", out["exitNode"] as? String == id, out["exitReady"] as? Bool == true {
                     return nil
@@ -308,11 +314,21 @@ final class TailnetNode {
             try? await Task.sleep(nanoseconds: 500_000_000)
             if Task.isCancelled { break }
         }
+        if info.running { await logExitDebug() }
         if !info.enabled { return "Turn on the tailnet (Settings → Tailnet) to use the exit node “\(name)”" }
         if !info.running { return "The tailnet isn't running" + (info.error.map { ": \($0)" } ?? "") }
         if let setErr { return setErr }
         let online = store.exitNodes().first { $0.id == id }?.online
         return "Exit node “\(name)” isn't reachable" + (online == false ? " (offline)" : "")
+    }
+
+    /// What the node sees of its exit node, and tailscale's own lines about prefs, routes and exit nodes (diag.log).
+    private func logExitDebug() async {
+        let line = (try? await Bridge.call("tailnetExitDebug"))?["text"] as? String ?? "?"
+        log.warning("tailnet exit node: \(line)")
+        let keys = ["exit", "Exit", "prefs", "Reconfig", "route", "health", "netmap"]
+        let lines = await recentLog().split(separator: "\n").filter { l in keys.contains { l.contains($0) } }.suffix(40)
+        if !lines.isEmpty { log.info("tailnet log (exit):\n" + lines.joined(separator: "\n")) }
     }
 
     /// The devices that can be the exit node; also kept for the app's picker.

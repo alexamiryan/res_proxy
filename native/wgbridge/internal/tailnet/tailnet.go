@@ -449,7 +449,7 @@ func (n *Node) apply(st *ipnstate.Status) {
 	out.ExitNode = n.ExitNodeID()
 	if out.ExitNode != "" {
 		ctx, cancel := context.WithTimeout(n.ctx, 2*time.Second)
-		out.ExitReady = n.viaTailnet(ctx, exitProbe)
+		out.ExitReady = n.ExitReady(ctx)
 		cancel()
 	}
 	n.mu.Lock()

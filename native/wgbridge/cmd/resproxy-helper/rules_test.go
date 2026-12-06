@@ -81,7 +81,7 @@ func TestRules(t *testing.T) {
 		t.Fatalf("rule chain fetch: %d %q %v", code, body, err)
 	}
 	// Gate open: through the rule chain's proxy, while the default gate stays closed.
-	s.ruleCommand(request{Cmd: "ruleGate", Raw: []byte(`{"id":"travel","open":true}`)})
+	s.ruleCommand(request{Cmd: "ruleGate", Raw: []byte(`{"chain":"travel","open":true}`)})
 	if code, body := socksGet(t, sp, "hev", "secret", byName); code != 0 || body != "hello" {
 		t.Fatalf("rule chain: code %d body %q", code, body)
 	}
@@ -96,7 +96,7 @@ func TestRules(t *testing.T) {
 		t.Fatalf("default chain with its gate closed: code %d", code)
 	}
 	// Rule chain stopped: refused again, the default proxy never sees it.
-	s.ruleCommand(request{Cmd: "ruleChainStop", Raw: []byte(`{"id":"travel"}`)})
+	s.ruleCommand(request{Cmd: "ruleChainStop", Raw: []byte(`{"chain":"travel"}`)})
 	if code, _ := socksGet(t, sp, "hev", "secret", byName); code != 2 {
 		t.Fatalf("stopped rule chain: code %d", code)
 	}

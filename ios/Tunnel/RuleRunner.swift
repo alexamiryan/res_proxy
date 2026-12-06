@@ -55,13 +55,13 @@ final class RuleRunner {
         // Chains no longer used: stop them. All others are rebuilt (cheap; their IP is checked again).
         for id in states.keys where specs[id] == nil && errors[id] == nil {
             checks[id]?.cancel(); checks[id] = nil
-            _ = try? await Bridge.call("ruleChainStop", ["id": id])
+            _ = try? await Bridge.call("ruleChainStop", ["chain": id])
         }
         var nextStates: [String: RuleChainStatus] = [:]
         let names = Dictionary(uniqueKeysWithValues: s.chains.map { ($0.id, $0.name) })
         for (id, why) in errors {
             checks[id]?.cancel(); checks[id] = nil
-            _ = try? await Bridge.call("ruleChainStop", ["id": id])
+            _ = try? await Bridge.call("ruleChainStop", ["chain": id])
             var st = RuleChainStatus(id: id, name: names[id] ?? id)
             st.message = why + " — its sites are blocked"
             nextStates[id] = st
@@ -71,11 +71,11 @@ final class RuleRunner {
             guard var args = specs[c.id] else { continue }
             checks[c.id]?.cancel(); checks[c.id] = nil
             var st = RuleChainStatus(id: c.id, name: c.name)
-            args["id"] = c.id
+            args["chain"] = c.id
             guard g == gen else { return }
             do {
                 _ = try await Bridge.call("ruleChain", args)
-                guard g == gen else { _ = try? await Bridge.call("ruleChainStop", ["id": c.id]); return }
+                guard g == gen else { _ = try? await Bridge.call("ruleChainStop", ["chain": c.id]); return }
                 st.message = "Checking its IP…"
                 let chain = c
                 checks[c.id] = Task { [weak self] in await self?.checkLoop(chain) }
@@ -95,7 +95,7 @@ final class RuleRunner {
         gen += 1
         checks.values.forEach { $0.cancel() }
         checks = [:]
-        if builtKey != nil { _ = try? await Bridge.call("ruleChainStop", ["id": ""]) }
+        if builtKey != nil { _ = try? await Bridge.call("ruleChainStop", ["chain": ""]) }
         builtKey = nil
         plan = RulePlan()
         states = [:]
@@ -172,7 +172,7 @@ final class RuleRunner {
                     st.open = true
                     st.message = passed || !s.recheckOnConnect ? nil
                         : (report.verdict == .UNKNOWN ? "No reputation source answered" : "IP is \(report.verdict.word)") + " (warn only)"
-                    _ = try? await Bridge.call("ruleGate", ["id": c.id, "open": true])
+                    _ = try? await Bridge.call("ruleGate", ["chain": c.id, "open": true])
                     log.info("rules: chain “\(c.name)” exit IP \(ip) \(report.verdict.rawValue): traffic allowed")
                     finish(st)
                     return
@@ -192,7 +192,7 @@ final class RuleRunner {
                 if warnOnly {
                     st.open = true
                     st.message = "Couldn't check the IP (\(error.localizedDescription))"
-                    _ = try? await Bridge.call("ruleGate", ["id": c.id, "open": true])
+                    _ = try? await Bridge.call("ruleGate", ["chain": c.id, "open": true])
                     finish(st)
                     return
                 }
