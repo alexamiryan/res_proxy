@@ -27,14 +27,21 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
 
 ## Chains (schema 4, in progress)
 
-- DNS: saved servers in `dnsServers` (DoH / DoT / plain, Settings → DNS), the default in `dns` (AUTO or CUSTOM) and
-  each chain's `dns` (DEFAULT = the default, AUTO, or CUSTOM with server ids in order, literal addresses also accepted).
+- DNS: saved servers in `dnsServers` (DoH / DoT / plain, Settings → DNS), the default in `dns` (AUTO, TAILNET or CUSTOM)
+  and each chain's `dns` (DEFAULT = the default, AUTO, TAILNET, or CUSTOM with server ids in order, literal addresses
+  also accepted). TAILNET = the engine address `tailnet`: `internal/chain/tailnetdns.go` asks the tailnet's split-DNS /
+  global nameservers (`Node.TailnetDNSConfig`, read with the status poll from `lc.DNSConfig`, also `dnsServers` /
+  `dnsDomains` in the tailnet status), tailnet-addressed servers through the tailnet (`Node.DialTailnet`: tailnet ranges
+  and accepted subnet routes only, never via an exit node's /0), the rest through the chain; none set = AUTO.
+  The node reaches the engine as `nodeExit` (it implements `chain.TailnetDNS` too; `Env.Tailnet` defaults to `Env.Exit`).
   `AppSettings.dnsAddresses(chain)` turns that into the addresses the engine gets; deleting a server removes it from
   the default and every chain (`removeDnsServer`, empty → Automatic / Default). iOS UI: `App/DnsViews.swift`; Android:
   `ui/DnsSection.kt` (Settings → DNS, `DnsPickerDialog`), helpers in `data/Chains.kt`.
 - Each chain has its own `badIpAction` (settings-wide `badIpAction` only fills chains saved before it existed). Removing a
   VPN profile or the Mullvad account removes its hops from every chain; the confirmation lists what each chain becomes
   (`vpnRemovalEffects`). A hop whose VPN is gone anyway (e.g. a backup import) shows in red and the tunnel refuses it.
+- Chain order = the order of `chains` (chips, widget, backups); both apps reorder them from the chain chips' menu
+  (iOS `ChainOrderView`, Android `orderChains` + the Reorder dialog in `ui/ChainSection.kt`).
 - Settings hold saved `chains` (up to three hops: tailnet `EXIT` node, `VPN`, `PROXY`; each kind once, a proxy only
   last; none = direct), `activeChain`, site `rules` and `badIpAction` (`shared/FORMAT.md` → Chains, Rules). Models:
   iOS `ResProxyCore/Chains.swift`, Android `data/Chains.kt`, Chrome `core/models.ts` (Chrome only stores them).
@@ -325,7 +332,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
    gate (and works while the proxy is down, as long as the relay runs).
    Warn only (`badIpAction = WARN`, and always when the chain doesn't end in a proxy: nothing can change a VPN's
    or exit node's IP from here): the gate still waits for the check, then opens whatever the verdict, with
-   `ipWarning` in the status (iOS so far).
+   `ipWarning` in the status. A chain without a proxy doesn't wait at all: the gate opens once the probe went
+   through the chain and the IP is checked in the background (iOS and Android).
 4. **Kill switch** on (default): failures put the tunnel into `PROXY_DOWN` with traffic blocked, and it keeps
    retrying. Off: traffic goes direct while it keeps retrying.
 5. **On stays on.** Once the user turns the tunnel on (`wasConnected`), only Disconnect (app, notification, tile) or

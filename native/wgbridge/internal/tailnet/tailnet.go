@@ -108,6 +108,9 @@ type Status struct {
 	// ExitNode: the exit node in use ("" = none); ExitReady: internet traffic would go through it now.
 	ExitNode  string `json:"exitNode"`
 	ExitReady bool   `json:"exitReady"`
+	// DNSServers / DNSDomains: the tailnet's global nameservers and split-DNS domains (for chain DNS "tailnet").
+	DNSServers []string `json:"dnsServers"`
+	DNSDomains []string `json:"dnsDomains"`
 	// Inbox is how many chains other devices sent that [Node.TakeShares] hasn't returned yet.
 	Inbox int `json:"inbox"`
 }
@@ -127,6 +130,9 @@ type Node struct {
 	dns    map[string][]netip.Addr // the same names (and our own) → all their IPs, for DNS answers
 	addrs  map[netip.Addr]bool     // tailnet IPs of peers and self
 	routes []netip.Prefix          // accepted subnet routes of peers
+	// The tailnet's DNS settings (admin console → DNS): global nameservers, split-DNS domain → nameservers.
+	dnsGlobal []string
+	dnsRoutes map[string][]string
 	// acceptRoutes: AcceptRoutes was asked for and the pref is set.
 	acceptRoutes bool
 	// exitID: the exit-node pref as last set (exitSet: set by this process).
@@ -345,6 +351,56 @@ func (n *Node) refresh() {
 		return
 	}
 	n.apply(st)
+	ctx, cancel = context.WithTimeout(n.ctx, 5*time.Second)
+	dc, err := lc.DNSConfig(ctx)
+	cancel()
+	if err == nil && dc != nil {
+		global := []string{}
+		for _, r := range dc.Resolvers {
+			if r != nil && r.Addr != "" {
+				global = append(global, r.Addr)
+			}
+		}
+		routes := map[string][]string{}
+		for d, rs := range dc.Routes {
+			var addrs []string
+			for _, r := range rs {
+				if r != nil && r.Addr != "" {
+					addrs = append(addrs, r.Addr)
+				}
+			}
+			if len(addrs) > 0 {
+				routes[d] = addrs
+			}
+		}
+		n.mu.Lock()
+		n.dnsGlobal, n.dnsRoutes = global, routes
+		n.status.DNSServers = global
+		n.status.DNSDomains = make([]string, 0, len(routes))
+		for d := range routes {
+			n.status.DNSDomains = append(n.status.DNSDomains, strings.TrimSuffix(d, "."))
+		}
+		slices.Sort(n.status.DNSDomains)
+		n.mu.Unlock()
+	}
+}
+
+// TailnetDNSConfig is the tailnet's DNS settings (chain DNS "tailnet"): global nameservers and split-DNS routes.
+func (n *Node) TailnetDNSConfig() (global []string, routes map[string][]string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.dnsGlobal, n.dnsRoutes
+}
+
+// DialTailnet dials addr (ip:port) through the tailnet if its IP is a tailnet address or in an accepted subnet route
+// (never because of an exit node); ok false = it isn't, the caller dials it its own way.
+func (n *Node) DialTailnet(ctx context.Context, addr string) (net.Conn, bool, error) {
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil || !n.IsTailnetHost(ap.Addr().String()) {
+		return nil, false, nil
+	}
+	c, err := n.Dial(ctx, ap.Addr().String(), int(ap.Port()))
+	return c, true, err
 }
 
 // setRouteAll sets the RouteAll pref (whether subnet routes are used). False if that failed.
@@ -457,6 +513,7 @@ func (n *Node) apply(st *ipnstate.Status) {
 	if n.socks != nil {
 		out.SocksPort = n.socks.Addr().(*net.TCPAddr).Port
 	}
+	out.DNSServers, out.DNSDomains = n.status.DNSServers, n.status.DNSDomains // refresh() fills them in after this
 	n.status, n.names, n.dns, n.addrs, n.self, n.routes, n.updated = out, names, dns, addrs, self, routes, time.Now()
 	n.mu.Unlock()
 }
@@ -494,6 +551,8 @@ func (n *Node) Status() Status {
 	s.Peers = append([]Peer{}, s.Peers...)
 	s.IPs = append([]string{}, s.IPs...)
 	s.Routes = append([]string{}, s.Routes...)
+	s.DNSServers = append([]string{}, s.DNSServers...)
+	s.DNSDomains = append([]string{}, s.DNSDomains...)
 	for i := range s.Peers {
 		s.Peers[i].IPs = append([]string{}, s.Peers[i].IPs...)
 		s.Peers[i].Routes = append([]string{}, s.Peers[i].Routes...)

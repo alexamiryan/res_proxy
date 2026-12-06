@@ -1,7 +1,7 @@
 package dev.resproxy.ui
 
 // Home's chains (shared/FORMAT.md → Chains), as on iOS (ios/App/ChainViews.swift): the saved chains as chips (switch,
-// new, rename, duplicate, delete) and the active chain's route, Phone → hops → Internet, each hop editable and
+// new, rename, duplicate, share, reorder, delete) and the active chain's route, Phone → hops → Internet, each hop editable and
 // removable, with what a bad IP does. Hops edited through the legacy pickers (proxy, location, VPN) reach the active
 // chain through SettingsRepository's reconcile.
 
@@ -17,6 +17,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -66,6 +68,7 @@ fun ChainStrip(s: AppSettings, onSwitch: (Chain) -> Unit) {
     var renaming by remember { mutableStateOf<Chain?>(null) }
     var deleting by remember { mutableStateOf<Chain?>(null) }
     var sharing by remember { mutableStateOf<Chain?>(null) }
+    var reordering by remember { mutableStateOf(false) }
     val active = s.chain
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -87,11 +90,42 @@ fun ChainStrip(s: AppSettings, onSwitch: (Chain) -> Unit) {
                 })
                 DropdownMenuItem(text = { Text("Rename…") }, onClick = { menu = false; renaming = active })
                 DropdownMenuItem(text = { Text("Share…") }, onClick = { menu = false; sharing = active })
+                if (s.chains.size > 1) DropdownMenuItem(text = { Text("Reorder…") }, onClick = { menu = false; reordering = true })
                 if (s.chains.size > 1) DropdownMenuItem(text = { Text("Delete…") }, onClick = { menu = false; deleting = active })
             }
         }
     }
     sharing?.let { ch -> ShareChainDialog(s, ch) { sharing = null } }
+    if (reordering) {
+        var order by remember { mutableStateOf(s.chains) }
+        AlertDialog(
+            onDismissRequest = { reordering = false },
+            title = { Text("Reorder chains") },
+            text = {
+                LazyColumn {
+                    items(order.size) { i ->
+                        val ch = order[i]
+                        fun move(to: Int) { order = order.toMutableList().apply { add(to, removeAt(i)) } }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(ch.name.ifEmpty { "Unnamed" } + if (ch.id == active.id) " (in use)" else "", Modifier.weight(1f))
+                            IconButton(enabled = i > 0, onClick = { move(i - 1) }) { Icon(Icons.Default.KeyboardArrowUp, "Move up") }
+                            IconButton(enabled = i < order.size - 1, onClick = { move(i + 1) }) {
+                                Icon(Icons.Default.KeyboardArrowDown, "Move down")
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    reordering = false
+                    val ids = order.map { it.id }
+                    scope.launch { c.settings.update { it.orderChains(ids) } }
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { reordering = false }) { Text("Cancel") } },
+        )
+    }
     renaming?.let { ch ->
         var name by remember(ch.id) { mutableStateOf(ch.name) }
         AlertDialog(
@@ -292,6 +326,12 @@ fun AppSettings.addChain(id: String?): AppSettings {
     val c = Chain(name = if (id == null) "Chain ${chains.size + n}" else src.name + " copy", hops = src.hops, dns = src.dns,
         badIpAction = src.badIpAction)
     return copy(chains = chains + c, activeChain = c.id)
+}
+
+/** Puts the chains in this order (the chips', the backup's); ids not given keep their place after them. */
+fun AppSettings.orderChains(ids: List<String>): AppSettings {
+    val rank = ids.withIndex().associate { it.value to it.index }
+    return copy(chains = chains.withIndex().sortedBy { rank[it.value.id] ?: (ids.size + it.index) }.map { it.value })
 }
 
 /** Never the last one. */

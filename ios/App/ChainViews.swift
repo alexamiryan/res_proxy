@@ -1,5 +1,5 @@
 // Chains on the home screen (shared/FORMAT.md → Chains): saved chains as pills (tap to switch, hold for rename /
-// duplicate / delete) and the active chain's route, Phone → hops → Internet, with each hop editable and removable.
+// duplicate / share / reorder / delete) and the active chain's route, Phone → hops → Internet, with each hop editable and removable.
 // The proxy and VPN pickers still edit the legacy fields; saving pushes those into the active chain.
 
 import ResProxyCore
@@ -11,6 +11,7 @@ struct ChainStrip: View {
     @State private var sharing: Chain?
     @State private var newName = ""
     @State private var deleting: Chain?
+    @State private var reordering = false
 
     var body: some View {
         let s = model.settings
@@ -34,6 +35,7 @@ struct ChainStrip: View {
                         Button { model.addChain(copying: c.id) } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
                         Button { sharing = c } label: { Label("Share…", systemImage: "qrcode") }
                         if s.chains.count > 1 {
+                            Button { reordering = true } label: { Label("Reorder chains…", systemImage: "arrow.left.arrow.right") }
                             Button(role: .destructive) { deleting = c } label: { Label("Delete", systemImage: "trash") }
                         }
                     }
@@ -51,6 +53,7 @@ struct ChainStrip: View {
         }
         .padding(.horizontal, -16)
         .sheet(item: $sharing) { c in ShareChainView(chain: c) }
+        .sheet(isPresented: $reordering) { ChainOrderView(chains: s.chains) }
         .alert("Rename chain", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $newName)
             Button("Save") { if let c = renaming { model.renameChain(c.id, newName) } }
@@ -59,6 +62,37 @@ struct ChainStrip: View {
         .confirmationDialog("Delete “\(deleting?.name ?? "")”?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
                             titleVisibility: .visible) {
             Button("Delete", role: .destructive) { if let c = deleting { model.deleteChain(c.id) } }
+        }
+    }
+}
+
+/// Drag the chains into the order the strip (and widget, and backups) should show them; Save keeps it.
+struct ChainOrderView: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State var chains: [Chain]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(chains) { c in
+                    HStack {
+                        Text(c.name.isEmpty ? "Unnamed" : c.name)
+                        Spacer()
+                        if c.id == model.settings.activeChain { Text("In use").font(.caption).foregroundStyle(.secondary) }
+                    }
+                }
+                .onMove { chains.move(fromOffsets: $0, toOffset: $1) }
+            }
+            .environment(\.editMode, .constant(.active))
+            .navigationTitle("Reorder chains")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { model.orderChains(chains.map(\.id)); dismiss() }.fontWeight(.semibold)
+                }
+            }
         }
     }
 }

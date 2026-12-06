@@ -35,7 +35,7 @@ data class Hop(
 
 @Serializable
 data class ChainDns(
-    /** `DEFAULT` (the settings' [AppSettings.dns], chains only), `AUTO` or `CUSTOM`. */
+    /** `DEFAULT` (the settings' [AppSettings.dns], chains only), `AUTO`, `TAILNET` (the tailnet's DNS settings) or `CUSTOM`. */
     val mode: String = "DEFAULT",
     /** [DnsServer.id]s, or literal addresses (IP, `https://` DoH URL, `tls://` DoT address). */
     val servers: List<String> = emptyList(),
@@ -146,12 +146,16 @@ val AppSettings.chain: Chain get() = chains.firstOrNull { it.id == activeChain }
 /** The DNS addresses the engine gets for [c] (empty = automatic: the last hop resolves). */
 fun AppSettings.dnsAddresses(c: Chain): List<String> {
     val d = if (c.dns.mode == "DEFAULT") dns else c.dns
+    if (d.mode == "TAILNET") return listOf(DNS_TAILNET)
     if (d.mode != "CUSTOM") return emptyList()
     return d.servers.mapNotNull { e ->
         val saved = dnsServers.firstOrNull { it.id == e }
         if (saved != null) saved.address.takeIf { saved.kind != null } else e.takeIf { DnsServer.kind(it) != null }
     }
 }
+
+/** The engine's DNS entry for the tailnet's own DNS settings (its nameservers and split DNS). */
+const val DNS_TAILNET = "tailnet"
 
 /** Chains (by name) that pick saved server [id], and whether the default DNS does. */
 fun AppSettings.usersOfDnsServer(id: String): Pair<List<String>, Boolean> =
@@ -169,6 +173,7 @@ fun AppSettings.removeDnsServer(id: String): AppSettings {
 /** How [d] reads in the UI (servers by name). */
 fun AppSettings.dnsLabel(d: ChainDns): String = when (d.mode) {
     "DEFAULT" -> "Default (" + dnsLabel(dns) + ")"
+    "TAILNET" -> "Tailnet DNS"
     "CUSTOM" -> d.servers.joinToString(", ") { e -> dnsServers.firstOrNull { it.id == e }?.name?.ifEmpty { null } ?: e }.ifEmpty { "Automatic" }
     else -> "Automatic"
 }
@@ -186,13 +191,13 @@ fun AppSettings.normalizeChains(): AppSettings {
     val seen = mutableSetOf<String>()
     val action = if (badIpAction == "WARN") "WARN" else "BLOCK"
     var list = chains.filter { seen.add(it.id) }.map {
-        it.copy(hops = Chain.valid(it.hops), dns = it.dns.copy(mode = if (it.dns.mode in listOf("AUTO", "CUSTOM")) it.dns.mode else "DEFAULT", servers = it.dns.servers.distinct()),
+        it.copy(hops = Chain.valid(it.hops), dns = it.dns.copy(mode = if (it.dns.mode in listOf("AUTO", "CUSTOM", "TAILNET")) it.dns.mode else "DEFAULT", servers = it.dns.servers.distinct()),
             badIpAction = if (it.badIpAction == "WARN" || it.badIpAction == "BLOCK") it.badIpAction else action)
     }
     if (list.isEmpty()) list = listOf(legacyChain().copy(badIpAction = action))
     val active = activeChain.takeIf { a -> list.any { it.id == a } } ?: list[0].id
     val cleanRules = rules.map { r -> r.copy(match = r.match.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()) }
-    val globalDns = dns.copy(mode = if (dns.mode == "CUSTOM") "CUSTOM" else "AUTO", servers = dns.servers.distinct())
+    val globalDns = dns.copy(mode = if (dns.mode == "CUSTOM" || dns.mode == "TAILNET") dns.mode else "AUTO", servers = dns.servers.distinct())
     return copy(chains = list, activeChain = active, rules = cleanRules, badIpAction = action, dns = globalDns).mirrorLegacy()
 }
 

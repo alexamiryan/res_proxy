@@ -1444,11 +1444,18 @@ final class TunnelController {
             }
             // Warn only: the user's choice, and always for a VPN or exit-node exit (nothing here can change its IP).
             let warnOnly = s.chain.warnOnly || p == nil
+            // Without a proxy nothing here can change the exit IP: traffic doesn't wait for the check, which only warns
+            // (the chain works: the probe went through it).
+            if p == nil && !gateOpen {
+                await allowTraffic(nil)
+                log.info("no proxy in the chain: traffic allowed, checking the IP in the background")
+            }
             let report: ReputationReport
             do {
                 let ip = try await exitIp()
                 if Task.isCancelled { return }
-                if ip != cleanIp { await blockTraffic() } // new IP, or it changed under us (provider ended the session)
+                // New IP, or it changed under us (provider ended the session).
+                if ip != cleanIp && p != nil { await blockTraffic() }
                 update { $0.exitIp = ip }
                 report = await check(ip, force: force)
             } catch {

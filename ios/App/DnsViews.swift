@@ -14,10 +14,21 @@ extension DnsServer.Kind {
     }
 }
 
+/// What the tailnet's DNS settings are, as far as the tunnel last saw them.
+@MainActor func tailnetDnsSubtitle(_ model: AppModel) -> String {
+    guard model.settings.tailnet.enabled else { return "Turn on the tailnet to use it" }
+    guard let st = model.tailnet.status, st.running else { return "Your tailnet's nameservers and split DNS" }
+    var parts: [String] = []
+    if !st.dnsServers.isEmpty { parts.append(st.dnsServers.joined(separator: ", ")) }
+    if !st.dnsDomains.isEmpty { parts.append("split DNS: " + st.dnsDomains.joined(separator: ", ")) }
+    return parts.isEmpty ? "No nameservers set in the tailnet: the exit resolves" : parts.joined(separator: " · ")
+}
+
 func dnsSummary(_ s: AppSettings, _ d: ChainDns) -> String {
     switch d.mode {
     case .DEFAULT: return "Default (" + dnsSummary(s, s.dns) + ")"
     case .AUTO: return "Automatic"
+    case .TAILNET: return "Tailnet DNS"
     case .CUSTOM:
         let names = d.servers.compactMap { id in s.dnsServers.first { $0.id == id }?.name ?? (DnsServer.kind(id) != nil ? id : nil) }
         return names.isEmpty ? "Automatic" : names.joined(separator: ", ")
@@ -151,6 +162,9 @@ struct DnsPicker: View {
                     row("Default", subtitle: dnsSummary(s, s.dns), on: current.mode == .DEFAULT) { set(ChainDns(mode: .DEFAULT)) }
                 }
                 row("Automatic", subtitle: "The exit resolves names", on: current.mode == .AUTO) { set(ChainDns(mode: .AUTO)) }
+                row("Tailnet DNS", subtitle: tailnetDnsSubtitle(model), on: current.mode == .TAILNET) { set(ChainDns(mode: .TAILNET)) }
+            } footer: {
+                Text("Tailnet DNS uses your tailnet's DNS settings (Tailscale admin console → DNS): split DNS domains go to their servers, everything else to its nameservers, or the exit resolves when it has none. Servers in the tailnet are asked through it, the rest through the chain.")
             }
             Section {
                 if s.dnsServers.isEmpty {

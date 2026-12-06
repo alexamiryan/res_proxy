@@ -40,13 +40,17 @@ public struct Hop: Codable, Equatable, Hashable, Sendable {
 }
 
 public struct ChainDns: Codable, Equatable, Hashable, Sendable {
-    /// `DEFAULT`: the settings' `dns` (chains only); `AUTO`: the exit resolves; `CUSTOM`: `servers`.
-    public enum Mode: String, Codable, Sendable { case DEFAULT, AUTO, CUSTOM }
+    /// `DEFAULT`: the settings' `dns` (chains only); `AUTO`: the exit resolves; `TAILNET`: the tailnet's DNS settings
+    /// (its nameservers and split DNS); `CUSTOM`: `servers`.
+    public enum Mode: String, Codable, Sendable { case DEFAULT, AUTO, TAILNET, CUSTOM }
     public var mode: Mode = .DEFAULT
     /// `DnsServer.id`s, or literal addresses (an IP, `https://` DoH URL or `tls://` DoT address).
     public var servers: [String] = []
 
     public init(mode: Mode = .DEFAULT, servers: [String] = []) { self.mode = mode; self.servers = servers }
+
+    /// The engine's DNS entry for the tailnet's own DNS settings.
+    public static let tailnet = "tailnet"
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -242,6 +246,7 @@ extension AppSettings {
     /// dropped). Empty = automatic (the exit resolves).
     public func dnsAddresses(_ c: Chain) -> [String] {
         let d = c.dns.mode == .DEFAULT ? dns : c.dns
+        if d.mode == .TAILNET { return [ChainDns.tailnet] }
         guard d.mode == .CUSTOM else { return [] }
         return d.servers.compactMap { e in
             if let s = dnsServers.first(where: { $0.id == e }) { return s.kind == nil ? nil : s.address }

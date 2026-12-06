@@ -198,6 +198,23 @@ final class ChainsTests: XCTestCase {
         XCTAssertEqual(DnsServer.kind("[2620:fe::fe]:53"), .TCP)
         XCTAssertNil(DnsServer.kind("dns.google"))
     }
+
+    func testTailnetDnsMode() throws {
+        let s = try decode(#"{"schema":4,"dns":{"mode":"TAILNET"},"chains":[{"id":"a","hops":[]},{"id":"b","hops":[],"dns":{"mode":"TAILNET"}},{"id":"c","hops":[],"dns":{"mode":"AUTO"}}]}"#)
+        XCTAssertEqual(s.dns.mode, .TAILNET)
+        XCTAssertEqual(s.dnsAddresses(s.chains[0]), ["tailnet"]) // Default = the settings' TAILNET
+        XCTAssertEqual(s.dnsAddresses(s.chains[1]), ["tailnet"])
+        XCTAssertEqual(s.dnsAddresses(s.chains[2]), [])
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
+        XCTAssertEqual(back.chains[1].dns.mode, .TAILNET)
+    }
+
+    func testChainOrderSurvivesRoundTrip() throws {
+        let s = try decode(#"{"schema":4,"activeChain":"b","chains":[{"id":"c","hops":[]},{"id":"a","hops":[]},{"id":"b","hops":[]}]}"#)
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
+        XCTAssertEqual(back.chains.map(\.id), ["c", "a", "b"])
+        XCTAssertEqual(back.activeChain, "b")
+    }
 }
 
 final class ImportsTests: XCTestCase {

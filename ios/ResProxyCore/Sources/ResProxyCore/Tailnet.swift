@@ -30,6 +30,9 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
     /// The exit node in use ("" = none) and whether internet traffic would go through it now.
     public var exitNode = ""
     public var exitReady = false
+    /// The tailnet's DNS settings (admin console): global nameservers and split-DNS domains (DNS "Tailnet").
+    public var dnsServers: [String] = []
+    public var dnsDomains: [String] = []
 
     public init() {}
 
@@ -52,6 +55,8 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
         dialFailTargets = c.v("dialFailTargets", 0)
         exitNode = c.v("exitNode", "")
         exitReady = c.v("exitReady", false)
+        dnsServers = c.v("dnsServers", [String]())
+        dnsDomains = c.v("dnsDomains", [String]())
     }
 
     public var running: Bool { state == "Running" }

@@ -45,6 +45,21 @@ func (nodeExit) DialExit(ctx context.Context, exitNode, network, addr string) (n
 	return c, nil
 }
 
+// TailnetDNSConfig / DialTailnet: the tailnet's DNS settings for chain DNS "tailnet" (chain.TailnetDNS).
+func (nodeExit) TailnetDNSConfig() ([]string, map[string][]string) {
+	if n := node(); n != nil {
+		return n.TailnetDNSConfig()
+	}
+	return nil, nil
+}
+
+func (nodeExit) DialTailnet(ctx context.Context, addr string) (net.Conn, bool, error) {
+	if n := node(); n != nil {
+		return n.DialTailnet(ctx, addr)
+	}
+	return nil, false, nil
+}
+
 func recordRtt(d time.Duration) {
 	engMu.Lock()
 	defer engMu.Unlock()

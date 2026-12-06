@@ -217,6 +217,7 @@ private struct ChainImport: View {
         switch d.mode {
         case .DEFAULT: return "This iPhone's default"
         case .AUTO: return "Automatic"
+        case .TAILNET: return "Tailnet DNS"
         case .CUSTOM: return d.servers.isEmpty ? "Automatic" : d.servers.joined(separator: "\n")
         }
     }

@@ -165,7 +165,7 @@ export interface AppSettings {
   rules: Rule[]
   badIpAction: BadIpAction
   dnsServers: DnsServer[]
-  /** DNS of chains set to DEFAULT: AUTO or CUSTOM. */
+  /** DNS of chains set to DEFAULT: AUTO, TAILNET or CUSTOM. */
   dns: ChainDns
   /** Unknown fields from newer app versions are kept so they survive an import/export round trip. */
   [extra: string]: unknown
@@ -472,13 +472,13 @@ export interface Hop {
 }
 
 /** `DEFAULT` = the settings' `dns` (chains only). `servers`: DnsServer ids or literal addresses. */
-export interface ChainDns { mode: 'DEFAULT' | 'AUTO' | 'CUSTOM'; servers: string[] }
+export interface ChainDns { mode: 'DEFAULT' | 'AUTO' | 'TAILNET' | 'CUSTOM'; servers: string[] }
 /** A saved DNS server: `https://…` (DoH), `tls://host[:port]` (DoT) or an IP / ip:port (DNS over TCP). */
 export interface DnsServer { id: string; name: string; address: string }
 
 const normDns = (v: unknown, fallback: ChainDns['mode']): ChainDns => {
   const o = isObj(v) ? v : {}
-  return { mode: o.mode === 'AUTO' || o.mode === 'CUSTOM' || o.mode === 'DEFAULT' ? o.mode : fallback, servers: [...new Set(strList(o.servers))] }
+  return { mode: o.mode === 'AUTO' || o.mode === 'CUSTOM' || o.mode === 'DEFAULT' || o.mode === 'TAILNET' ? o.mode : fallback, servers: [...new Set(strList(o.servers))] }
 }
 /** `badIpAction` is '' only before normalizeChains fills in the settings-wide value. */
 export interface Chain { id: string; name: string; hops: Hop[]; dns: ChainDns; badIpAction: BadIpAction | '' }

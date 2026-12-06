@@ -13,10 +13,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import dev.resproxy.container
 import dev.resproxy.data.AppSettings
 import dev.resproxy.data.ChainDns
 import dev.resproxy.data.DnsServer
@@ -105,11 +108,22 @@ private fun DnsServerDialog(s: AppSettings, onDismiss: () -> Unit, onSave: (DnsS
 }
 
 /**
- * Default (chains only), Automatic, or saved servers in the order they're ticked. [allowDefault] false: the default DNS
+ * Default (chains only), Automatic, Tailnet DNS, or saved servers in the order they're ticked. [allowDefault] false: the default DNS
  * itself (Automatic or Custom).
  */
 @Composable
 fun DnsPickerDialog(s: AppSettings, current: ChainDns, allowDefault: Boolean, onDismiss: () -> Unit, onPick: (ChainDns) -> Unit) {
+    val ui by LocalContext.current.container.tailnet.ui.collectAsState()
+    val tailnetSub = run {
+        val st = ui.status
+        when {
+            !s.tailnet.enabled -> "Turn on the tailnet to use it"
+            st == null || !st.running -> "Your tailnet's nameservers and split DNS"
+            st.dnsServers.isEmpty() && st.dnsDomains.isEmpty() -> "No nameservers set in the tailnet: the exit resolves"
+            else -> listOfNotNull(st.dnsServers.joinToString(", ").ifEmpty { null },
+                st.dnsDomains.joinToString(", ").ifEmpty { null }?.let { "split DNS: $it" }).joinToString(" · ")
+        }
+    }
     var picked by remember { mutableStateOf(if (current.mode == "CUSTOM") current.servers else emptyList()) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -121,6 +135,10 @@ fun DnsPickerDialog(s: AppSettings, current: ChainDns, allowDefault: Boolean, on
                 }
                 item {
                     PickRow("Automatic", "The exit resolves names", selected = current.mode == "AUTO" && picked.isEmpty()) { onPick(ChainDns("AUTO")) }
+                }
+                item {
+                    PickRow("Tailnet DNS", tailnetSub, selected = current.mode == "TAILNET" && picked.isEmpty()) { onPick(ChainDns("TAILNET")) }
+                    Hint("Tailnet DNS uses your tailnet's DNS settings (Tailscale admin console → DNS): split DNS domains go to their servers, the rest to its nameservers (the exit resolves when it has none). Servers in the tailnet are asked through it, the rest through the chain.")
                 }
                 if (s.dnsServers.isNotEmpty()) item { GroupLabel("Saved servers (asked in this order)") }
                 items(s.dnsServers, key = { it.id }) { d ->

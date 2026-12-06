@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
@@ -37,7 +38,8 @@ type Hop struct {
 // Spec describes a chain. No hops = direct.
 type Spec struct {
 	Hops []Hop `json:"hops"`
-	// DNS: custom servers (IPs, ip:port or https:// DoH URLs), asked through the chain. Empty = automatic.
+	// DNS: custom servers (IPs, ip:port, https:// DoH URLs, tls:// DoT; "tailnet" = the tailnet's DNS settings), asked
+	// through the chain. Empty = automatic.
 	DNS []string `json:"dns,omitempty"`
 }
 
@@ -55,6 +57,8 @@ type Env struct {
 	Exit ExitDialer
 	// OnRtt gets the proxy handshake time of each connection.
 	OnRtt func(time.Duration)
+	// Tailnet: the tailnet's DNS settings, for DNS "tailnet". Nil = Exit's, if it has them (the tailnet node).
+	Tailnet TailnetDNS
 	// SharedWG: use this running WireGuard tunnel for the VPN hop instead of starting another device with the same
 	// key (another chain's, with the identical VPN). Close leaves it running.
 	SharedWG *WG
@@ -70,7 +74,7 @@ type Chain struct {
 	proxy *Endpoint
 
 	// res resolves names before dialling; nil = the last layer resolves them itself (proxy, VPN, OS).
-	res *resolver
+	res nameResolver
 	// exitRes: with an exit node last nothing past it resolves names, so even a DoH / DoT server's own name goes to
 	// 1.1.1.1 through the exit node.
 	exitRes *resolver
@@ -145,11 +149,32 @@ func Build(spec Spec, env Env) (*Chain, error) {
 	// With the VPN last its netstack resolves names with the profile's DNS (1.1.1.1 when it names none), inside
 	// the tunnel; with the proxy last the proxy resolves them.
 	if len(spec.DNS) > 0 {
-		r, err := newResolver(spec.DNS, c.dialIP, c.dialAuto)
-		if err != nil {
-			return fail(err)
+		var rest []string
+		tailnet := false
+		for _, s := range spec.DNS {
+			if strings.EqualFold(strings.TrimSpace(s), DNSTailnet) {
+				tailnet = true
+			} else {
+				rest = append(rest, s)
+			}
 		}
-		c.res = r
+		if tailnet {
+			ts := env.Tailnet
+			if ts == nil {
+				ts, _ = env.Exit.(TailnetDNS)
+			}
+			r, err := newTailnetResolver(ts, rest, c.dialIP, c.dialAuto)
+			if err != nil {
+				return fail(err)
+			}
+			c.res = r
+		} else {
+			r, err := newResolver(spec.DNS, c.dialIP, c.dialAuto)
+			if err != nil {
+				return fail(err)
+			}
+			c.res = r
+		}
 	}
 	return c, nil
 }
@@ -205,6 +230,9 @@ func (c *Chain) Dial(ctx context.Context, target string) (net.Conn, error) {
 		}
 		if _, perr := netip.ParseAddr(host); perr != nil {
 			addrs, err := c.res.lookup(ctx, host)
+			if errors.Is(err, errAuto) {
+				return c.dialAuto(ctx, target)
+			}
 			if err != nil {
 				return nil, lookupError(host, err)
 			}

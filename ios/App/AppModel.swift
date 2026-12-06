@@ -465,6 +465,16 @@ final class AppModel: ObservableObject {
         updateSettings { s in if let i = s.chains.firstIndex(where: { $0.id == id }) { s.chains[i].name = n } }
     }
 
+    /// Puts the chains in this order (the strip's, the widget's and the backup's). Ids not given keep their place last.
+    func orderChains(_ ids: [String]) {
+        updateSettings { s in
+            let rank = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+            s.chains = s.chains.enumerated()
+                .sorted { (rank[$0.element.id] ?? ids.count + $0.offset, $0.offset) < (rank[$1.element.id] ?? ids.count + $1.offset, $1.offset) }
+                .map(\.element)
+        }
+    }
+
     /// Never the last one.
     func deleteChain(_ id: String) {
         updateSettings { s in

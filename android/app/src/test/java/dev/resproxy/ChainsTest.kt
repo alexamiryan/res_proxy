@@ -13,6 +13,7 @@ import dev.resproxy.data.dnsAddresses
 import dev.resproxy.data.removeDnsServer
 import dev.resproxy.data.normalizeChains
 import dev.resproxy.data.reconcile
+import dev.resproxy.ui.orderChains
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -103,5 +104,23 @@ class ChainsTest {
         assertEquals(listOf(a), s.dnsServers)
         s = s.removeDnsServer("a")
         assertEquals(listOf("8.8.8.8", "nonsense"), s.chains[0].dns.servers)
+    }
+
+    @Test fun orderChainsKeepsUnlistedLast() {
+        val a = Chain(name = "A"); val b = Chain(name = "B"); val c = Chain(name = "C")
+        val s = AppSettings(chains = listOf(a, b, c), activeChain = b.id)
+        val o = s.orderChains(listOf(c.id, a.id))
+        assertEquals(listOf("C", "A", "B"), o.chains.map { it.name })
+        assertEquals(b.id, o.activeChain)
+    }
+
+    @Test fun tailnetDnsMode() {
+        val s = AppSettings(dns = ChainDns("TAILNET"), chains = listOf(Chain("a", "A"), Chain("b", "B", dns = ChainDns("TAILNET")),
+            Chain("c", "C", dns = ChainDns("AUTO")))).normalizeChains()
+        assertEquals("TAILNET", s.dns.mode)
+        assertEquals(listOf("tailnet"), s.dnsAddresses(s.chains[0]))
+        assertEquals(listOf("tailnet"), s.dnsAddresses(s.chains[1]))
+        assertEquals(emptyList<String>(), s.dnsAddresses(s.chains[2]))
+        assertEquals("TAILNET", s.chains[1].dns.mode)
     }
 }

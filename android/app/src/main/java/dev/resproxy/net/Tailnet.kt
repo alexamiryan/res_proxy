@@ -58,6 +58,9 @@ data class TailnetStatus(
     val exitReady: Boolean = false,
     /** Chains the user's other devices sent, waiting for [Tailnet.takeShares]. */
     val inbox: Int = 0,
+    /** The tailnet's DNS settings (admin console): global nameservers and split-DNS domains (DNS "Tailnet"). */
+    val dnsServers: List<String> = emptyList(),
+    val dnsDomains: List<String> = emptyList(),
 ) {
     val running: Boolean get() = state == "Running"
     val needsLogin: Boolean get() = state == "NeedsLogin" || state == "NeedsMachineAuth"

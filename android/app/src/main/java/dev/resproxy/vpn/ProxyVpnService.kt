@@ -1411,14 +1411,26 @@ class ProxyVpnService : VpnService() {
                     TunnelState.update { it.copy(checking = false) }
                     return@launch
                 }
+                // Without a proxy nothing here can change the exit IP: traffic doesn't wait for the check, which only
+                // warns (the chain works: the probe went through it).
+                val noProxy = s.chain.hop(HopKind.PROXY) == null
+                if (noProxy && !gate.isOpen) {
+                    allowTraffic(null)
+                    log("no proxy in the chain: traffic allowed, checking the IP in the background")
+                }
                 val report = try {
                     val exit = container.reputation.exitIp(port)
-                    if (exit.ip != cleanIp) blockTraffic() // new IP, or it changed under us (provider ended the session)
+                    // New IP, or it changed under us (provider ended the session).
+                    if (exit.ip != cleanIp && !noProxy) blockTraffic()
                     TunnelState.update { it.copy(exitIp = exit.ip) }
                     container.reputation.check(exit.ip, force, fallbackProxyPort = port)
                 } catch (e: Exception) {
                     // Torn down meanwhile (reconnect): this check is obsolete; its local proxy is gone.
                     if (!isActive) return@launch
+                    if (noProxy) {
+                        TunnelState.update { it.copy(checking = false, message = null, ipWarning = "Couldn't check the IP (${e.message})") }
+                        return@launch
+                    }
                     // The health loop tries again.
                     TunnelState.update { it.copy(checking = false, message = "Couldn't check the IP (${e.message}) — traffic blocked, retrying") }
                     return@launch
