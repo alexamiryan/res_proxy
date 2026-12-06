@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import dev.resproxy.AppContainer
 import dev.resproxy.container
 import dev.resproxy.data.AppSettings
+import dev.resproxy.data.chain
 import dev.resproxy.data.SplitMode
 import dev.resproxy.data.TailnetSettings
 import dev.resproxy.data.TunnelMode
@@ -101,7 +102,7 @@ fun TailnetCard(s: TailnetSettings, onOpen: () -> Unit) {
                     line?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
                 Switch(s.enabled, { v ->
-                    if (v && joinedAs == null) onOpen() else scope.launch { setTailnetEnabled(c, v, start) }
+                    if (v && joinedAs == null) onOpen() else scope.launch { setTailnetEnabled(c, v, null) }
                 })
             }
             if (s.enabled && st != null && st.needsLogin && st.authUrl.isNotEmpty()) {
@@ -111,19 +112,21 @@ fun TailnetCard(s: TailnetSettings, onOpen: () -> Unit) {
     }
 }
 
-/** Starts the service for the tailnet, asking for the VPN permission first if needed (with the proxy off the tailnet is its own VPN). */
+/** Turns ResProxy on (the tailnet runs inside it), asking for the VPN permission first if needed. */
 @Composable
 private fun rememberTailnetStart(): () -> Unit {
     val ctx = LocalContext.current
     val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == Activity.RESULT_OK) TunnelController.resume(ctx)
+        if (it.resultCode == Activity.RESULT_OK) TunnelController.connect(ctx)
     }
-    return { VpnService.prepare(ctx)?.let { consent.launch(it) } ?: TunnelController.resume(ctx) }
+    return { VpnService.prepare(ctx)?.let { consent.launch(it) } ?: TunnelController.connect(ctx) }
 }
 
-private suspend fun setTailnetEnabled(c: AppContainer, on: Boolean, start: () -> Unit) {
+/** The tailnet switch: on or off in the active chain (a running VPN starts / stops the node). [start]: also turn
+ *  ResProxy on if it's off (adding this phone needs the node running). */
+private suspend fun setTailnetEnabled(c: AppContainer, on: Boolean, start: (() -> Unit)?) {
     c.settings.update { it.copy(tailnet = it.tailnet.copy(enabled = on)) }
-    if (on) start()
+    if (on && start != null && !c.settings.current().wasConnected) start()
 }
 
 private fun openLogin(ctx: Context, url: String) {
@@ -239,9 +242,9 @@ private fun TailnetJoined(s: AppSettings, joinedAs: String?, update: ((AppSettin
 
     SettingsGroup {
         val (title, subtitle) = when {
-            !t.enabled -> "Off" to "In your tailnet as $joinedAs. Turn on to reach your devices."
+            !t.enabled -> "Off in “${s.chain.name}”" to "In your tailnet as $joinedAs. Turn on to reach your devices (the tailnet is per chain)."
             ui.error != null -> "Couldn't start" to ui.error
-            st == null && (tunnel.phase == Phase.DISCONNECTED || tunnel.phase == Phase.ERROR) -> "Not running" to "Tap Start to connect."
+            st == null && (tunnel.phase == Phase.DISCONNECTED || tunnel.phase == Phase.ERROR) -> "On in “${s.chain.name}”" to "It starts when ResProxy is on."
             st == null -> "Starting…" to null
             st.running -> "Connected" to listOfNotNull(st.dnsName.substringBefore('.').ifEmpty { null }, st.ips.firstOrNull()).joinToString(" · ")
             st.needsLogin && st.authUrl.isNotEmpty() -> "Waiting for sign-in" to "Finish signing in to Tailscale to add this phone."
@@ -251,10 +254,10 @@ private fun TailnetJoined(s: AppSettings, joinedAs: String?, update: ((AppSettin
         if (adding) {
             SettingRow("Adding this phone…", listOfNotNull(title.takeIf { it != "Starting…" }, subtitle).joinToString(" · ").ifEmpty { null })
         } else {
-            SwitchRow(title, subtitle, t.enabled) { v -> scope.launch { setTailnetEnabled(c, v, start) } }
+            SwitchRow(title, subtitle, t.enabled) { v -> scope.launch { setTailnetEnabled(c, v, null) } }
         }
         if (st == null && t.enabled && ui.error == null && (tunnel.phase == Phase.DISCONNECTED || tunnel.phase == Phase.ERROR)) {
-            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { Button(onClick = start) { Text("Start") } }
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { Button(onClick = start) { Text("Turn ResProxy on") } }
         }
         if (st != null && st.needsLogin && st.authUrl.isNotEmpty()) {
             Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
@@ -273,7 +276,7 @@ private fun TailnetJoined(s: AppSettings, joinedAs: String?, update: ((AppSettin
         if (adding) {
             // Still being added: back to the setup (e.g. to use the other sign-in or fix the key).
             Row(Modifier.padding(horizontal = 8.dp)) {
-                TextButton(onClick = { scope.launch { setTailnetEnabled(c, false, start) } }) { Text("Cancel") }
+                TextButton(onClick = { scope.launch { setTailnetEnabled(c, false, null) } }) { Text("Cancel") }
             }
         }
     }

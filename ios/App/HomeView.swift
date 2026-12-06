@@ -153,7 +153,7 @@ struct HomeView: View {
         case .TAILNET_ONLY: return "Proxy off · tailnet on"
         case .CONNECTING: return "Connecting…"
         case .CONNECTED:
-            if st.light == true { return "Direct · tailnet on" }
+            if st.light == true { return model.settings.tailnet.enabled ? "Direct · tailnet on" : "Direct" }
             return !st.trafficBlocked ? "Connected" : st.checking ? "Checking IP · traffic blocked" : "Traffic blocked"
         case .ROTATING: return "Getting a new IP…"
         case .PROXY_DOWN: return hasProxy ? "Proxy down · traffic blocked" : "Connection down · traffic blocked"

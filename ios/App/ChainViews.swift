@@ -155,6 +155,17 @@ struct RouteCard: View {
                 }
             }
             Divider().padding(.vertical, 8)
+            // The tailnet runs while this chain is the active one (and ResProxy is on); an exit node needs it.
+            Toggle(isOn: Binding(get: { chain.usesTailnet }, set: { v in model.updateActiveChain { $0.tailnet = v } })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Tailnet").font(.subheadline)
+                    if let note = tailnetNote {
+                        Text(note).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .disabled(chain.hop(.EXIT) != nil)
+            Divider().padding(.vertical, 8)
             Button { showDns = true } label: {
                 HStack {
                     Text("DNS").font(.subheadline)
@@ -194,17 +205,27 @@ struct RouteCard: View {
         }
     }
 
-    /// Direct with the tailnet on: only the tailnet goes through ResProxy, unless something needs all traffic.
+    private var tailnetNote: String? {
+        if chain.hop(.EXIT) != nil { return "On for the exit node" }
+        if model.tailnetJoined == nil { return chain.usesTailnet ? "Joins when ResProxy is on (Settings → Tailnet)" : nil }
+        if !chain.usesTailnet && s.tailnetNeeded { return "Runs anyway: a site rule's chain uses it" }
+        return nil
+    }
+
+    /// Direct: only the tailnet (if on) goes through ResProxy, unless something needs all traffic.
     private var directNote: String? {
-        guard chain.hops.isEmpty, s.tailnet.enabled else { return nil }
+        guard chain.hops.isEmpty else { return nil }
         if s.directLight {
+            if !s.tailnetNeeded {
+                return "Nothing goes through ResProxy. Apps use this network directly; its IP is still checked."
+            }
             return "Only the tailnet goes through ResProxy. Apps use this network directly; its IP is still checked."
                 + (s.dnsAddresses(chain).isEmpty ? "" : " Names go to the tailnet's DNS servers.")
         }
         var why: [String] = []
-        if !s.dnsAddresses(chain).isEmpty { why.append("this chain's DNS servers") }
+        if !s.dnsAddresses(chain).isEmpty && s.dnsAddresses(chain) != [ChainDns.tailnet] { why.append("this chain's DNS servers") }
         if s.rules.contains(where: { $0.enabled && !$0.match.isEmpty }) { why.append("site rules") }
-        return "All traffic goes through ResProxy because of \(why.joined(separator: " and ")). With Automatic or Tailnet DNS and no site rules only the tailnet would."
+        return "All traffic goes through ResProxy because of \(why.joined(separator: " and ")). With Automatic or Tailnet DNS and no site rules it wouldn't."
     }
 
     private var dnsLabel: String { dnsSummary(s, chain.dns) }
@@ -270,7 +291,7 @@ struct RouteCard: View {
 
     /// A hop whose VPN is gone (removed elsewhere, e.g. by a backup import): the tunnel refuses it, tap to choose.
     private func missing(_ h: Hop) -> Bool {
-        if h.kind == .EXIT { return !s.tailnet.enabled || h.exitNode.isEmpty }
+        if h.kind == .EXIT { return model.tailnetJoined == nil || h.exitNode.isEmpty }
         guard h.kind == .VPN else { return false }
         switch VpnExit.parse(h.vpn) {
         case .imported(let id): return !model.vpnProfiles.contains { $0.id == id }
@@ -298,7 +319,7 @@ struct RouteCard: View {
     private func value(_ h: Hop) -> String {
         switch h.kind {
         case .EXIT:
-            if !s.tailnet.enabled { return (h.exitNodeName.isEmpty ? "Exit node" : h.exitNodeName) + " — tailnet is off" }
+            if model.tailnetJoined == nil { return (h.exitNodeName.isEmpty ? "Exit node" : h.exitNodeName) + " — set up the tailnet" }
             return h.exitNodeName.isEmpty ? "Choose an exit node" : h.exitNodeName
         case .VPN:
             switch VpnExit.parse(h.vpn) {

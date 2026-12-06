@@ -480,8 +480,9 @@ const normDns = (v: unknown, fallback: ChainDns['mode']): ChainDns => {
   const o = isObj(v) ? v : {}
   return { mode: o.mode === 'AUTO' || o.mode === 'CUSTOM' || o.mode === 'DEFAULT' || o.mode === 'TAILNET' ? o.mode : fallback, servers: [...new Set(strList(o.servers))] }
 }
-/** `badIpAction` is '' only before normalizeChains fills in the settings-wide value. */
-export interface Chain { id: string; name: string; hops: Hop[]; dns: ChainDns; badIpAction: BadIpAction | '' }
+/** `badIpAction` is '' and `tailnet` null only before normalizeChains fills in the settings-wide values. `tailnet`: the
+ *  tailnet runs while this chain is active (always with an exit node hop; Android / iOS only, stored here). */
+export interface Chain { id: string; name: string; hops: Hop[]; dns: ChainDns; badIpAction: BadIpAction | ''; tailnet: boolean | null }
 export interface Rule { id: string; name: string; enabled: boolean; match: string[]; target: string }
 
 export const hop = (kind: HopKind, f: Partial<Hop> = {}): Hop => ({
@@ -519,8 +520,16 @@ export function normChain(v: unknown): Chain {
     hops: validHops((Array.isArray(o.hops) ? o.hops : []).map(normHop).filter((h): h is Hop => h !== undefined)),
     dns: normDns(dns, 'DEFAULT'),
     badIpAction: o.badIpAction === 'WARN' || o.badIpAction === 'BLOCK' ? o.badIpAction : '',
+    tailnet: typeof o.tailnet === 'boolean' ? o.tailnet : null,
   }
 }
+
+/** The tailnet is on in this chain: switched on, or needed by its exit node hop. */
+export const usesTailnet = (c: Chain): boolean => c.tailnet === true || c.hops.some((h) => h.kind === 'EXIT')
+
+/** The tailnet node runs: the active chain has it on, or a site rule sends traffic to a chain that does. */
+export const tailnetNeeded = (s: AppSettings): boolean => usesTailnet(activeChainOf(s))
+  || s.rules.some((r) => r.enabled && r.match.length > 0 && s.chains.some((c) => c.id === r.target && usesTailnet(c)))
 
 /** Traffic goes through a bad IP with a warning; exits without a proxy always only warn. */
 export const warnOnly = (c: Chain): boolean => c.badIpAction === 'WARN' || c.hops[c.hops.length - 1]?.kind !== 'PROXY'
@@ -541,7 +550,7 @@ export function legacyChain(s: AppSettings): Chain {
   const hops: Hop[] = []
   if (s.chainEnabled && s.vpnExit !== '') hops.push(hop('VPN', { vpn: s.vpnExit }))
   hops.push(hop('PROXY', { provider: s.provider, proxyType: s.proxyType, proxyId: s.proxyId, location: s.location }))
-  return { id: 'main', name: 'My chain', hops, dns: { mode: 'DEFAULT', servers: [] }, badIpAction: '' }
+  return { id: 'main', name: 'My chain', hops, dns: { mode: 'DEFAULT', servers: [] }, badIpAction: '', tailnet: null }
 }
 
 export const activeChainOf = (s: AppSettings): Chain => s.chains.find((c) => c.id === s.activeChain) ?? s.chains[0] ?? legacyChain(s)
@@ -552,6 +561,7 @@ export function normalizeChains(s: AppSettings): AppSettings {
   let chains = s.chains.filter((c) => !seen.has(c.id) && seen.add(c.id))
   if (chains.length === 0) chains = [legacyChain(s)]
   chains = chains.map((c) => (c.badIpAction === '' ? { ...c, badIpAction: s.badIpAction } : c))
+  chains = chains.map((c) => ({ ...c, tailnet: c.hops.some((h) => h.kind === 'EXIT') || (c.tailnet ?? s.tailnet.enabled) }))
   const activeChain = chains.some((c) => c.id === s.activeChain) ? s.activeChain : chains[0].id
   return mirrorLegacy({ ...s, chains, activeChain })
 }
@@ -563,7 +573,7 @@ export function mirrorLegacy(s: AppSettings): AppSettings {
   const v = c.hops.find((h) => h.kind === 'VPN')
   let out: AppSettings = { ...s, chainEnabled: v !== undefined, vpnExit: v ? v.vpn : s.vpnExit }
   if (p) out = { ...out, provider: p.provider, proxyType: p.proxyType, proxyId: p.proxyId, location: p.location }
-  return out
+  return { ...out, tailnet: { ...out.tailnet, enabled: tailnetNeeded(out) } }
 }
 
 /** A save: legacy edits go into the active chain unless the chains themselves changed, then mirror. */
@@ -586,7 +596,9 @@ export function reconcile(before: AppSettings, s: AppSettings): AppSettings {
         }
       }
       const chains = [...s.chains]
-      chains[i] = { ...chains[i], hops: validHops(hops) }
+      // The tailnet switch turns it on or off in the active chain.
+      const tailnet = s.tailnet.enabled !== before.tailnet.enabled ? s.tailnet.enabled : chains[i].tailnet
+      chains[i] = { ...chains[i], hops: validHops(hops), tailnet }
       s = { ...s, chains }
     }
   }

@@ -10,7 +10,7 @@ ResProxy sends traffic through residential, static ISP and mobile proxies (IPRoy
 optionally reaching the proxy through
 a WireGuard VPN first (imported `.conf` profiles or a Mullvad account). It checks the exit IP's reputation
 (Clean / Suspicious / Bad) and can rotate the IP until the result is acceptable. On Android and iOS it can also join the user's
-tailnet itself (Tailscale's tsnet), with the proxy on or off, so the Tailscale app isn't needed next to it. One repo, several platforms:
+tailnet itself (Tailscale's tsnet), switched on per chain, so the Tailscale app isn't needed next to it. One repo, several platforms:
 
 | Folder | Platform |
 |---|---|
@@ -114,8 +114,19 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   (and undoes what it just built) instead of leaving rule chains running. Android's rebuild key is made of the
   unresolved hops (round-robin proxy DNS mustn't rebuild them). Both set the exit-node pref to the plan's exit node
   (or none) whenever the active chain has no EXIT hop, also when the last rule goes.
-- Direct with the tailnet (Dec 2026, `AppSettings.directLight`, shared/FORMAT.md → Chains): a hop-less active chain with
-  the tailnet on, automatic or tailnet DNS and no site rule runs as the light tunnel: the tailnet-only routes (`tailnetOnly` is true
+- **Tailnet per chain** (Dec 2026, shared/FORMAT.md → Chains): each chain has `tailnet` (missing = the old global
+  `tailnet.enabled`; always on with an EXIT hop, `usesTailnet`). `tailnet.enabled` is now a mirror like the legacy
+  fields: `tailnetNeeded` = the active chain's, or an enabled rule's target chain's (so rule chains with an exit node
+  keep working); setting it and saving edits the active chain (`reconcile`), which is what the Home / Tailnet page
+  switches and the route card's Tailnet row do. The node still follows `tailnet.enabled` (both apps), so switching
+  chains starts / stops it. ResProxy off = everything off: there is no tailnet-only mode any more (iOS: Disconnect
+  stops the tunnel, `proxyOff` from old builds too, the provider always `connect()`s; Android: `ACTION_DISCONNECT` →
+  `stopEverything`, `wanted()` = `wasConnected`, keep-alive / Always-on only for it). "Add this phone" turns ResProxy on
+  (the node runs inside it). UI checks of "is the tailnet set up" use `tailnetJoined` / `joined`, not `enabled`.
+  Exit nodes can be listed only while the node runs (else the cached list).
+- Direct (Dec 2026, `AppSettings.directLight`, shared/FORMAT.md → Chains): a hop-less active chain with
+  automatic or tailnet DNS and no site rule runs as the light tunnel (with the tailnet off it routes nothing and sets no
+  DNS: it only checks the IP; a tailnet toggle re-applies the routes, Android reconnects): the tailnet-only routes (`tailnetOnly` is true
   too) but status phase CONNECTED with `light`, wasConnected on, no gate / health loop / stats; the device's own IP is
   checked outside the tunnel (warn only, `launchLightCheck`: connect, network switch, every 30 min, Re-check). A
   settings change that ends or starts it reconnects (`applySettings` / `watchSettings`). iOS: `includeAllNetworks` is
@@ -181,7 +192,7 @@ apps → TUN (VpnService) → hev-socks5-tunnel (native, JNI) → LocalSocksServ
                                                   └ tailnet targets → tailnet SOCKS5 front 127.0.0.1 → tsnet → peer
 tailnet peer → tsnet (fallback TCP handler) → TUN address 198.18.0.1:port (all-interfaces listeners) | 127.0.0.1:port (opt-in)
 
-proxy off, tailnet on (tailnet-only VPN): TUN routes 100.64/10 + fd7a:115c:a1e0::/48 only, DNS 100.100.100.100
+light Direct / pause with the tailnet (tailnet-only VPN): TUN routes 100.64/10 + fd7a:115c:a1e0::/48 only, DNS 100.100.100.100
 apps → TUN → hev → LocalSocksServer (no upstream) → tailnet SOCKS5 front → tsnet → peer;  UDP :53 → TailnetDns (relay)
 ```
 
@@ -205,11 +216,11 @@ apps → TUN → hev → LocalSocksServer (no upstream) → tailnet SOCKS5 front
   are blocked.
 - `LocalHttpProxy` is also how the app does its own exit-IP checks and probes through the proxy.
 - **Tailnet** (`vpn/TailnetController.kt`, `net/Tailnet.kt`, Go `internal/tailnet`): ResProxy's own Tailscale node,
-  tsnet in `libwgbridge.so` (userspace netstack, no TUN). Proxy (`wasConnected`) and tailnet (`tailnet.enabled`) are
-  independent: the service runs while either is on, and the node runs while the service runs and `tailnet.enabled`. It
-  has its own lifecycle and lock: repairs, reconnects, rotations, chain rebuilds, `fail()` and switching the proxy on/off
-  never touch it. Disconnect turns only the proxy off; with the tailnet on, the service rebuilds as the **tailnet-only
-  VPN** (`connectTailnetOnly`, phase `TAILNET_ONLY`, which doesn't count as `isActive`): TUN routes `Routes.TAILNET`
+  tsnet in `libwgbridge.so` (userspace netstack, no TUN). The service runs while ResProxy is on (`wasConnected`), and
+  the node runs while the service runs and `tailnet.enabled` (per chain, see Chains). It
+  has its own lifecycle and lock: repairs, reconnects, rotations and `fail()` never touch it. The light Direct tunnel
+  and a pause use the **tailnet-only VPN** (`connectTailnetOnly`; once also the proxy-off mode, phase `TAILNET_ONLY`,
+  no longer produced): TUN routes `Routes.TAILNET`
   only, DNS server `Tailnet.DNS` (100.100.100.100, inside 100.64/10), hev + relay with no upstream, gate or health loop,
   everything else direct. The relay answers its UDP associations itself (`localDns`): DNS only, via `net/TailnetDns.kt`
   (tailnet names from Go's `Node.Lookup`, the rest from the network's resolver, `DnsResolver.rawQuery` on API 29+). No
@@ -261,7 +272,7 @@ tabs → Chrome proxy (PAC) → resproxy-helper 127.0.0.1 (token auth) → [Wire
 apps → utun (NEPacketTunnelProvider) → hev-socks5-tunnel → Go relay SOCKS5 127.0.0.1 (gate) → [WireGuard netstack →] proxy
                                                                    └ tailnet targets (before the gate) → tsnet Node.Dial → peer
 
-proxy off, tailnet on (tailnet-only tunnel): utun routes 100.64/10 + 198.18/15 + fd7a:115c:a1e0::/48 only,
+light Direct / pause with the tailnet (tailnet-only tunnel): utun routes 100.64/10 + 198.18/15 + fd7a:115c:a1e0::/48 only,
 DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]; apps → utun → hev → relay (no upstream) → tsnet
 ```
 
@@ -316,13 +327,10 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   dumps the node's log tail into diag.log and restarts the node once per run of failures (at most every 10 min; seen:
   tailnet hung after several Wi-Fi ↔ cellular switches until turned off and on). Within 3 min of a network switch it
   restarts after ≥3 failures over 15 s, even to one address (a camera behind a subnet router). Android has the status fields, no watchdog yet.
-  Proxy and tailnet are independent: `PacketTunnelProvider` starts `connectTailnetOnly` (phase `TAILNET_ONLY`, not
-  `isActive`) when the app passes `mode: tailnet` or the proxy is off with the tailnet on; Disconnect with the tailnet
-  on sends `proxyOff`, Connect from tailnet-only `proxyOn`: the same utun, but hev and the relay are rebuilt
-  (different routes and DNS), so open tailnet connections drop at the switch while the node keeps running, as on Android. **Deviation from
-  Android:** with the kill switch on, `includeAllNetworks` would send everything into a tunnel that routes only the
-  tailnet, so it is set only while the proxy is on (`saveManager(proxy:)`) and switching proxy on/off then restarts
-  the whole tunnel (the node restarts too). Secrets: auth key and node-state key (hex AES-256) in the shared Keychain,
+  The node runs while the tunnel runs and `tailnet.enabled` (per chain, see Chains); Disconnect stops it with
+  everything else (the old tailnet-only mode, `connectTailnetOnly` / `startTailnetOnly` / `mode: tailnet`, is gone;
+  `tailnetOnly` now means the light Direct tunnel or a pause). With the kill switch on, `includeAllNetworks` is off for
+  a pause and light Direct (`saveManager(proxy:)`, `VpnSwitch.lightChanged`). Secrets: auth key and node-state key (hex AES-256) in the shared Keychain,
   node state encrypted in the App Group's `tailnet/`; `tailnet_joined` holds the name once it ran logged in (setup UI
   until then); `clearTailnet()` on "Remove this phone". None of it in backups. App: `TailnetView.swift` (setup with auth
   key or browser, joined view, Advanced) and the Home card; status comes with every `TunnelReply` (`tailnet`).
@@ -361,9 +369,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
    retrying. Off: traffic goes direct while it keeps retrying. It doesn't apply to the light Direct tunnel (nothing
    there is meant to go through a proxy).
 5. **On stays on.** Once the user turns the tunnel on (`wasConnected`), only Disconnect (app, notification, tile) or
-   losing the VPN permission (another VPN app, system settings) turns it off. The same for the tailnet: while
-   `tailnet.enabled` the service (as the tailnet-only VPN if the proxy is off) is kept up by the same mechanisms, and
-   turning the tailnet off with the proxy off stops it. Every other failure retries forever: `fail()` keeps the service in the foreground (`PROXY_DOWN` "… — retrying") instead of stopping it, the service's
+   losing the VPN permission (another VPN app, system settings) turns it off, the tailnet included (it runs only inside
+   the tunnel, per chain). Every other failure retries forever: `fail()` keeps the service in the foreground (`PROXY_DOWN` "… — retrying") instead of stopping it, the service's
    `supervise()` loop reconnects with backoff (`KeepAlive.backoffMs`: 5 s … 2 min) whenever nothing is running, and
    `DeadManAlarm` (an exact alarm the service keeps re-arming 60 s ahead; `KeepAliveReceiver` restarts the tunnel when
    it fires, i.e. when the process died), `KeepAliveJob` (JobScheduler, every 15 min, persisted, plus a one-shot after
@@ -631,10 +638,10 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 - A connect with no usable account / static proxy only turns the proxy back off when it is the user turning it on
   (`proxyJustTurnedOn`). When the proxy was already on (restart, keep-alive), it stays `PROXY_DOWN`, traffic blocked
   and retrying, as before: turning it off there would send traffic direct.
-- **Tailnet-only VPN**: switching the proxy on/off rebuilds the TUN and hev (different routes and DNS), so open tailnet
-  connections drop at the switch (the node itself keeps running). hev's config is the same in both modes; its mapdns
+- **Tailnet-only VPN** (light Direct, pause): switching between it and the full tunnel rebuilds the TUN and hev
+  (different routes and DNS), so open tailnet connections drop at the switch (the node itself keeps running). hev's config is the same in both modes; its mapdns
   (198.18.0.2) is simply unused there because the TUN's DNS server is 100.100.100.100. With Always-on + "Block connections
-  without VPN", Android drops everything not routed into the TUN, so with the proxy off only the tailnet works (the
+  without VPN", Android drops everything not routed into the TUN, so light Direct runs the full tunnel then (the
   Tailscale app has the same limit): logged, shown on the Tailnet page and in the notification. The tailnet makes `libwgbridge.so` ~22 MB per ABI (was ~7 MB); the debug APK is ~110 MB.
 - Relay byte counters update after socket writes; a peer may echo before the writer resumes to increment them.
   Tests asserting asynchronous counters must await the update with a bounded timeout instead of assuming echo

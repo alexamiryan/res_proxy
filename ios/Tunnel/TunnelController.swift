@@ -127,10 +127,11 @@ final class TunnelController {
         memoryTask = Task { [weak self] in await self?.memoryLoop() }
     }
 
-    // MARK: tailnet-only mode (proxy off, tailnet on)
+    // MARK: tailnet-only routes (the light Direct tunnel, a pause)
 
-    /// The tunnel runs for the tailnet alone: only Tailscale's ranges (and hev's fake-IP range, for tailnet names) are
-    /// routed into it, everything else goes direct, without the proxy. No upstream, gate, check or health loop.
+    /// Only Tailscale's ranges (and hev's fake-IP range, for tailnet names) are routed into the tunnel, or nothing with
+    /// the tailnet off; everything else goes direct. No upstream, gate or health loop. (Turning ResProxy off stops
+    /// everything: there's no tailnet-only mode of its own any more.)
     private(set) var tailnetOnly = false
     /// Tailnet DNS domains and routes the tailnet-only settings were applied with.
     private var tailnetDnsKey: String?
@@ -138,42 +139,7 @@ final class TunnelController {
     private var routesKey: String?
     private var memoryTask: Task<Void, Never>?
 
-    /// Which mode a start without an explicit choice (on-demand, iOS restarting the tunnel) brings back: the proxy if
-    /// the user had it on, else the tailnet alone if that is on, else the proxy (the user's VPN is on, so they want it).
-    func startMode(_ options: [String: NSObject]?) -> Bool {
-        if let m = options?["mode"] as? String { return m == "tailnet" }
-        let s = store.settings()
-        return !s.wasConnected && s.tailnet.enabled
-    }
-
-    /// Proxy off, tailnet on. Hev and the relay's SOCKS front run with no upstream; the relay sends tailnet targets to
-    /// the node and refuses everything else (nothing else is routed here).
-    func connectTailnetOnly(started: ((Error?) -> Void)? = nil) async {
-        await lock.run {
-            await teardown(keepTun: true)
-            store.updateSettings(notify: false) { $0.wasConnected = false }
-            guard store.settings().tailnet.enabled else {
-                return fail("The tailnet is off", started)
-            }
-            tailnetOnly = true
-            status = TunnelStatus(phase: .TAILNET_ONLY)
-            status.trafficBlocked = false
-            store.saveStatus(status)
-            log.info("connect: tailnet only (proxy off)")
-            await tailnet.useExit("")
-            do {
-                try await applyTailnetOnlySettings()
-            } catch {
-                tailnetOnly = false
-                return fail("Couldn't set up the VPN interface: \(error.localizedDescription)", started)
-            }
-            started?(nil)
-            startPathMonitor()
-            await startTailnetRelay()
-        }
-    }
-
-    /// Hev + the relay's SOCKS front with no upstream, for tailnet targets only (tailnet-only mode, a pause).
+    /// Hev + the relay's SOCKS front with no upstream, for tailnet targets only (light Direct, a pause).
     private func startTailnetRelay() async {
         do {
             if !hev.running { socksUser = randomId(16); socksPass = randomId(24) }
@@ -189,10 +155,10 @@ final class TunnelController {
         }
     }
 
-    // MARK: light Direct (no hops, tailnet on)
+    // MARK: light Direct (no hops)
 
-    /// The active chain is Direct with the tailnet on (`AppSettings.directLight`): the tunnel is the tailnet-only one
-    /// (only tailnet ranges and accepted routes, `tailnetOnly` is true too), apps use the phone's own network and IP,
+    /// The active chain is Direct (`AppSettings.directLight`): the tunnel routes only the tailnet's ranges and accepted
+    /// routes, or nothing with the chain's tailnet off (`tailnetOnly` is true too), apps use the phone's own network and IP,
     /// and that IP is checked in the background (warn only). Status phase CONNECTED with `light`.
     private(set) var light = false
     /// The IP last notified as bad (once per IP).
@@ -221,7 +187,7 @@ final class TunnelController {
             status.profileName = chain.name
             status.connectedAt = nowMs()
             store.saveStatus(status)
-            log.info("connect: chain “\(chain.name)” [direct], light: only the tailnet goes through the tunnel")
+            log.info("connect: chain “\(chain.name)” [direct], light: " + (s.tailnet.enabled ? "only the tailnet goes through the tunnel" : "nothing goes through the tunnel (tailnet off)"))
             await tailnet.useExit("")
             do {
                 try await applyTailnetOnlySettings()
@@ -391,10 +357,16 @@ final class TunnelController {
         let ns = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         ns.mtu = NSNumber(value: Hev.mtu)
         let v4 = NEIPv4Settings(addresses: [Hev.tunV4], subnetMasks: ["255.255.255.255"])
-        v4.includedRoutes = [NEIPv4Route(destinationAddress: Tailnet.v4Range.0, subnetMask: Tailnet.v4Range.1),
-                             NEIPv4Route(destinationAddress: "198.18.0.0", subnetMask: "255.254.0.0")]
         let v6 = NEIPv6Settings(addresses: [Hev.tunV6], networkPrefixLengths: [128])
-        v6.includedRoutes = [Self.tailnetV6Route]
+        if tailnet.enabled {
+            v4.includedRoutes = [NEIPv4Route(destinationAddress: Tailnet.v4Range.0, subnetMask: Tailnet.v4Range.1),
+                                 NEIPv4Route(destinationAddress: "198.18.0.0", subnetMask: "255.254.0.0")]
+            v6.includedRoutes = [Self.tailnetV6Route]
+        } else {
+            // Light Direct with the tailnet off: nothing goes into the tunnel (it only checks the IP).
+            v4.includedRoutes = []
+            v6.includedRoutes = []
+        }
         let routes = tailnetRoutes()
         Self.addRoutes(routes, v4, v6)
         ns.ipv4Settings = v4
@@ -425,7 +397,7 @@ final class TunnelController {
 
     /// The MagicDNS suffix (search domain too, so `nas` becomes `nas.<suffix>`), plus each device's short name so it
     /// also resolves where search domains aren't applied.
-    private func tailnetDnsDomains() -> [String] { Tailnet.matchDomains(tailnet.info.status) }
+    private func tailnetDnsDomains() -> [String] { tailnet.enabled ? Tailnet.matchDomains(tailnet.info.status) : [] }
 
     /// Subnet routes other devices advertise, when accepted (the node reports none otherwise).
     private func tailnetRoutes() -> [String] {
@@ -435,7 +407,7 @@ final class TunnelController {
 
     private func tailnetOnlyKey() -> String {
         let d = lightDns().map { "\($0.all)|\($0.match.joined(separator: ","))" } ?? "-"
-        return tailnetDnsDomains().joined(separator: ",") + "|" + tailnetRoutes().joined(separator: ",") + "|" + d
+        return "\(tailnet.enabled)|" + tailnetDnsDomains().joined(separator: ",") + "|" + tailnetRoutes().joined(separator: ",") + "|" + d
     }
 
     /// The relay's DNS server in the light tunnel (inside 100.64/10, so routed into the tunnel; the address Tailscale
@@ -478,17 +450,9 @@ final class TunnelController {
             }
             return
         }
-        // Light Direct: the settings change (tailnet off) reconnects as the full tunnel.
-        if light && !tailnet.enabled { return }
-        if !tailnet.enabled, let until = store.pausedUntil() {
+        if !light && !tailnet.enabled, let until = store.pausedUntil() {
             // Paused: still paused, now without the tailnet's routes.
             Task { await lock.run { await enterPause(until, started: nil) } }
-            return
-        }
-        if !tailnet.enabled {
-            // Proxy off and now the tailnet too: nothing left to run.
-            log.info("tailnet turned off with the proxy off: stopping")
-            Task { await self.lock.run { await self.teardown(keepTun: false) }; self.provider.cancelTunnelWithError(nil) }
             return
         }
         guard tailnetOnlyKey() != tailnetDnsKey else { return }
@@ -501,19 +465,15 @@ final class TunnelController {
         }
     }
 
-    /// The user turned the proxy off: the tailnet keeps the tunnel up on its own, or the tunnel stops.
+    /// ResProxy off (from an app or widget of an older build): everything stops, the tailnet included.
     func proxyOff() async {
         retryTask?.cancel(); retryTask = nil; retries = 0
         pauseTask?.cancel(); pauseTask = nil
         store.setPausedUntil(nil)
         store.updateSettings(notify: false) { $0.wasConnected = false }
-        await tailnet.useExit("") // no chain uses an exit node now
-        if store.settings().tailnet.enabled {
-            await connectTailnetOnly()
-        } else {
-            await lock.run { await teardown(keepTun: false) }
-            provider.cancelTunnelWithError(nil)
-        }
+        await tailnet.useExit("")
+        await lock.run { await teardown(keepTun: false) }
+        provider.cancelTunnelWithError(nil)
     }
 
     /// Footprint every second (peak kept), a line every minute, in both modes.

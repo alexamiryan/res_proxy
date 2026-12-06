@@ -30,10 +30,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +47,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.resproxy.container
 import dev.resproxy.data.AppSettings
+import dev.resproxy.data.tailnetNeeded
 import dev.resproxy.data.Chain
 import dev.resproxy.data.Hop
 import dev.resproxy.data.HopKind
@@ -177,6 +180,7 @@ fun RouteCard(
     var adding by remember { mutableStateOf(false) }
     var pickingExit by remember { mutableStateOf(false) }
     var pickingDns by remember { mutableStateOf(false) }
+    val joined by c.tailnet.joined.collectAsState()
 
     fun edit(f: (Chain) -> Chain) = scope.launch { c.settings.update { it.editChain(it.chain.id, f) } }
     fun remove(k: HopKind) = edit { ch -> ch.copy(hops = ch.hops.filter { it.hopKind != k }) }
@@ -189,7 +193,7 @@ fun RouteCard(
             chain.hops.forEach { h ->
                 when (h.hopKind) {
                     HopKind.EXIT -> HopRow("↓ Exit node", h.exitNodeName.ifEmpty { h.exitNode },
-                        missing = !s.tailnet.enabled, onClick = { pickingExit = true }, onRemove = { remove(HopKind.EXIT) })
+                        missing = joined == null, onClick = { pickingExit = true }, onRemove = { remove(HopKind.EXIT) })
                     HopKind.VPN -> {
                         val label = vpnLabel(s, profiles, relays)
                         HopRow("↓ VPN", label, missing = label == "Removed profile", onClick = onPickVpn, onRemove = { remove(HopKind.VPN) })
@@ -205,14 +209,15 @@ fun RouteCard(
             Text(if (chain.hops.isEmpty()) "↓ Internet (direct, this phone's own IP)" else "↓ Internet",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(vertical = 4.dp))
-            if (chain.hops.isEmpty() && s.tailnet.enabled) {
+            if (chain.hops.isEmpty()) {
                 val why = listOfNotNull(
                     "this chain's DNS servers".takeIf { s.dnsAddresses(chain).let { it.isNotEmpty() && it != listOf("tailnet") } },
                     "site rules".takeIf { s.rules.any { it.enabled && it.match.isNotEmpty() } },
                 )
-                Text(if (why.isEmpty()) "Only the tailnet goes through ResProxy. Apps use this network directly; its IP is still checked." +
-                        (if (s.dnsAddresses(chain).isEmpty()) "" else " Names go to the tailnet's DNS servers.")
-                     else "All traffic goes through ResProxy because of ${why.joinToString(" and ")}. With Automatic or Tailnet DNS and no site rules only the tailnet would.",
+                Text(if (why.isNotEmpty()) "All traffic goes through ResProxy because of ${why.joinToString(" and ")}. With Automatic or Tailnet DNS and no site rules it wouldn't."
+                     else if (!s.tailnetNeeded) "Nothing goes through ResProxy. Apps use this network directly; its IP is still checked."
+                     else "Only the tailnet goes through ResProxy. Apps use this network directly; its IP is still checked." +
+                        (if (s.dnsAddresses(chain).isEmpty()) "" else " Names go to the tailnet's DNS servers."),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             val kinds = addable(chain)
@@ -231,6 +236,20 @@ fun RouteCard(
                     }
                 }
             }
+            // The tailnet runs while this chain is the active one (and ResProxy is on); an exit node needs it.
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                    Text("Tailnet", style = MaterialTheme.typography.bodyLarge)
+                    val note = when {
+                        chain.hop(HopKind.EXIT) != null -> "On for the exit node"
+                        joined == null && chain.usesTailnet -> "Joins when ResProxy is on (Settings → Tailnet)"
+                        !chain.usesTailnet && s.tailnetNeeded -> "Runs anyway: a site rule's chain uses it"
+                        else -> null
+                    }
+                    note?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
+                Switch(chain.usesTailnet, { v -> edit { it.copy(tailnet = v) } }, enabled = chain.hop(HopKind.EXIT) == null)
+            }
             PickerRow("DNS", s.dnsLabel(chain.dns)) { pickingDns = true }
             if (chain.hops.lastOrNull()?.hopKind == HopKind.PROXY) {
                 Text("If the IP fails the check", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 4.dp))
@@ -241,8 +260,8 @@ fun RouteCard(
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 8.dp))
             }
-            if (chain.hop(HopKind.EXIT) != null && !s.tailnet.enabled) {
-                Text("Turn the tailnet on (Settings → Tailnet) to use an exit node.", style = MaterialTheme.typography.bodySmall,
+            if (chain.hop(HopKind.EXIT) != null && joined == null) {
+                Text("Set up the tailnet (Settings → Tailnet) to use an exit node.", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 8.dp))
             }
         }

@@ -21,9 +21,9 @@ struct ExitNodePicker: View {
 
     var body: some View {
         List {
-            if !model.settings.tailnet.enabled {
+            if model.tailnetJoined == nil {
                 Section {
-                    Text("Exit nodes are devices of your tailnet. Turn on the tailnet first (Settings → Tailnet).")
+                    Text("Exit nodes are devices of your tailnet. Set up the tailnet first (Settings → Tailnet).")
                         .foregroundStyle(.secondary)
                 }
             } else if let note = model.exitNodesNote {
@@ -40,7 +40,7 @@ struct ExitNodePicker: View {
                     Section("Mullvad · " + (country.isEmpty ? "Other" : country)) { ForEach(nodes) { row($0) } }
                 }
             }
-            if model.exitNodes.isEmpty && model.settings.tailnet.enabled && !loading {
+            if model.exitNodes.isEmpty && model.tailnetJoined != nil && !loading {
                 Section {
                     Text("No device in your tailnet offers itself as an exit node. Set one up on that device (and approve it in the admin console), or add Mullvad to your tailnet.")
                         .font(.footnote).foregroundStyle(.secondary)

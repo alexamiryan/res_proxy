@@ -35,7 +35,7 @@ struct ConnectIntent: AppIntent, LiveActivityIntent {
 
 struct DisconnectIntent: AppIntent, LiveActivityIntent {
     static var title: LocalizedStringResource = "Turn off ResProxy"
-    static var description = IntentDescription("Turns the proxy off. With the tailnet on, the tailnet keeps working.")
+    static var description = IntentDescription("Turns ResProxy off, the tailnet included.")
 
     @MainActor func perform() async throws -> some IntentResult {
         await VpnSwitch.shared.disconnect()

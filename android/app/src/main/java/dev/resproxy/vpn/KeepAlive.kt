@@ -21,8 +21,8 @@ import dev.resproxy.data.DiagLog
 import kotlinx.coroutines.launch
 
 /**
- * Keeps the tunnel on once the user turned it on (`wasConnected`), until they turn it off; the same for the tailnet
- * (`tailnet.enabled`), which with the proxy off runs as the tailnet-only VPN.
+ * Keeps the tunnel on once the user turned it on (`wasConnected`), until they turn it off (the tailnet runs inside it,
+ * per chain).
  * Pure policy here; [ProxyVpnService] runs the in-process supervisor, [KeepAliveJob] restarts a service that's gone.
  */
 object KeepAlive {
@@ -47,7 +47,7 @@ object KeepAlive {
         container.ready.await()
         val s = container.settings.current()
         // A running service keeps itself up (its supervisor reconnects); starting it again would only reconnect twice.
-        if (!(s.wasConnected || s.tailnet.enabled) || !s.autoConnect || TunnelState.status.value.isActive || ProxyVpnService.alive) return false
+        if (!s.wasConnected || !s.autoConnect || TunnelState.status.value.isActive || ProxyVpnService.alive) return false
         // Boot / update receiver, the watchdog and the app often fire together: start once.
         val now = System.currentTimeMillis()
         synchronized(this) {

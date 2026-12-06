@@ -78,7 +78,7 @@ struct ProxyEntry: TimelineEntry {
         case .DISCONNECTED: return "Off"
         case .TAILNET_ONLY: return "Proxy off · tailnet on"
         case .CONNECTING: return "Connecting…"
-        case .CONNECTED: return light ? "Direct · tailnet on" : blocked ? "Traffic blocked" : "Connected"
+        case .CONNECTED: return light ? "Direct" : blocked ? "Traffic blocked" : "Connected"
         case .ROTATING: return "New IP…"
         case .PROXY_DOWN: return "Down · blocked"
         case .ERROR: return "Failed"

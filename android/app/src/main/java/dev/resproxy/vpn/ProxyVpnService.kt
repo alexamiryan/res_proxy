@@ -97,7 +97,7 @@ class ProxyVpnService : VpnService() {
         DiagLog.log("background job failed, reconnecting", e)
         scope.launch {
             delay(3000)
-            if (container.settings.current().let { it.wasConnected || it.tailnet.enabled }) connect("after an error")
+            if (container.settings.current().wasConnected) connect("after an error")
         }
     }
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + crashHandler)
@@ -120,8 +120,8 @@ class ProxyVpnService : VpnService() {
     @Volatile private var killSwitch = true
     /** The user turned the tunnel on and hasn't turned it off (`wasConnected`): keep it running. */
     @Volatile private var wantConnected = false
-    /** The tailnet is on: with the proxy off the service still runs, as the tailnet-only VPN. */
-    @Volatile private var tailnetWanted = false
+    /** The tailnet runs (the active chain has it on, or a site rule's chain): `tailnet.enabled`. */
+    @Volatile private var tailnetOn = false
     /** The next connect is the user turning the proxy on (it was off): with no account it goes back off. */
     @Volatile private var proxyJustTurnedOn = false
     /** What runs is the tailnet-only VPN (proxy off): only tailnet addresses in the TUN, no proxy. */
@@ -182,21 +182,14 @@ class ProxyVpnService : VpnService() {
         log("service created")
         scope.launch {
             container.settings.settings.collect {
-                killSwitch = it.killSwitch; bypassLan = it.bypassLan; ipLocked = it.ipLocked; wantConnected = it.wasConnected; tailnetWanted = it.tailnet.enabled
+                killSwitch = it.killSwitch; bypassLan = it.bypassLan; ipLocked = it.ipLocked; wantConnected = it.wasConnected; tailnetOn = it.tailnet.enabled
             }
         }
-        // With the proxy off, the tailnet toggle starts and stops the tailnet-only VPN.
+        // The tailnet is per chain and runs only while ResProxy is on (the node follows `tailnet.enabled` by itself).
+        // Paused or light Direct: the tailnet's routes and DNS come or go with the VPN.
         scope.launch {
-            container.settings.settings.map { it.tailnet.enabled }.distinctUntilChanged().drop(1).collect { on ->
-                val s = container.settings.current()
-                // Paused: the tailnet's routes come or go with the pause's VPN.
-                if (s.wasConnected) { if (paused) connect("tailnet changed while paused"); return@collect }
-                if (!on) {
-                    log("tailnet turned off with the proxy off: stopping")
-                    stopEverything()
-                } else if (!tailnetOnly) {
-                    connect("tailnet turned on")
-                }
+            container.settings.settings.map { it.tailnet.enabled }.distinctUntilChanged().drop(1).collect {
+                if (container.settings.current().wasConnected && (paused || light)) connect("tailnet turned ${if (it) "on" else "off"}")
             }
         }
         scope.launch { watchSettings() }
@@ -242,14 +235,13 @@ class ProxyVpnService : VpnService() {
         // brings it back; stopping here would destroy the service mid-reconnect).
         fun idle() { if (!wanted()) stopService() }
         when (intent?.action) {
-            // The proxy goes off. With the tailnet on, the service stays as the tailnet-only VPN.
+            // ResProxy goes off: everything, the tailnet included.
             ACTION_DISCONNECT -> scope.launch {
                 Pause.clear(this@ProxyVpnService)
                 wantConnected = false
                 container.settings.update { it.copy(wasConnected = false) }
                 log("disconnected by the user")
-                if (container.settings.current().tailnet.enabled) connect("proxy turned off, the tailnet stays on")
-                else stopEverything()
+                stopEverything()
             }
             // The UI asks twice before sending this when the IP is kept (keepIp); the notification then opens the app.
             ACTION_TAILNET_OFF -> scope.launch { container.settings.update { it.copy(tailnet = it.tailnet.copy(enabled = false)) } }
@@ -301,7 +293,7 @@ class ProxyVpnService : VpnService() {
         lastStartAt = now
         scope.launch {
             val s = container.settings.current()
-            if (connectProxy || (intent?.action == SERVICE_INTERFACE && !s.wasConnected && !s.tailnet.enabled)) {
+            if (connectProxy || (intent?.action == SERVICE_INTERFACE && !s.wasConnected)) {
                 proxyJustTurnedOn = !s.wasConnected
                 wantConnected = true
                 container.settings.update { it.copy(wasConnected = true) }
@@ -349,7 +341,7 @@ class ProxyVpnService : VpnService() {
     private fun log(message: String, e: Throwable? = null) = DiagLog.log(message, e)
 
     /** The service should run: the proxy is on, or the tailnet is (then as the tailnet-only VPN). */
-    private fun wanted() = wantConnected || tailnetWanted
+    private fun wanted() = wantConnected
 
     /** Neither proxy nor tailnet is wanted any more: stop for good. */
     private suspend fun stopEverything() {
@@ -520,9 +512,9 @@ class ProxyVpnService : VpnService() {
         run {
             teardown()
             var s = container.settings.current()
+            tailnetOn = s.tailnet.enabled
             if (!s.wasConnected) {
-                if (s.tailnet.enabled) return connectTailnetOnly()
-                log("neither the proxy nor the tailnet is on: stopping")
+                log("ResProxy is off: stopping")
                 container.tailnet.useExit("")
                 userStopped = true
                 return stopService()
@@ -544,12 +536,10 @@ class ProxyVpnService : VpnService() {
             // traffic blocked and retrying, as before the tailnet. Turning it off here would send traffic direct.
             if (p == null && !justTurnedOn) return fail("Add your ${s.provider.label} account first")
             if (p == null) {
-                // Just turned on without an account: nothing to retry until the user adds one, so the proxy goes back off
-                // (the tailnet stays, if on).
+                // Just turned on without an account: nothing to retry until the user adds one, so it goes back off.
                 wantConnected = false
                 container.settings.update { it.copy(wasConnected = false) }
-                log("no ${s.provider.label} account: the proxy stays off")
-                if (s.tailnet.enabled) return connectTailnetOnly()
+                log("no ${s.provider.label} account: ResProxy stays off")
                 return fail("Add your ${s.provider.label} account first")
             }
             profile = p
@@ -621,7 +611,7 @@ class ProxyVpnService : VpnService() {
      * (warn only) on connect, on every network switch and every 30 minutes.
      */
     private suspend fun connectLight(s: AppSettings) {
-        log("chain “${s.chain.name}” is direct with the tailnet on: only the tailnet goes through the VPN")
+        log("chain “${s.chain.name}” is direct: " + if (s.tailnet.enabled) "only the tailnet goes through the VPN" else "nothing goes through the VPN (tailnet off)")
         connectTailnetOnly()
         if (tun == null) return
         // Android reports "Block connections without VPN" only once our VPN is up: with it nothing outside the VPN has
@@ -744,17 +734,20 @@ class ProxyVpnService : VpnService() {
         }
     }
 
+    /** Only the tailnet's ranges, accepted subnet routes and its DNS; with the tailnet off (light Direct) nothing. */
     private fun buildTailnetTun(): ParcelFileDescriptor? {
+        val withTailnet = tailnetOn
         val b = Builder()
-            .setSession("Tailnet")
+            .setSession(if (withTailnet) "Tailnet" else "Direct")
             .setMtu(HevConfig.MTU)
             .addAddress(HevConfig.TUN_V4, 32)
             .addAddress(HevConfig.TUN_V6, 128)
-            .addDnsServer(Tailnet.DNS)
             .addDisallowedApplication(packageName)
             .setConfigureIntent(
                 PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
             )
+        if (!withTailnet) return b.establish()?.also { tunRoutes = emptySet(); tunRoutesMatter = false }
+        b.addDnsServer(Tailnet.DNS)
         Routes.TAILNET.forEach { b.addRoute(it.address, it.prefix) }
         val subnets = container.tailnet.tunRoutes()
         Routes.subnets(subnets).forEach { b.addRoute(it.address, it.prefix) }
@@ -1653,8 +1646,8 @@ class ProxyVpnService : VpnService() {
             val verdict = s.report?.verdict?.takeIf { it != Verdict.UNKNOWN }?.let(::verdictWord)
             return NotificationCompat.Builder(this, App.CHANNEL_VPN)
                 .setSmallIcon(R.drawable.ic_shield)
-                .setContentTitle("Direct · tailnet on")
-                .setContentText(listOfNotNull(s.exitIp, verdict, tailnetLine()).joinToString(" · "))
+                .setContentTitle(if (tailnetOn) "Direct · tailnet on" else "Direct")
+                .setContentText(listOfNotNull(s.exitIp, verdict, if (tailnetOn) tailnetLine() else null).joinToString(" · "))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setSilent(true)

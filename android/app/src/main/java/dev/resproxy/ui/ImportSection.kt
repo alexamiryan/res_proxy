@@ -180,13 +180,14 @@ private fun ChainImport(s: AppSettings, share: ChainShare, onAdd: (use: Boolean)
     val profiles by c.vpn.profiles.collectAsState(initial = emptyList())
     val mullvad by c.vpn.mullvad.collectAsState(initial = null)
     val accounts by c.accounts.accounts.collectAsState(initial = emptyMap())
+    val joined by c.tailnet.joined.collectAsState()
     val ch = share.chain
     SettingsGroup("Chain “${ch.name.ifEmpty { "Shared chain" }}”") {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("Phone", style = MaterialTheme.typography.bodySmall)
             ch.hops.forEach { h ->
                 val (label, missing) = when (h.hopKind) {
-                    HopKind.EXIT -> "Exit node: ${h.exitNodeName.ifEmpty { h.exitNode }}" to !s.tailnet.enabled
+                    HopKind.EXIT -> "Exit node: ${h.exitNodeName.ifEmpty { h.exitNode }}" to (joined == null)
                     HopKind.VPN -> when (val e = VpnExit.parse(h.vpn)) {
                         is VpnExit.Mullvad -> "VPN: Mullvad ${e.code}" to (mullvad == null)
                         is VpnExit.Imported -> "VPN: " + (share.vpnProfile?.name ?: "a profile that wasn't included") to

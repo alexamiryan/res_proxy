@@ -17,12 +17,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let finish: (Error?) -> Void = { err in
                 if !done { done = true; completionHandler(err) }
             }
-            // Proxy, or the tailnet alone (the app's choice, or what was on when iOS restarts the tunnel).
-            if controller.startMode(options) {
-                await controller.connectTailnetOnly(started: finish)
-            } else {
-                await controller.connect(started: finish)
-            }
+            // ResProxy with the active chain (the tailnet runs inside it when the chain has it on).
+            await controller.connect(started: finish)
             if !done { done = true; completionHandler(nil) }
         }
     }

@@ -3,8 +3,8 @@ import SwiftUI
 import UIKit
 
 /// Settings → Tailnet, arranged like android/.../ui/TailnetSection.kt: until this iPhone has joined, a guided setup
-/// (auth key first, or browser sign-in); after, its state, devices, Advanced and removal. The node runs in the tunnel,
-/// with the proxy on or off.
+/// (auth key first, or browser sign-in); after, its state, devices, Advanced and removal. The node runs in the tunnel
+/// while ResProxy is on and the active chain has the tailnet on (the switch here sets it for that chain).
 struct TailnetView: View {
     @EnvironmentObject var model: AppModel
 
@@ -26,9 +26,10 @@ struct TailnetView: View {
 func tailnetSummary(_ model: AppModel) -> String {
     let t = model.tailnet
     if model.tailnetJoined == nil && !model.settings.tailnet.enabled { return "Not set up" }
-    if !model.tailnetOn { return "Off" }
+    if !model.tailnetOn { return "Off in this chain" }
+    if !model.isActive { return "Starts with ResProxy" }
     if t.error != nil { return "Couldn't start" }
-    guard let st = t.status else { return model.isActive ? "Starting…" : "On · not running" }
+    guard let st = t.status else { return "Starting…" }
     if st.running { return [st.shortName, st.ipv4 ?? ""].filter { !$0.isEmpty }.joined(separator: " · ") }
     if st.needsLogin { return "Waiting for sign-in" }
     return "Connecting…"
@@ -125,7 +126,7 @@ private struct TailnetJoined: View {
                 Button("Cancel", role: .destructive) { Task { await model.setTailnetEnabled(false) } }
             }
         } footer: {
-            Text("Your devices are reached directly. Everything else goes through the proxy while it's on, and directly while it's off.")
+            Text("On or off per chain: this switch sets it for “\(model.settings.chain.name)”. The tailnet runs only while ResProxy is on. Your devices are reached directly, everything else goes through the chain.")
         }
         if let st, st.running {
             if let days = Tailnet.expiryDays(st) {
@@ -161,9 +162,10 @@ private struct TailnetJoined: View {
 
     private var stateTitle: String {
         let t = model.tailnet
-        if !model.tailnetOn { return "Off" }
+        if !model.tailnetOn { return "Off in this chain" }
+        if !model.isActive { return "On in this chain" }
         if t.error != nil { return "Couldn't start" }
-        guard let st = t.status else { return model.isActive ? "Starting…" : "Not running" }
+        guard let st = t.status else { return "Starting…" }
         if st.running { return "Connected" }
         if st.needsLogin { return st.authUrl.isEmpty ? "Waiting for Tailscale" : "Waiting for sign-in" }
         return "Connecting…"
@@ -172,6 +174,7 @@ private struct TailnetJoined: View {
     private var stateSubtitle: String? {
         let t = model.tailnet
         if !model.tailnetOn { return model.tailnetJoined.map { "In your tailnet as \($0). Turn on to reach your devices." } }
+        if !model.isActive { return "It starts when ResProxy is on." }
         if let e = t.error { return e }
         guard let st = t.status else { return nil }
         if st.running { return [st.shortName, st.ipv4 ?? ""].filter { !$0.isEmpty }.joined(separator: " · ") }

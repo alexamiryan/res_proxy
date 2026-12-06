@@ -199,17 +199,13 @@ final class AppModel: ObservableObject {
 
     var isActive: Bool { [.connected, .connecting, .reasserting].contains(vpnState) }
 
-    /// The tailnet switch: on while the setting is on and the tunnel runs (with the VPN off, turning it on starts it).
-    var tailnetOn: Bool { settings.tailnet.enabled && isActive }
-    /// The proxy (the home power button) is on: the tunnel runs in proxy mode.
+    /// The tailnet switch: on in the active chain (it runs while ResProxy is on).
+    var tailnetOn: Bool { settings.tailnet.enabled }
+    /// ResProxy (the home power button) is on and not paused.
     var proxyActive: Bool { isActive && status.phase != .TAILNET_ONLY && status.phase != .PAUSED }
     /// The proxy is paused: traffic goes direct until `status.pausedUntil`.
     var paused: Bool { isActive && status.phase == .PAUSED }
-    /// The tunnel runs for the tailnet alone.
-    var tailnetOnly: Bool { isActive && status.phase == .TAILNET_ONLY }
-
-    /// Turns the proxy on. In a tailnet-only tunnel: in place, or (kill switch, which lives on the VPN configuration) by
-    /// restarting it in proxy mode.
+    /// Turns ResProxy on (ends a pause).
     func connect() async {
         error = nil
         // Only a chain ending in a proxy needs a provider account (a VPN-only chain doesn't).
@@ -241,7 +237,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Turns the proxy off. With the tailnet on, the tunnel keeps running for it alone.
+    /// Turns ResProxy off: everything, the tailnet included.
     func disconnect() async {
         #if DEBUG
         if demo { return }
@@ -250,37 +246,21 @@ final class AppModel: ObservableObject {
         settings = store.settings()
     }
 
-    private func stopAndWait() async { await vpn.stopAndWait() }
-
-    private func startTailnetOnly() async {
-        do {
-            let had = manager
-            try await vpn.startTailnetOnly()
-            if let m = manager, had !== m { observe(m) }
-            startPolling()
-        } catch {
-            self.error = "Couldn't start the VPN: \(error.localizedDescription)"
-        }
-    }
 
     // MARK: tailnet
 
-    /// The tailnet switch. With the proxy off this starts / stops the tunnel; with the proxy on the running tunnel
-    /// starts / stops its node and the proxy is untouched.
+    /// The tailnet switch: on or off in the active chain. A running tunnel starts / stops its node.
     func setTailnetEnabled(_ on: Bool) async {
         updateSettings { $0.tailnet.enabled = on }
-        tailnet.enabled = on
-        if on && !isActive {
-            await startTailnetOnly()
-        } else if !on && tailnetOnly {
-            await stopAndWait()
-        }
+        tailnet.enabled = settings.tailnet.enabled
     }
 
-    /// Joins with an auth key (saved for re-login after expiry) or, with an empty key, by signing in in a browser.
+    /// Joins with an auth key (saved for re-login after expiry) or, with an empty key, by signing in in a browser. The
+    /// node runs in the tunnel, so this turns ResProxy on.
     func joinTailnet(authKey: String) async {
         store.saveTailnetAuthKey(authKey)
         await setTailnetEnabled(true)
+        if !isActive { await connect() }
     }
 
     /// Removes this iPhone from the tailnet and forgets it. Returns an error message, or nil.
@@ -295,7 +275,6 @@ final class AppModel: ObservableObject {
         settings = store.settings()
         tailnetJoined = nil
         tailnet = TailnetInfo()
-        if tailnetOnly { await stopAndWait() }
         return err
     }
 
@@ -307,7 +286,7 @@ final class AppModel: ObservableObject {
     func sendChain(to peer: String, link: String) async -> String? {
         if demo { return nil }
         guard let r = await send(TunnelMessage(.sendChain, peer: peer, text: link)) else {
-            return "Connect (or turn the tailnet on) first: the tailnet runs inside the VPN"
+            return "Turn ResProxy on first: the tailnet runs inside the VPN"
         }
         return r.text
     }
@@ -319,8 +298,8 @@ final class AppModel: ObservableObject {
             if let n = r.exitNodes { exitNodes = n; exitNodesNote = nil; return }
             exitNodesNote = (r.text ?? "The tailnet isn't running") + (exitNodes.isEmpty ? "." : ": showing the last list.")
         } else {
-            exitNodesNote = settings.tailnet.enabled
-                ? "Connect (or turn the tailnet on) to see which exit nodes are online" + (exitNodes.isEmpty ? "." : ": showing the last list.")
+            exitNodesNote = tailnetJoined != nil
+                ? "Turn ResProxy on to see which exit nodes are online" + (exitNodes.isEmpty ? "." : ": showing the last list.")
                 : nil
         }
         exitNodes = store.exitNodes()
@@ -429,7 +408,7 @@ final class AppModel: ObservableObject {
         // tunnel, so only when one of those changed.
         if manager != nil && (before.killSwitch != settings.killSwitch || before.bypassLan != settings.bypassLan || before.autoConnect != settings.autoConnect) {
             let onDemand = settings.autoConnect && isActive
-            let proxy = !tailnetOnly && !paused
+            let proxy = !paused
             Task { try? await saveManager(onDemand: onDemand, proxy: proxy) }
         }
     }

@@ -218,9 +218,7 @@ final class ChainsTests: XCTestCase {
 
     func testDirectLight() throws {
         var s = try decode(#"{"schema":4,"activeChain":"d","chains":[{"id":"d","hops":[]},{"id":"v","hops":[{"kind":"VPN","vpn":"mullvad:se"}]}]}"#)
-        XCTAssertFalse(s.directLight) // tailnet off
-        s.tailnet.enabled = true
-        XCTAssertTrue(s.directLight)
+        XCTAssertTrue(s.directLight) // with the tailnet off too (the tunnel then only checks the IP)
         s.activeChain = "v"
         XCTAssertFalse(s.directLight) // has a hop
         s.activeChain = "d"
@@ -233,6 +231,43 @@ final class ChainsTests: XCTestCase {
         XCTAssertFalse(s.directLight)
         s.rules[0].enabled = false
         XCTAssertTrue(s.directLight)
+    }
+
+    func testTailnetPerChain() throws {
+        // Chains saved before the field take the settings-wide switch; an exit node hop always has it on.
+        var s = try decode(#"{"schema":4,"tailnet":{"enabled":true},"activeChain":"d","chains":[{"id":"d","hops":[]},{"id":"o","hops":[],"tailnet":false},{"id":"e","hops":[{"kind":"EXIT","exitNode":"n1"}],"tailnet":false}]}"#)
+        XCTAssertEqual(s.chains.map(\.tailnet), [true, false, true])
+        XCTAssertTrue(s.tailnet.enabled)
+        // Switching chains mirrors the chain's value.
+        var before = s
+        s.activeChain = "o"
+        s.reconcile(before: before)
+        XCTAssertFalse(s.tailnet.enabled)
+        // The switch edits the active chain only.
+        before = s
+        s.tailnet.enabled = true
+        s.reconcile(before: before)
+        XCTAssertEqual(s.chains.map(\.tailnet), [true, true, true])
+        before = s
+        s.activeChain = "e"
+        s.reconcile(before: before)
+        before = s
+        s.tailnet.enabled = false // an exit node needs it: stays on
+        s.reconcile(before: before)
+        XCTAssertTrue(s.tailnet.enabled)
+        // A site rule's chain with an exit node keeps the node running while the active chain has it off.
+        before = s
+        s.activeChain = "d"
+        s.chains[0].tailnet = false
+        s.reconcile(before: before)
+        XCTAssertFalse(s.tailnet.enabled)
+        before = s
+        s.rules = [Rule(match: ["example.com"], target: "e")]
+        s.reconcile(before: before)
+        XCTAssertTrue(s.tailnet.enabled)
+        XCTAssertEqual(s.chains[0].tailnet, false)
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
+        XCTAssertEqual(back.chains.map(\.tailnet), [false, true, true])
     }
 }
 

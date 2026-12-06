@@ -112,7 +112,7 @@ mobileproxy.space `MOBILE`; Custom `RESIDENTIAL`.
 | `vpnExit` | string | `wg:<profile id>` or `mullvad:<country \| country-city \| relay hostname>` |
 | `bypassLan` | bool, true | |
 | `sessions` | `{"PROVIDER\|country\|state\|city": {id, createdAt, lifetimeMinutes}}` | sticky session per place; expired one minute early |
-| `tailnet` | `{enabled: false, hostname: "", controlUrl: "", acceptInbound: true, loopbackPorts: [], acceptRoutes: true}` | Android and iOS (Chrome keeps it). `hostname` empty = `resproxy-<model>`, `controlUrl` empty = Tailscale, `loopbackPorts` sorted unique 1–65535 (`acceptInbound` and `loopbackPorts` Android only). `acceptRoutes`: use subnet routes other devices advertise (Android and iOS). The auth key and node key are per install and never in a backup |
+| `tailnet` | `{enabled: false, hostname: "", controlUrl: "", acceptInbound: true, loopbackPorts: [], acceptRoutes: true}` | Android and iOS (Chrome keeps it). `enabled` mirrors the active chain's `tailnet` (see Chains). `hostname` empty = `resproxy-<model>`, `controlUrl` empty = Tailscale, `loopbackPorts` sorted unique 1–65535 (`acceptInbound` and `loopbackPorts` Android only). `acceptRoutes`: use subnet routes other devices advertise (Android and iOS). The auth key and node key are per install and never in a backup |
 | `proxyType` | `RESIDENTIAL` \| `ISP` \| `MOBILE`, `RESIDENTIAL` | which product of `provider` is used |
 | `proxyId` | string | selected `StaticProxy.id` for ISP / mobile; gone or empty = first proxy of that type |
 | `keepIp` | `[ProxyType]`, `["ISP"]` | never change the IP on its own (no auto-rotate, no dead-exit switch); New IP / picking another IP asks twice |
@@ -129,10 +129,14 @@ mobileproxy.space `MOBILE`; Custom `RESIDENTIAL`.
 ### Chains
 
 A chain is the path apps' internet traffic takes: up to three hops, each kind at most once, in the order listed, a
-`PROXY` hop only last. No hops = direct. The exit is the last hop. Reaching tailnet devices (`tailnet.enabled`) is
-independent of chains.
+`PROXY` hop only last. No hops = direct. The exit is the last hop.
 
-`Chain`: `{id, name, hops: [Hop], dns: {mode, servers}, badIpAction}`; `id` random 8 chars, `name` shown on the home screen.
+`Chain`: `{id, name, hops: [Hop], dns: {mode, servers}, badIpAction, tailnet}`; `id` random 8 chars, `name` shown on the home screen.
+`tailnet` (bool; missing = the settings' `tailnet.enabled`, filled in when decoding; always `true` with an `EXIT` hop):
+the tailnet node runs while this chain is the active one. It runs only while ResProxy is on: turning it off stops
+everything, the tailnet included. `tailnet.enabled` mirrors whether the node is needed: the active chain has it on, or an
+enabled rule with sites targets a chain that has (`tailnetNeeded`). Setting `tailnet.enabled` and saving (the
+switch on the home screen / Tailnet page / older code) sets the active chain's `tailnet`, as with the other legacy fields.
 `badIpAction` (`BLOCK` \| `WARN`; missing or unknown = the settings' `badIpAction`, filled in when decoding): with a
 proxy exit whose verdict reaches `rotateThreshold`, block traffic (and auto-rotate) or only warn. Exits without a proxy
 (VPN, exit node, direct) always only warn, and their traffic doesn't wait for the check: it flows once the chain
@@ -171,12 +175,12 @@ must name the same exit node (or none). Only one WireGuard tunnel runs at a time
 chain's VPN (it shares that tunnel) or, when the active chain has none, bring its own (the first such chain). A rule
 whose chain breaks either limit is kept but its sites are refused (never sent through another chain), with a warning.
 
-Direct with the tailnet (`directLight`): the active chain has no hops, the tailnet is enabled, its DNS is automatic or
+Direct (`directLight`): the active chain has no hops, its DNS is automatic or
 the tailnet's (`dnsAddresses` empty or `["tailnet"]`) and no enabled rule has sites. With the tailnet's DNS the light
 tunnel's DNS server (100.100.100.100) answers tailnet names itself and passes every other query as it is to the tailnet's
 nameservers (split DNS, else global; e.g. a NextDNS DoH URL), asked directly; without global nameservers only the
 tailnet's and split-DNS domains go to it (iOS) or the network's DNS answers the rest (Android). Then the apps run it as the light tunnel: only the tailnet's
-ranges and accepted subnet routes go into the VPN (as with the proxy off), everything else goes out directly with the
+ranges and accepted subnet routes go into the VPN (nothing when the chain has the tailnet off), everything else goes out directly with the
 device's own IP, which is checked in the background (warn only: on connect, after every network switch and every 30
 min). No kill switch applies (iOS leaves `includeAllNetworks` off; Android keeps the full tunnel while "Block
 connections without VPN" is on). Custom DNS servers or a site rule need to see all traffic, so those keep the full tunnel.

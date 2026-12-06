@@ -244,7 +244,7 @@ private struct ChainImport: View {
 
     private func hopMissing(_ h: Hop) -> Bool {
         switch h.kind {
-        case .EXIT: return !model.settings.tailnet.enabled || !model.exitNodes.contains { $0.id == h.exitNode }
+        case .EXIT: return model.tailnetJoined == nil || !model.exitNodes.contains { $0.id == h.exitNode }
         case .VPN:
             if share.vpnProfile != nil { return false }
             switch VpnExit.parse(h.vpn) {

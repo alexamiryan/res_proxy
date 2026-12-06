@@ -80,7 +80,9 @@ final class TailnetTests: XCTestCase {
 
     func testSettingsRoundTrip() throws {
         var s = AppSettings()
-        s.tailnet.enabled = true
+        let before = s
+        s.tailnet.enabled = true // a save puts it into the active chain
+        s.reconcile(before: before)
         s.tailnet.hostname = "phone"
         s.tailnet.controlUrl = "http://10.0.0.2:9911"
         s.tailnet.loopbackPorts = [22, 8080]

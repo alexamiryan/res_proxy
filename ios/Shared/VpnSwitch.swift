@@ -1,10 +1,9 @@
 // Turning the tunnel on and off, shared by the app, its App Intents (Shortcuts, Siri) and the widget extension (widget
 // buttons, the Control Center control). One copy of the rules:
 //   - on-demand off before stopVPNTunnel (else iOS reconnects at once);
-//   - includeAllNetworks = kill switch && proxy && not the light Direct tunnel (never for the tailnet alone, a pause or
-//     Direct with the tailnet: everything else goes direct), and a restart when that changes (`lightChanged`);
-//   - Disconnect with the tailnet on keeps the tunnel for the tailnet (proxyOff, or a restart in tailnet mode when the
-//     kill switch is on);
+//   - includeAllNetworks = kill switch && proxy && not the light Direct tunnel (never for a pause or Direct: everything
+//     else goes direct), and a restart when that changes (`lightChanged`);
+//   - Disconnect stops everything, the tailnet included (it runs only inside the tunnel, per chain);
 //   - wasConnected follows the user's choice.
 // Only the app creates the VPN configuration (`allowCreate`): from the background there must already be one.
 
@@ -34,7 +33,7 @@ final class VpnSwitch {
 
     var state: NEVPNStatus { manager?.connection.status ?? .invalid }
     var isActive: Bool { [.connected, .connecting, .reasserting].contains(state) }
-    /// The tunnel's last status (phase TAILNET_ONLY / PAUSED tell the modes apart).
+    /// The tunnel's last status (phase PAUSED tells the modes apart; TAILNET_ONLY only from an older build).
     var status: TunnelStatus { store.lastStatus() ?? TunnelStatus() }
     var tailnetOnly: Bool { isActive && status.phase == .TAILNET_ONLY }
     var paused: Bool { isActive && status.phase == .PAUSED }
@@ -57,8 +56,8 @@ final class VpnSwitch {
         let proto = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         proto.providerBundleIdentifier = Self.tunnelBundleId
         proto.serverAddress = "ResProxy"
-        // Kill switch: with includeAllNetworks iOS sends nothing outside the tunnel, even while it (re)connects. Not for
-        // the tailnet alone or a pause (proxy off): everything but the tailnet goes direct there.
+        // Kill switch: with includeAllNetworks iOS sends nothing outside the tunnel, even while it (re)connects. Not for a
+        // pause (proxy off) or Direct: everything but the tailnet goes direct there.
         proto.includeAllNetworks = s.killSwitch && proxy && !s.directLight
         proto.excludeLocalNetworks = s.bypassLan
         proto.disconnectOnSleep = false
@@ -76,7 +75,7 @@ final class VpnSwitch {
         return m
     }
 
-    /// Turns the proxy on (ends a pause, leaves tailnet-only mode). Checks for a provider account are the caller's.
+    /// Turns ResProxy on (ends a pause). Checks for a provider account are the caller's.
     func connect(allowCreate: Bool = true) async throws {
         if manager == nil { await load() }
         // Already on: nothing to do (saving the configuration could restart the tunnel).
@@ -94,22 +93,12 @@ final class VpnSwitch {
         try m.connection.startVPNTunnel(options: ["mode": "proxy" as NSString])
     }
 
-    /// Turns the proxy off. With the tailnet on, the tunnel keeps running for it alone.
+    /// Turns ResProxy off: everything, the tailnet included.
     func disconnect() async {
         store.updateSettings { $0.wasConnected = false }
         store.setPausedUntil(nil)
         if manager == nil { await load() }
         guard let m = manager else { return }
-        if settings.tailnet.enabled && isActive {
-            if settings.killSwitch {
-                // includeAllNetworks would keep sending everything into a tunnel that routes only the tailnet.
-                await stopAndWait()
-                try? await startTailnetOnly(allowCreate: false)
-            } else {
-                _ = await send(TunnelMessage(.proxyOff))
-            }
-            return
-        }
         // On-demand would bring it right back.
         if m.isOnDemandEnabled {
             m.isOnDemandEnabled = false
@@ -151,11 +140,6 @@ final class VpnSwitch {
         for _ in 0..<50 where m.connection.status != .disconnected && m.connection.status != .invalid {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
-    }
-
-    func startTailnetOnly(allowCreate: Bool = true) async throws {
-        let m = try await save(onDemand: settings.autoConnect, proxy: false, allowCreate: allowCreate)
-        try m.connection.startVPNTunnel(options: ["mode": "tailnet" as NSString])
     }
 
     /// Makes another saved chain the active one (the running tunnel rebuilds on the settings change).

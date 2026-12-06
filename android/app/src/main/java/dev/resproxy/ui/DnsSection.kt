@@ -114,10 +114,11 @@ private fun DnsServerDialog(s: AppSettings, onDismiss: () -> Unit, onSave: (DnsS
 @Composable
 fun DnsPickerDialog(s: AppSettings, current: ChainDns, allowDefault: Boolean, onDismiss: () -> Unit, onPick: (ChainDns) -> Unit) {
     val ui by LocalContext.current.container.tailnet.ui.collectAsState()
+    val joined by LocalContext.current.container.tailnet.joined.collectAsState()
     val tailnetSub = run {
         val st = ui.status
         when {
-            !s.tailnet.enabled -> "Turn on the tailnet to use it"
+            joined == null -> "Set up the tailnet to use it (Settings → Tailnet)"
             st == null || !st.running -> "Your tailnet's nameservers and split DNS"
             st.dnsServers.isEmpty() && st.dnsDomains.isEmpty() -> "No nameservers set in the tailnet: the exit resolves"
             else -> listOfNotNull(st.dnsServers.joinToString(", ").ifEmpty { null },

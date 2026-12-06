@@ -119,10 +119,18 @@ public struct Chain: Codable, Equatable, Hashable, Identifiable, Sendable {
     /// What a proxy exit's bad IP does on this chain; nil only before `normalizeChains` fills in the settings-wide value
     /// (chains saved before the field existed). Exits without a proxy always only warn.
     public var badIpAction: BadIpAction?
+    /// The tailnet runs while this chain is the active one (always with an exit node hop); nil only before
+    /// `normalizeChains` fills in the settings-wide `tailnet.enabled` (chains saved before the field existed).
+    public var tailnet: Bool?
 
-    public init(id: String = randomId(8), name: String, hops: [Hop], dns: ChainDns = ChainDns(), badIpAction: BadIpAction? = nil) {
+    public init(id: String = randomId(8), name: String, hops: [Hop], dns: ChainDns = ChainDns(), badIpAction: BadIpAction? = nil,
+                tailnet: Bool? = nil) {
         self.id = id; self.name = name; self.hops = Chain.valid(hops); self.dns = dns; self.badIpAction = badIpAction
+        self.tailnet = tailnet
     }
+
+    /// The tailnet is on in this chain: switched on, or needed by its exit node hop.
+    public var usesTailnet: Bool { tailnet == true || hop(.EXIT) != nil }
 
     /// Traffic goes through a bad IP with a warning instead of being blocked.
     public var warnOnly: Bool { badIpAction == .WARN || exit?.kind != .PROXY }
@@ -140,6 +148,7 @@ public struct Chain: Codable, Equatable, Hashable, Identifiable, Sendable {
         hops = Chain.valid(list)
         dns = c.v("dns", ChainDns())
         badIpAction = (try? c.decodeIfPresent(String.self, forKey: AnyKey("badIpAction"))).flatMap { $0.flatMap(BadIpAction.init(rawValue:)) }
+        tailnet = (try? c.decodeIfPresent(Bool.self, forKey: AnyKey("tailnet"))) ?? nil
     }
 
     private struct Skip: Decodable {}
@@ -211,6 +220,10 @@ extension AppSettings {
         chains = chains.filter { ids.insert($0.id).inserted }
         if !chains.contains(where: { $0.id == activeChain }) { activeChain = chains[0].id }
         for i in chains.indices where chains[i].badIpAction == nil { chains[i].badIpAction = badIpAction }
+        for i in chains.indices {
+            if chains[i].tailnet == nil { chains[i].tailnet = tailnet.enabled }
+            if chains[i].hop(.EXIT) != nil { chains[i].tailnet = true }
+        }
         if dns.mode == .DEFAULT { dns.mode = .AUTO }
         mirrorLegacy()
     }
@@ -222,6 +235,15 @@ extension AppSettings {
             provider = p.provider; proxyType = p.proxyType; proxyId = p.proxyId; location = p.location
         }
         if let v = c.hop(.VPN) { chainEnabled = true; vpnExit = v.vpn } else { chainEnabled = false }
+        tailnet.enabled = tailnetNeeded
+    }
+
+    /// The tailnet node runs (while ResProxy is on): the active chain has it on, or a site rule sends traffic to a chain
+    /// that does (its exit node, or tailnet names). `tailnet.enabled` mirrors this.
+    public var tailnetNeeded: Bool {
+        chain.usesTailnet || rules.contains { r in
+            r.enabled && !r.match.isEmpty && chains.contains { $0.id == r.target && $0.usesTailnet }
+        }
     }
 
     /// Legacy fields → active chain, for code that still edits them (proxy, location, VPN pickers).
@@ -232,6 +254,8 @@ extension AppSettings {
            let pi = hops.firstIndex(where: { $0.kind == .PROXY }) {
             hops[pi] = .proxy(provider, proxyType, proxyId: proxyId, location: location)
         }
+        // The tailnet switch (Home card, Tailnet page, widget) turns it on or off in the active chain.
+        if tailnet.enabled != before.tailnet.enabled { chains[i].tailnet = tailnet.enabled }
         if chainEnabled != before.chainEnabled || vpnExit != before.vpnExit {
             hops.removeAll { $0.kind == .VPN }
             if chainEnabled && !vpnExit.isEmpty {
@@ -254,14 +278,14 @@ extension AppSettings {
         }
     }
 
-    /// The active chain runs as the light tunnel (shared/FORMAT.md → Chains, Direct with the tailnet): no hops, the
-    /// tailnet on, automatic or tailnet DNS and no site rule. Only the tailnet (and accepted subnet routes) goes into the
-    /// tunnel, everything else straight out with the phone's own IP, which is still checked (warn only). With tailnet
+    /// The active chain runs as the light tunnel (shared/FORMAT.md → Chains, Direct): no hops, automatic or tailnet DNS
+    /// and no site rule. Only the tailnet (and accepted subnet routes), when the chain has it on, goes into the tunnel,
+    /// everything else straight out with the phone's own IP, which is still checked (warn only). With tailnet
     /// DNS the tunnel's DNS server asks the tailnet's nameservers directly. Anything that needs to see all traffic (rules,
     /// custom DNS servers) keeps the full tunnel.
     public var directLight: Bool {
         let d = dnsAddresses(chain)
-        return chain.hops.isEmpty && tailnet.enabled && (d.isEmpty || d == [ChainDns.tailnet])
+        return chain.hops.isEmpty && (d.isEmpty || d == [ChainDns.tailnet])
             && !rules.contains { $0.enabled && !$0.match.isEmpty }
     }
 

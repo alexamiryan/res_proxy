@@ -50,7 +50,8 @@
           { "kind": "PROXY", "exitNode": "", "exitNodeName": "", "vpn": "", "provider": "GEONODE", "proxyType": "RESIDENTIAL", "proxyId": "", "location": { "country": "fr", "countryName": "France", "state": "", "stateName": "", "city": "paris", "cityName": "Paris" } }
         ],
         "dns": { "mode": "AUTO", "servers": [] },
-        "badIpAction": "WARN"
+        "badIpAction": "WARN",
+        "tailnet": false
       },
       {
         "id": "trv12345",
@@ -60,7 +61,8 @@
           { "kind": "PROXY", "exitNode": "", "exitNodeName": "", "vpn": "", "provider": "IPROYAL", "proxyType": "RESIDENTIAL", "proxyId": "", "location": { "country": "us", "countryName": "United States", "state": "newyork", "stateName": "New York", "city": "", "cityName": "" } }
         ],
         "dns": { "mode": "CUSTOM", "servers": ["q9dot001", "https://dns.example.com/dns-query"] },
-        "badIpAction": "BLOCK"
+        "badIpAction": "BLOCK",
+        "tailnet": true
       }
     ],
     "activeChain": "main",

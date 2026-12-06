@@ -16,7 +16,7 @@ extension DnsServer.Kind {
 
 /// What the tailnet's DNS settings are, as far as the tunnel last saw them.
 @MainActor func tailnetDnsSubtitle(_ model: AppModel) -> String {
-    guard model.settings.tailnet.enabled else { return "Turn on the tailnet to use it" }
+    guard model.tailnetJoined != nil else { return "Set up the tailnet to use it (Settings → Tailnet)" }
     guard let st = model.tailnet.status, st.running else { return "Your tailnet's nameservers and split DNS" }
     var parts: [String] = []
     if !st.dnsServers.isEmpty { parts.append(st.dnsServers.joined(separator: ", ")) }

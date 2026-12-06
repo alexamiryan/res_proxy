@@ -130,7 +130,7 @@ class ChainsTest {
     @Test fun directLight() {
         val d = Chain("d", "Direct"); val v = Chain("v", "VPN", hops = listOf(Hop.vpn("mullvad:se")))
         var s = AppSettings(chains = listOf(d, v), activeChain = "d")
-        assertFalse(s.directLight) // tailnet off
+        assertTrue(s.directLight) // tailnet off too: the VPN then only checks the IP
         s = s.copy(tailnet = TailnetSettings(enabled = true))
         assertTrue(s.directLight)
         assertFalse(s.copy(activeChain = "v").directLight)
@@ -138,5 +138,23 @@ class ChainsTest {
         assertFalse(s.copy(chains = listOf(d.copy(dns = ChainDns("CUSTOM", listOf("1.1.1.1"))), v)).directLight)
         assertFalse(s.copy(rules = listOf(Rule(match = listOf("example.com"), target = Rule.BLOCK))).directLight)
         assertTrue(s.copy(rules = listOf(Rule(enabled = false, match = listOf("example.com")))).directLight)
+    }
+
+    @Test fun tailnetPerChain() {
+        var s = decode("""{"schema":4,"tailnet":{"enabled":true},"activeChain":"d","chains":[{"id":"d","hops":[]},{"id":"o","hops":[],"tailnet":false},{"id":"e","hops":[{"kind":"EXIT","exitNode":"n1"}],"tailnet":false}]}""")
+        assertEquals(listOf(true, false, true), s.chains.map { it.tailnet })
+        assertTrue(s.tailnet.enabled)
+        var b = s; s = s.copy(activeChain = "o").reconcile(b)
+        assertFalse(s.tailnet.enabled)
+        b = s; s = s.copy(tailnet = s.tailnet.copy(enabled = true)).reconcile(b)
+        assertEquals(listOf(true, true, true), s.chains.map { it.tailnet })
+        b = s; s = s.copy(activeChain = "e").reconcile(b)
+        b = s; s = s.copy(tailnet = s.tailnet.copy(enabled = false)).reconcile(b)
+        assertTrue(s.tailnet.enabled) // the exit node needs it
+        b = s; s = s.copy(activeChain = "d", chains = s.chains.map { if (it.id == "d") it.copy(tailnet = false) else it }).reconcile(b)
+        assertFalse(s.tailnet.enabled)
+        b = s; s = s.copy(rules = listOf(Rule(match = listOf("example.com"), target = "e"))).reconcile(b)
+        assertTrue(s.tailnet.enabled) // a site rule's chain needs it
+        assertEquals(false, s.chains[0].tailnet)
     }
 }

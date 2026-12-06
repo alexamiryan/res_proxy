@@ -94,8 +94,14 @@ data class Chain(
     val dns: ChainDns = ChainDns(),
     /** `BLOCK` or `WARN` for a proxy exit's bad IP; "" only before [normalizeChains] fills in [AppSettings.badIpAction]. */
     val badIpAction: String = "",
+    /** The tailnet runs while this chain is active (always with an exit node hop); null only before [normalizeChains]
+     *  fills in the settings-wide `tailnet.enabled` (chains saved before the field existed). */
+    val tailnet: Boolean? = null,
 ) {
     fun hop(k: HopKind): Hop? = hops.firstOrNull { it.hopKind == k }
+
+    /** The tailnet is on in this chain: switched on, or needed by its exit node hop. */
+    val usesTailnet: Boolean get() = tailnet == true || hop(HopKind.EXIT) != null
 
     /** Traffic goes through a bad IP with a warning; exits without a proxy always only warn. */
     val warnOnly: Boolean get() = badIpAction == "WARN" || hops.lastOrNull()?.hopKind != HopKind.PROXY
@@ -155,17 +161,23 @@ fun AppSettings.dnsAddresses(c: Chain): List<String> {
 }
 
 /**
- * The active chain runs as the light tunnel (shared/FORMAT.md → Chains, Direct with the tailnet): no hops, the tailnet on,
- * automatic or tailnet DNS (the VPN's DNS server then asks the tailnet's nameservers directly) and no site rule. Only the tailnet (and accepted subnet routes) goes into the VPN, everything else goes
+ * The active chain runs as the light tunnel (shared/FORMAT.md → Chains, Direct): no hops, automatic or tailnet DNS (the
+ * VPN's DNS server then asks the tailnet's nameservers directly) and no site rule. Only the tailnet (and accepted subnet
+ * routes), when on, goes into the VPN, everything else goes
  * direct with the phone's own IP, which is still checked (warn only). The service also needs "Block connections
  * without VPN" off (with it, nothing outside the VPN would have internet).
  */
 val AppSettings.directLight: Boolean
-    get() = chain.hops.isEmpty() && tailnet.enabled && dnsAddresses(chain).let { it.isEmpty() || it == listOf(DNS_TAILNET) } &&
+    get() = chain.hops.isEmpty() && dnsAddresses(chain).let { it.isEmpty() || it == listOf(DNS_TAILNET) } &&
         rules.none { it.enabled && it.match.isNotEmpty() }
 
 /** The engine's DNS entry for the tailnet's own DNS settings (its nameservers and split DNS). */
 const val DNS_TAILNET = "tailnet"
+
+/** The tailnet node runs (while ResProxy is on): the active chain has it on, or a site rule sends traffic to a chain
+ *  that does. `tailnet.enabled` mirrors this. */
+val AppSettings.tailnetNeeded: Boolean
+    get() = chain.usesTailnet || rules.any { r -> r.enabled && r.match.isNotEmpty() && chains.any { it.id == r.target && it.usesTailnet } }
 
 /** Chains (by name) that pick saved server [id], and whether the default DNS does. */
 fun AppSettings.usersOfDnsServer(id: String): Pair<List<String>, Boolean> =
@@ -202,9 +214,11 @@ fun AppSettings.normalizeChains(): AppSettings {
     val action = if (badIpAction == "WARN") "WARN" else "BLOCK"
     var list = chains.filter { seen.add(it.id) }.map {
         it.copy(hops = Chain.valid(it.hops), dns = it.dns.copy(mode = if (it.dns.mode in listOf("AUTO", "CUSTOM", "TAILNET")) it.dns.mode else "DEFAULT", servers = it.dns.servers.distinct()),
-            badIpAction = if (it.badIpAction == "WARN" || it.badIpAction == "BLOCK") it.badIpAction else action)
+            badIpAction = if (it.badIpAction == "WARN" || it.badIpAction == "BLOCK") it.badIpAction else action).let { c ->
+            c.copy(tailnet = c.hop(HopKind.EXIT) != null || (c.tailnet ?: tailnet.enabled))
+        }
     }
-    if (list.isEmpty()) list = listOf(legacyChain().copy(badIpAction = action))
+    if (list.isEmpty()) list = listOf(legacyChain().copy(badIpAction = action, tailnet = tailnet.enabled))
     val active = activeChain.takeIf { a -> list.any { it.id == a } } ?: list[0].id
     val cleanRules = rules.map { r -> r.copy(match = r.match.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()) }
     val globalDns = dns.copy(mode = if (dns.mode == "CUSTOM" || dns.mode == "TAILNET") dns.mode else "AUTO", servers = dns.servers.distinct())
@@ -217,7 +231,8 @@ fun AppSettings.mirrorLegacy(): AppSettings {
     var s = this
     c.hop(HopKind.PROXY)?.let { p -> s = s.copy(provider = p.provider, proxyType = p.proxyType, proxyId = p.proxyId, location = p.location) }
     val v = c.hop(HopKind.VPN)
-    return s.copy(chainEnabled = v != null, vpnExit = v?.vpn ?: s.vpnExit)
+    s = s.copy(chainEnabled = v != null, vpnExit = v?.vpn ?: s.vpnExit)
+    return s.copy(tailnet = s.tailnet.copy(enabled = s.tailnetNeeded))
 }
 
 /**
@@ -241,5 +256,7 @@ fun AppSettings.reconcile(before: AppSettings): AppSettings {
         }
         hops = l
     }
-    return copy(chains = chains.toMutableList().also { it[i] = it[i].copy(hops = Chain.valid(hops)) }).normalizeChains()
+    // The tailnet switch (Home card, Tailnet page) turns it on or off in the active chain.
+    val tn = if (tailnet.enabled != before.tailnet.enabled) tailnet.enabled else chains[i].tailnet
+    return copy(chains = chains.toMutableList().also { it[i] = it[i].copy(hops = Chain.valid(hops), tailnet = tn) }).normalizeChains()
 }
