@@ -28,7 +28,7 @@ func TestDnsForwarder(t *testing.T) {
 		routes:  map[string][]string{"corp.test.": {"100.100.5.5"}},
 		tailnet: dnsServer(t, [4]byte{10, 1, 2, 3}, &split),
 	}
-	f := NewDNSForwarder(ts, nil)
+	f := NewDNSForwarder(ts, nil, false)
 	ask := func(id uint16, name string) dnsmessage.Message {
 		resp, err := f.Exchange(context.Background(), rawQuery(t, id, name))
 		if err != nil {
@@ -52,7 +52,7 @@ func TestDnsForwarder(t *testing.T) {
 		t.Fatalf("split: %v via %v", a, ts.dialled)
 	}
 	// No nameserver for the name: the caller decides.
-	none := NewDNSForwarder(&fakeTailnetDNS{}, nil)
+	none := NewDNSForwarder(&fakeTailnetDNS{}, nil, true)
 	if _, err := none.Exchange(context.Background(), rawQuery(t, 1, "example.com.")); !errors.Is(err, ErrNoDNSServer) {
 		t.Fatalf("want ErrNoDNSServer, got %v", err)
 	}

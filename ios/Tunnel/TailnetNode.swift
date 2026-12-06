@@ -214,8 +214,9 @@ final class TailnetNode {
         }
         watchDials(st)
         if st != before { publish() }
-        // DNS of the tailnet-only tunnel follows the suffix and device names.
-        if before?.running != st.running || Tailnet.matchDomains(before) != Tailnet.matchDomains(st) || before?.routes != st.routes {
+        // DNS of the tailnet-only tunnel follows the suffix, device names and the tailnet's nameservers (light tunnel).
+        if before?.running != st.running || Tailnet.matchDomains(before) != Tailnet.matchDomains(st) || before?.routes != st.routes
+            || before?.dnsServers != st.dnsServers || before?.dnsDomains != st.dnsDomains {
             if before?.routes != st.routes, !st.routes.isEmpty { log.info("tailnet: subnet routes \(st.routes.joined(separator: ", "))") }
             onChange?()
         }

@@ -23,14 +23,25 @@ type DNSForwarder struct{ t *tailnetResolver }
 
 // NewDNSForwarder: os dials outside every tunnel (nil = a plain dialer). Servers on tailnet addresses or accepted
 // subnet routes are reached through the tailnet. A DoH / DoT server's own name is resolved by the system, else by
-// 1.1.1.1 / 8.8.8.8 over TCP.
-func NewDNSForwarder(ts TailnetDNS, os DialFunc) *DNSForwarder {
+// 1.1.1.1 / 8.8.8.8 over TCP; with bootFirst the other way round (iOS: the system's resolver is the forwarder itself
+// there, a lookup would come back to it).
+func NewDNSForwarder(ts TailnetDNS, os DialFunc, bootFirst bool) *DNSForwarder {
 	if os == nil {
 		os = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
 	}
 	dialIP := func(ctx context.Context, target string) (net.Conn, error) { return os(ctx, "tcp", target) }
+	dialAuto := bootstrapDialer(os, bootFirst)
+	t, _ := newTailnetResolver(ts, nil, dialIP, dialAuto)
+	return &DNSForwarder{t: t}
+}
+
+// bootstrapDialer dials host:port outside every tunnel with os, resolving host with the system and, when that fails,
+// with 1.1.1.1 / 8.8.8.8 over TCP (bootFirst: the other way round). For DNS servers' own names (DoH / DoT) where
+// nothing else resolves them: right after a network switch the iOS extension's system lookups failed ("no such host").
+func bootstrapDialer(os DialFunc, bootFirst bool) func(ctx context.Context, target string) (net.Conn, error) {
+	dialIP := func(ctx context.Context, target string) (net.Conn, error) { return os(ctx, "tcp", target) }
 	boot, _ := newResolver([]string{"1.1.1.1", "8.8.8.8"}, dialIP, dialIP)
-	dialAuto := func(ctx context.Context, target string) (net.Conn, error) {
+	return func(ctx context.Context, target string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(target)
 		if err != nil {
 			return nil, err
@@ -38,11 +49,18 @@ func NewDNSForwarder(ts TailnetDNS, os DialFunc) *DNSForwarder {
 		if _, err := netip.ParseAddr(host); err == nil {
 			return dialIP(ctx, target)
 		}
-		lctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		addrs, err := net.DefaultResolver.LookupNetIP(lctx, "ip", host)
-		cancel()
+		system := func() ([]netip.Addr, error) {
+			lctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			return net.DefaultResolver.LookupNetIP(lctx, "ip", host)
+		}
+		first, second := system, func() ([]netip.Addr, error) { return boot.lookup(ctx, host) }
+		if bootFirst {
+			first, second = second, first
+		}
+		addrs, err := first()
 		if err != nil || len(addrs) == 0 {
-			if addrs, err = boot.lookup(ctx, host); err != nil {
+			if addrs, err = second(); err != nil {
 				return nil, err
 			}
 		}
@@ -56,8 +74,6 @@ func NewDNSForwarder(ts TailnetDNS, os DialFunc) *DNSForwarder {
 		}
 		return nil, last
 	}
-	t, _ := newTailnetResolver(ts, nil, dialIP, dialAuto)
-	return &DNSForwarder{t: t}
 }
 
 // Exchange passes query q on and returns the answer (with q's ID).

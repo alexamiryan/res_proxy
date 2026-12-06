@@ -185,7 +185,7 @@ func Java_dev_resproxy_net_Tailnet_nativeSetInterfaces(env *C.JNIEnv, cls C.jcla
 }
 
 // dnsForwarder: the tailnet's nameservers for the light Direct VPN's DNS (keeps DoH connections between queries).
-var dnsForwarder = chain.NewDNSForwarder(nodeExit{}, nil)
+var dnsForwarder = chain.NewDNSForwarder(nodeExit{}, nil, false)
 
 // nativeDnsQuery: the light Direct VPN with DNS "tailnet" (shared/FORMAT.md → Chains): one raw query (base64) answered
 // from the node and the tailnet's nameservers, asked directly (the app is outside its VPN). "" = the tailnet has no

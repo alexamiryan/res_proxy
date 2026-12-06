@@ -128,6 +128,13 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   1.1.1.1). iOS: DNS server 100.100.100.100 (`lightDns()`, all names when the tailnet has global nameservers), hev's
   UDP ASSOCIATE answered for port 53 only by the relay (`localdns.go`, bridge `localDns {on}`); Android: `TailnetDns`
   forwards to `Tailnet.dnsQuery` (JNI, base64) before the network's resolver. Home shows "Direct · tailnet on" and "Your IP".
+- Light DNS on iOS: `matchDomains = [""]` makes 100.100.100.100 the resolver for every name (nil does that only for a
+  tunnel with the default route; names went to the network's DNS). The forwarder there resolves DoH hostnames with
+  1.1.1.1 first (`NewDNSForwarder(…, bootFirst)`: the system resolver is the forwarder itself); the relay counts its
+  answers (`dnsQueries` / `dnsFailed` / `dnsError` in the status, logged as `light DNS:` every minute when changed).
+  The node's `onChange` also fires when the tailnet's nameservers change. A hop-less chain resolves its DoH / DoT
+  servers' names with the system, then 1.1.1.1 / 8.8.8.8 (`bootstrapDialer`: the extension's lookups failed after
+  network switches). A failed A query never leaves the AAAA answer alone (it was cached and dialled on 5G without IPv6).
 - Custom DNS / exit-node DNS: a lookup the DNS server answered (NXDOMAIN, an error code) is a target failure
   (`RefusedError`, reply 4); a server the chain can't reach is a hop failure (`lookupError`, reply 0x80), so a dead
   hop gets repaired instead of looking like dead sites.

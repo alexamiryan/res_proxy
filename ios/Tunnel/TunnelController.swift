@@ -242,10 +242,20 @@ final class TunnelController {
 
     /// Re-checks every 30 minutes (the IP of a mobile network changes without a switch).
     private func lightLoop() async {
+        var minutes = 0
+        var logged = (0, 0)
         while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 30 * 60 * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: 60 * 1_000_000_000)
             if Task.isCancelled || !light { return }
-            launchLightCheck(force: false)
+            minutes += 1
+            if minutes % 30 == 0 { launchLightCheck(force: false) }
+            // The relay's DNS server (tailnet DNS): what it answered, so "names don't resolve" shows in the log.
+            if let st = try? await Bridge.call("status"), let n = (st["dnsQueries"] as? NSNumber)?.intValue,
+               let f = (st["dnsFailed"] as? NSNumber)?.intValue, (n, f) != logged {
+                let err = (f > logged.1) ? (st["dnsError"] as? String).map { "; last failure: \($0)" } ?? "" : ""
+                logged = (n, f)
+                log.info("light DNS: \(n) queries, \(f) failed\(err)")
+            }
         }
     }
 
@@ -394,7 +404,10 @@ final class TunnelController {
             // Light Direct with tailnet DNS: the relay's DNS server (Go answers tailnet names and asks the tailnet's
             // nameservers, e.g. NextDNS) for every name, or only for the tailnet's and split-DNS domains.
             let dns = NEDNSSettings(servers: [Self.localDns])
-            dns.matchDomains = all ? nil : domains + match
+            // [""] = the default resolver for every name: nil only does that when the tunnel has the default route,
+            // which the light tunnel doesn't (names went to the network's DNS).
+            dns.matchDomains = all ? [""] : domains + match
+            log.info("light DNS: " + (all ? "all names" : "tailnet and split-DNS domains (\((domains + match).joined(separator: ", ")))") + " → tailnet nameservers")
             dns.searchDomains = Array(domains.prefix(1))
             ns.dnsSettings = dns
         } else if !domains.isEmpty {

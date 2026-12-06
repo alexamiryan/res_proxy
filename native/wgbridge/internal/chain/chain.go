@@ -149,6 +149,11 @@ func Build(spec Spec, env Env) (*Chain, error) {
 	// With the VPN last its netstack resolves names with the profile's DNS (1.1.1.1 when it names none), inside
 	// the tunnel; with the proxy last the proxy resolves them.
 	if len(spec.DNS) > 0 {
+		// No hops: the DNS servers' own names (DoH / DoT) are resolved by the system, else by 1.1.1.1 / 8.8.8.8.
+		dialAuto := c.dialAuto
+		if len(spec.Hops) == 0 {
+			dialAuto = bootstrapDialer(c.base, false)
+		}
 		var rest []string
 		tailnet := false
 		for _, s := range spec.DNS {
@@ -163,13 +168,13 @@ func Build(spec Spec, env Env) (*Chain, error) {
 			if ts == nil {
 				ts, _ = env.Exit.(TailnetDNS)
 			}
-			r, err := newTailnetResolver(ts, rest, c.dialIP, c.dialAuto)
+			r, err := newTailnetResolver(ts, rest, c.dialIP, dialAuto)
 			if err != nil {
 				return fail(err)
 			}
 			c.res = r
 		} else {
-			r, err := newResolver(spec.DNS, c.dialIP, c.dialAuto)
+			r, err := newResolver(spec.DNS, c.dialIP, dialAuto)
 			if err != nil {
 				return fail(err)
 			}

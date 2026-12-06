@@ -48,7 +48,7 @@ var (
 )
 
 // dnsForwarder: the tailnet's nameservers for the light tunnel's DNS (keeps DoH connections between queries).
-var dnsForwarder = chain.NewDNSForwarder(nodeExit{}, nil)
+var dnsForwarder = chain.NewDNSForwarder(nodeExit{}, nil, true)
 
 func currentNode() *tailnet.Node {
 	tsMu.Lock()
@@ -253,9 +253,18 @@ func init() {
 			st.setDNS(nil)
 			return nil, nil
 		}
+		st.dnsN.Store(0)
+		st.dnsFail.Store(0)
+		st.dnsErr.Store(nil)
 		st.setDNS(func(q []byte) []byte {
-			resp, err := tailnet.AnswerDNS(context.Background(), currentNode(), dnsForwarder, q)
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			st.dnsN.Add(1)
+			resp, err := tailnet.AnswerDNS(ctx, currentNode(), dnsForwarder, q)
 			if err != nil {
+				st.dnsFail.Add(1)
+				e := err.Error()
+				st.dnsErr.Store(&e)
 				return tailnet.ServFail(q)
 			}
 			return resp

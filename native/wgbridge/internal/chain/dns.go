@@ -98,8 +98,10 @@ func (r *resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error
 		for _, t := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
 			a, tt, err := r.query(ctx, s, host, t)
 			if err != nil {
+				// A failed A query (a timeout right after a network switch) must not leave only the AAAA answer:
+				// that was cached and dialled on networks without IPv6 ("no route to host").
 				last = err
-				continue
+				break
 			}
 			if len(addrs) == 0 || tt < ttl {
 				ttl = tt
