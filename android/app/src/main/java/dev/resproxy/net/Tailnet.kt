@@ -128,6 +128,8 @@ data class TailnetPeer(
     val os: String = "",
     /** Subnets this device routes for us (accepted routes only). */
     val routes: List<String> = emptyList(),
+    /** An exit node from the tailnet's Mullvad add-on: listed apart from own devices. */
+    val mullvad: Boolean = false,
 ) {
     /** The name to type on the phone: the first label of the MagicDNS name. */
     val shortName: String get() = dnsName.substringBefore('.').ifEmpty { hostname }

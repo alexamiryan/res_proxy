@@ -80,6 +80,8 @@ type Peer struct {
 	OS       string   `json:"os"`
 	// Routes are the subnets this device routes for us (only with AcceptRoutes; exit-node routes left out).
 	Routes []string `json:"routes"`
+	// Mullvad: an exit node from the tailnet's Mullvad add-on (it has a location), listed apart from own devices.
+	Mullvad bool `json:"mullvad,omitempty"`
 }
 
 // Status of the node. State is ipn.State's name: NoState, NeedsLogin, NeedsMachineAuth, Stopped, Starting, Running.
@@ -523,7 +525,8 @@ func (n *Node) apply(st *ipnstate.Status) {
 	n.mu.Unlock()
 	var routes []netip.Prefix
 	for _, p := range st.Peer {
-		peer := Peer{HostName: p.HostName, DNSName: strings.TrimSuffix(p.DNSName, "."), Online: p.Online, OS: p.OS}
+		peer := Peer{HostName: p.HostName, DNSName: strings.TrimSuffix(p.DNSName, "."), Online: p.Online, OS: p.OS,
+			Mullvad: p.Location != nil}
 		if accept && p.PrimaryRoutes != nil {
 			for _, r := range p.PrimaryRoutes.All() {
 				if subnetRoute(r) {

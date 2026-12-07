@@ -116,6 +116,26 @@ final class TailnetTests: XCTestCase {
         XCTAssertFalse(Cidr("10.0.0.0/8")!.overlaps(Cidr("fd00::/8")!))
     }
 
+    func testRoutesOffLocal() {
+        let routes = ["192.168.1.0/24", "192.168.8.0/24", "10.0.0.0/8", "fd00:1::/64"]
+        // Away from home (cellular: no local network): every route stays.
+        XCTAssertEqual(Tailnet.routesOffLocal(routes, local: []), routes)
+        // At home on 192.168.1.0/24: that route goes, the others stay.
+        XCTAssertEqual(Tailnet.routesOffLocal(routes, local: ["192.168.1.0/24"]), ["192.168.8.0/24", "10.0.0.0/8", "fd00:1::/64"])
+        // A local network inside a broader route: the rest of the route stays routed.
+        let r = Tailnet.routesOffLocal(["10.0.0.0/8"], local: ["10.1.2.0/24"]).compactMap(Cidr.init)
+        XCTAssertFalse(r.contains { $0.overlaps(Cidr("10.1.2.0/24")!) })
+        XCTAssertTrue(r.contains { $0.contains(Cidr("10.1.3.0/24")!) })
+        // A local network wider than the route removes it; IPv6 likewise.
+        XCTAssertEqual(Tailnet.routesOffLocal(["192.168.1.0/24", "fd00:1::/64"], local: ["192.168.0.0/16", "fd00:1::/48"]), [])
+    }
+
+    func testMullvadPeer() throws {
+        let p = try JSONDecoder().decode(TailnetPeer.self, from: Data(#"{"hostname":"se-sto-wg-001","mullvad":true}"#.utf8))
+        XCTAssertTrue(p.mullvad)
+        XCTAssertFalse(try JSONDecoder().decode(TailnetPeer.self, from: Data(#"{"hostname":"nas"}"#.utf8)).mullvad)
+    }
+
     func testExcludingCarvesRoutes() {
         let lan = ["10.0.0.0/8", "192.168.0.0/16", "fd00::/8"]
         XCTAssertEqual(Tailnet.excluding(lan, routes: []).map(\.description), lan)

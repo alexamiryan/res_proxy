@@ -142,7 +142,6 @@ private struct TailnetJoined: View {
                     }
                 }
             }
-            devices(st)
         }
         routesSection
         TailnetAdvanced(joined: true)
@@ -162,6 +161,8 @@ private struct TailnetJoined: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { Text("It logs out and forgets its key. To use the tailnet again, add it again (auth key or sign-in).") }
+        // Last: with the Mullvad add-on the tailnet lists hundreds of nodes.
+        if let st, st.running { devices(st) }
     }
 
     private var stateTitle: String {
@@ -199,16 +200,18 @@ private struct TailnetJoined: View {
             } else if routes.isEmpty {
                 Text("Reach networks other devices share, like your home network behind a subnet router. None are shared right now (approve them in the Tailscale admin console).")
             } else {
-                Text("Reached through the tailnet, with the proxy on or off: \(routes.joined(separator: ", ")).")
+                Text("Reached through the tailnet, with the proxy on or off: \(routes.joined(separator: ", ")). While this iPhone is on one of these networks itself (at home), it reaches them directly over Wi-Fi.")
             }
         }
     }
 
     @ViewBuilder private func devices(_ st: TailnetStatus) -> some View {
-        let online = st.peers.filter(\.online)
-        let offline = st.peers.filter { !$0.online }
+        let own = st.peers.filter { !$0.mullvad }
+        let mullvad = st.peers.filter(\.mullvad)
+        let online = own.filter(\.online)
+        let offline = own.filter { !$0.online }
         Section {
-            if st.peers.isEmpty { Text("No other devices in this tailnet yet.").foregroundStyle(.secondary) }
+            if own.isEmpty { Text("No other devices in this tailnet yet.").foregroundStyle(.secondary) }
             ForEach(online) { peerRow($0) }
             if !offline.isEmpty {
                 DisclosureGroup(isExpanded: $showOffline) {
@@ -217,10 +220,19 @@ private struct TailnetJoined: View {
                     Text("\(offline.count) offline device\(offline.count == 1 ? "" : "s")").foregroundStyle(.secondary)
                 }
             }
+            if !mullvad.isEmpty {
+                NavigationLink { MullvadPeersView(peers: mullvad) } label: {
+                    HStack {
+                        Text("Mullvad exit nodes")
+                        Spacer()
+                        Text(verbatim: "\(mullvad.count)").foregroundStyle(.secondary)
+                    }
+                }
+            }
         } header: {
             Text("Your devices")
         } footer: {
-            Text("Apps reach them by name (\(online.first?.shortName ?? st.peers.first?.shortName ?? "laptop"), or the full name) or by their 100.x address. Other devices can't open connections to this iPhone.")
+            Text("Apps reach them by name (\(online.first?.shortName ?? own.first?.shortName ?? "laptop"), or the full name) or by their 100.x address. Other devices can't open connections to this iPhone.")
         }
     }
 
@@ -240,6 +252,35 @@ private struct TailnetJoined: View {
             Button("Copy name") { UIPasteboard.general.string = p.shortName }
             if let ip = p.ipv4 { Button("Copy \(ip)") { UIPasteboard.general.string = ip } }
         }
+    }
+}
+
+/// The tailnet's Mullvad exit nodes (its Mullvad add-on), apart from own devices: a searchable list by name.
+private struct MullvadPeersView: View {
+    let peers: [TailnetPeer]
+    @State private var query = ""
+
+    var body: some View {
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        let shown = peers.filter { q.isEmpty || $0.shortName.lowercased().contains(q) || $0.dnsName.lowercased().contains(q) }
+            .sorted { $0.shortName < $1.shortName }
+        List {
+            Section {
+                ForEach(shown) { p in
+                    HStack {
+                        Circle().fill(p.online ? Brand.connected : Brand.idle).frame(width: 8, height: 8)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: p.shortName)
+                            if let ip = p.ipv4 { Text(verbatim: ip).font(.footnote).foregroundStyle(.secondary) }
+                        }
+                    }
+                }
+            } footer: {
+                Text("Exit nodes from your tailnet's Mullvad add-on. Use one in a chain: Home → Add a hop → Tailnet exit node.")
+            }
+        }
+        .searchable(text: $query, prompt: "Country or city code, e.g. se-sto")
+        .navigationTitle("Mullvad exit nodes")
     }
 }
 

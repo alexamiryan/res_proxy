@@ -345,8 +345,12 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   if tsnet's `UserDialPlan` says it goes through the tailnet: otherwise tsnet falls back to an OS socket, past the proxy.
   The tunnel routes them in: tailnet-only adds them to `includedRoutes`; proxy mode with LAN bypass carves them out of
   the excluded private ranges (`Tailnet.excluding`, `Cidr.subtracting`) and includes them. Route changes reapply the
-  network settings (same utun, hev keeps running). At home on that LAN, its addresses also go through the subnet
-  router (the accepted route wins), like Tailscale's own clients.
+  network settings (same utun, hev keeps running). A route that covers the network the iPhone is on (its en*
+  interfaces' subnets, `localNetworks()`, `Tailnet.routesOffLocal`, re-checked on every path update and 3 s later) is
+  left out of the tunnel: at home, a subnet router sharing the home LAN pulled the LAN into the tunnel and broke the
+  Apple Watch (its link through the iPhone, `terminusd` on utunN, failed with "No route to host": no weather, no Watch
+  apps' internet) plus AirPlay and other local UDP. Android doesn't do this yet (there the LAN still goes through the
+  subnet router at home).
 
 ## Invariants (don't break these)
 
@@ -418,7 +422,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 | `net/` | `Upstream` (SOCKS5/HTTP clients, RTT samples), `LoopbackServers` (relay, HTTP proxy, `RelayHealth`), `Resolver` (system DNS + DoH), `WireGuard` (config parser + JNI), `Mullvad` (API, relay list, wg-quick builder), `X25519`, `ProxyProbe`, `LatencyProbe` (parallel ICMP ping to every Mullvad relay / profile endpoint; results sort the Settings → VPN list and the home VPN picker) |
 | `provider/` | Credential presets per provider (`Presets.kt`, `StaticPreset` for ISP / mobile), location catalogs (`ProviderLocations.kt`), `Providers.kt` (pasted proxy lists, provider APIs, balances, change-IP link, low-balance alerts) |
 | `reputation/` | Sources, parsers, `ReputationAggregator` verdict rules |
-| `ui/` | Compose screens. Settings = hub (`SettingsScreen`) + pages (`SettingsPageScreen`, `SettingsPage` enum: VPN, Split tunnelling, Protection, …); building blocks `SettingsGroup` / `SettingRow` / `SwitchRow` / `Hint` in `Components.kt`; VPN page and home VPN picker in `VpnSection.kt`; Tailnet page and the home Tailnet card in `TailnetSection.kt` (until the phone has joined: setup with auth key first or browser sign-in, then "Add this phone"; after: state, devices, inbound, Advanced = name / server / 127.0.0.1 ports, remove); provider page (`AccountScreen`: login, ISP / mobile lists, API, balance) and home proxy / IP pickers + `ConfirmTwice` in `ProviderUi.kt` |
+| `ui/` | Compose screens. Settings = hub (`SettingsScreen`) + pages (`SettingsPageScreen`, `SettingsPage` enum: VPN, Split tunnelling, Protection, …); building blocks `SettingsGroup` / `SettingRow` / `SwitchRow` / `Hint` in `Components.kt`; VPN page and home VPN picker in `VpnSection.kt`; Tailnet page and the home Tailnet card in `TailnetSection.kt` (until the phone has joined: setup with auth key first or browser sign-in, then "Add this phone"; after: state, routes, inbound, Advanced = name / server / 127.0.0.1 ports, remove, devices last with Mullvad nodes in `MullvadPeersDialog`); provider page (`AccountScreen`: login, ISP / mobile lists, API, balance) and home proxy / IP pickers + `ConfirmTwice` in `ProviderUi.kt` |
 | `app/src/main/jni/` | ndk-build for vendored hev-socks5-tunnel 2.19.3 (symlinks replaced by file copies) |
 | `app/src/test/` | JVM unit tests (no device needed). `SharedVectorsTest` reads `../shared/test-vectors` |
 
@@ -462,7 +466,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 | `App/RulesViews.swift` | Settings → Site rules: list (toggle, reorder, delete), the rule chains' status from the tunnel, `RuleEditor` (sites one per line, target Direct / Blocked / a chain) |
 | `App/DnsViews.swift` | Settings → DNS (default DNS, saved servers: presets or custom, swipe to delete with the chains that use it), `DnsServerEditor`, `DnsPicker` (default or a chain: Default / Automatic / ordered saved servers) |
 | `App/ImportViews.swift` | Settings → Import (QR scanner, paste, file; preview then save a VPN profile / add proxies / add a chain / open the backup import), `ShareChainView` (chain strip → Share…: link + QR, VPN profile only when ticked), `onOpenURL` for `resproxy://` links and `.conf` files (`AppModel.incoming`). Core: `ResProxyCore/Imports.swift` (`Importer.classify`, `ChainShare`, `shareChain` / `importChain`) |
-| `App/TailnetView.swift` | Tailnet page (setup: auth key or browser sign-in, then "Add this iPhone"; joined: on/off, finish sign-in, expiry, devices, Advanced = name / coordination server, remove) and `TailnetHomeCard` |
+| `App/TailnetView.swift` | Tailnet page (setup: auth key or browser sign-in, then "Add this iPhone"; joined: on/off, finish sign-in, expiry, subnet routes, Advanced = name / coordination server, remove, then devices last: own devices, and the Mullvad add-on's nodes (`TailnetPeer.mullvad`, Go `Peer.Mullvad` = has a location) on their own searchable page) and `TailnetHomeCard` |
 | `Shared/` | Compiled into the app and the widget: `VpnSwitch` (connect / disconnect / pause / chain switch, the one copy of the on-demand, includeAllNetworks and tailnet-only rules; only the app creates the VPN configuration) and `Intents.swift` (App Intents, `LiveActivityIntent` so iOS runs them in the app's process; `ChainEntity`) |
 | `Widget/` | Widget extension: home / lock screen widget (status, on / off, pause, up to three chains) and iOS 18 Control Center controls (on / off toggle, Pause 15 min). Reads `status.json` / `settings.json` only (no Keychain); the tunnel reloads timelines and controls when phase, chain, IP or pause change (`reloadWidgets`). `App/Shortcuts.swift`: `AppShortcutsProvider` and `NewIpIntent` (asks twice, app only) |
 | `scripts/gen-project.py` | Writes `ResProxy.xcodeproj` (no XcodeGen). Re-run after adding/removing files; don't hand-edit the pbxproj. On Windows it writes CRLF (convert to LF) and stamps the version with the commit count |

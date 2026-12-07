@@ -135,6 +135,8 @@ final class TunnelController {
     private(set) var tailnetOnly = false
     /// Tailnet DNS domains and routes the tailnet-only settings were applied with.
     private var tailnetDnsKey: String?
+    /// The last "routes left out on this network" logged (logged when it changes).
+    private var localRoutesNote = ""
     /// Accepted subnet routes the proxy-mode settings were applied with (nil: not capturing, or no LAN bypass).
     private var routesKey: String?
     private var memoryTask: Task<Void, Never>?
@@ -416,10 +418,54 @@ final class TunnelController {
     /// also resolves where search domains aren't applied.
     private func tailnetDnsDomains() -> [String] { tailnet.enabled ? Tailnet.matchDomains(tailnet.info.status) : [] }
 
-    /// Subnet routes other devices advertise, when accepted (the node reports none otherwise).
+    /// Subnet routes other devices advertise, when accepted (the node reports none otherwise), minus the network
+    /// this iPhone is on: at home, a subnet router sharing the home network pulled the local network into the tunnel,
+    /// and with it the iPhone's link to its Apple Watch (no weather, no Watch apps' internet), AirPlay and other local
+    /// UDP the relay drops. Those addresses go straight to the local network instead.
     private func tailnetRoutes() -> [String] {
         guard tailnet.running, store.settings().tailnet.acceptRoutes else { return [] }
-        return tailnet.info.status?.routes ?? []
+        let all = tailnet.info.status?.routes ?? []
+        if all.isEmpty { return [] }
+        let local = Self.localNetworks()
+        let kept = Tailnet.routesOffLocal(all, local: local)
+        let note = kept == all ? "" : "\(local.joined(separator: ", ")) | \(all.joined(separator: ", "))"
+        if note != localRoutesNote {
+            localRoutesNote = note
+            if !note.isEmpty {
+                log.info("tailnet routes: this iPhone is on \(local.joined(separator: ", ")): those addresses go to the local network, not the tunnel (routed: \(kept.isEmpty ? "none" : kept.joined(separator: ", ")))")
+            }
+        }
+        return kept
+    }
+
+    /// The subnets of this iPhone's Wi-Fi / wired interfaces (en*): IPv4, and IPv6 other than link-local.
+    static func localNetworks() -> [String] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
+        defer { freeifaddrs(head) }
+        var out: [String] = []
+        let upRunning = UInt32(IFF_UP | IFF_RUNNING)
+        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let i = p.pointee
+            guard String(cString: i.ifa_name).hasPrefix("en"), i.ifa_flags & upRunning == upRunning,
+                  let a = i.ifa_addr, let m = i.ifa_netmask else { continue }
+            let family = Int32(a.pointee.sa_family)
+            let len = family == AF_INET ? 4 : family == AF_INET6 ? 16 : 0
+            if len == 0 { continue }
+            let addr: [UInt8] = family == AF_INET
+                ? a.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { s in withUnsafeBytes(of: s.pointee.sin_addr) { Array($0) } }
+                : a.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { s in withUnsafeBytes(of: s.pointee.sin6_addr) { Array($0) } }
+            let mask: [UInt8] = family == AF_INET
+                ? m.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { s in withUnsafeBytes(of: s.pointee.sin_addr) { Array($0) } }
+                : m.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { s in withUnsafeBytes(of: s.pointee.sin6_addr) { Array($0) } }
+            let bits = mask.reduce(0) { $0 + $1.nonzeroBitCount }
+            // Point-to-point and link-local addresses aren't a local network.
+            if bits == 0 || bits == len * 8 || (len == 16 && addr[0] == 0xfe && addr[1] & 0xc0 == 0x80) { continue }
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            addr.withUnsafeBytes { _ = inet_ntop(family, $0.baseAddress, &buf, socklen_t(buf.count)) }
+            if let c = Cidr("\(String(cString: buf))/\(bits)"), !out.contains(c.description) { out.append(c.description) }
+        }
+        return out
     }
 
     private func tailnetOnlyKey() -> String {
@@ -451,6 +497,12 @@ final class TunnelController {
             }
         }
     }
+    /// The network changed: the routes the tunnel takes may too (`tailnetRoutes` leaves out the one this iPhone is on).
+    private func localNetworkChanged() {
+        guard tailnet.running, !(tailnet.info.status?.routes ?? []).isEmpty else { return }
+        tailnetChanged()
+    }
+
     /// The node started, stopped, or its names or routes changed.
     private func tailnetChanged() {
         guard tailnetOnly else {
@@ -1110,6 +1162,10 @@ final class TunnelController {
                 // The first update just lists what's there; a different network after one, or after a loss, is a switch.
                 let switched = !lastIfaces.isEmpty && (lost || ifaces.first != lastIfaces.first)
                 self.tailnet.networkChanged(iface: ifaces.first, switched: switched)
+                // Joining or leaving the network a subnet route covers (home Wi-Fi) changes which routes the tunnel
+                // takes (`tailnetRoutes`); the interface's address may come a moment after the path, so look again.
+                self.localNetworkChanged()
+                Task { @MainActor [weak self] in try? await Task.sleep(nanoseconds: 3_000_000_000); self?.localNetworkChanged() }
                 if switched {
                     log.info("network switched to \(ifaces.first ?? "?")")
                     if self.tailnetOnly {

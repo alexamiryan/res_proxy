@@ -100,6 +100,11 @@ final class AppModel: ObservableObject {
         Task { await loadManager() }
     }
 
+    #if !DEBUG
+    /// Demo mode exists only in Debug builds.
+    let demo = false
+    #endif
+
     #if DEBUG
     /// Simulator screenshots: sample account and a connected, checked status, in memory only (nothing is saved).
     var demo = false
@@ -153,6 +158,9 @@ final class AppModel: ObservableObject {
                 TailnetPeer(hostname: "pi", dnsName: "pi.tail1234.ts.net", ips: ["100.115.207.50"], online: true, os: "linux", routes: ["192.168.1.0/24"]),
                 TailnetPeer(hostname: "old-phone", dnsName: "old-phone.tail1234.ts.net", ips: ["100.110.85.60"], online: false, os: "android"),
                 TailnetPeer(hostname: "thinkpad", dnsName: "thinkpad.tail1234.ts.net", ips: ["100.65.96.45"], online: false, os: "windows"),
+                TailnetPeer(hostname: "se-sto-wg-001", dnsName: "se-sto-wg-001.mullvad.ts.net", ips: ["100.80.1.1"], online: true, os: "linux", mullvad: true),
+                TailnetPeer(hostname: "ch-zrh-wg-002", dnsName: "ch-zrh-wg-002.mullvad.ts.net", ips: ["100.80.1.2"], online: true, os: "linux", mullvad: true),
+                TailnetPeer(hostname: "us-nyc-wg-301", dnsName: "us-nyc-wg-301.mullvad.ts.net", ips: ["100.80.1.3"], online: true, os: "linux", mullvad: true),
             ]
             tailnet = TailnetInfo(enabled: true, running: true, status: ts)
         }

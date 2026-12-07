@@ -12,7 +12,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandLess
@@ -20,8 +23,8 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
@@ -45,18 +48,19 @@ import androidx.compose.ui.unit.dp
 import dev.resproxy.AppContainer
 import dev.resproxy.container
 import dev.resproxy.data.AppSettings
-import dev.resproxy.data.chain
 import dev.resproxy.data.SplitMode
 import dev.resproxy.data.TailnetSettings
 import dev.resproxy.data.TunnelMode
+import dev.resproxy.data.chain
+import dev.resproxy.net.TailnetPeer
 import dev.resproxy.net.TailnetStatus
 import dev.resproxy.vpn.Phase
 import dev.resproxy.vpn.TailnetController
 import dev.resproxy.vpn.TunnelController
 import dev.resproxy.vpn.TunnelState
-import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.launch
 
 /** One-line state for the settings hub. */
 fun tailnetSummary(s: TailnetSettings, st: TailnetStatus?): String = when {
@@ -281,32 +285,6 @@ private fun TailnetJoined(s: AppSettings, joinedAs: String?, update: ((AppSettin
         }
     }
 
-    if (st != null && st.running) {
-        SettingsGroup("Your devices") {
-            if (st.peers.isEmpty()) Hint("No other devices in this tailnet yet.")
-            val (online, offline) = st.peers.partition { it.online }
-            var showOffline by rememberSaveable { mutableStateOf(false) }
-            val shown = online + if (showOffline) offline else emptyList()
-            shown.forEachIndexed { i, p ->
-                if (i > 0) GroupDivider()
-                SettingRow(
-                    p.shortName + if (p.online) "" else " · offline",
-                    listOfNotNull(p.ips.firstOrNull(), p.os.ifEmpty { null }, p.routes.takeIf { it.isNotEmpty() }?.let { "routes " + it.joinToString(", ") })
-                        .joinToString(" · "),
-                )
-            }
-            if (offline.isNotEmpty()) {
-                if (shown.isNotEmpty()) GroupDivider()
-                SettingRow(
-                    if (showOffline) "Hide offline devices" else "Show ${offline.size} offline device" + if (offline.size == 1) "" else "s",
-                    onClick = { showOffline = !showOffline },
-                    trailing = { Icon(if (showOffline) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null) },
-                )
-            }
-        }
-        Hint("Apps reach them by name (${st.peers.firstOrNull()?.shortName ?: "laptop"}, or the full name) or by their 100.x address.", Modifier.padding(horizontal = 16.dp))
-    }
-
     if (adding) return
 
     SettingsGroup("Networks your devices share") {
@@ -343,6 +321,40 @@ private fun TailnetJoined(s: AppSettings, joinedAs: String?, update: ((AppSettin
     }
     logoutError?.let { Hint("Removed here, but Tailscale didn't confirm ($it). Delete the device in the admin console if it's still listed.", Modifier.padding(horizontal = 16.dp)) }
 
+    // Last: with the Mullvad add-on the tailnet lists hundreds of nodes.
+    if (st != null && st.running) {
+        val (mullvad, own) = st.peers.partition { it.mullvad }
+        var showMullvad by rememberSaveable { mutableStateOf(false) }
+        SettingsGroup("Your devices") {
+            if (own.isEmpty()) Hint("No other devices in this tailnet yet.")
+            val (online, offline) = own.partition { it.online }
+            var showOffline by rememberSaveable { mutableStateOf(false) }
+            val shown = online + if (showOffline) offline else emptyList()
+            shown.forEachIndexed { i, p ->
+                if (i > 0) GroupDivider()
+                SettingRow(
+                    p.shortName + if (p.online) "" else " · offline",
+                    listOfNotNull(p.ips.firstOrNull(), p.os.ifEmpty { null }, p.routes.takeIf { it.isNotEmpty() }?.let { "routes " + it.joinToString(", ") })
+                        .joinToString(" · "),
+                )
+            }
+            if (offline.isNotEmpty()) {
+                if (shown.isNotEmpty()) GroupDivider()
+                SettingRow(
+                    if (showOffline) "Hide offline devices" else "Show ${offline.size} offline device" + if (offline.size == 1) "" else "s",
+                    onClick = { showOffline = !showOffline },
+                    trailing = { Icon(if (showOffline) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null) },
+                )
+            }
+            if (mullvad.isNotEmpty()) {
+                if (own.isNotEmpty()) GroupDivider()
+                SettingRow("Mullvad exit nodes", "${mullvad.size} from your tailnet's Mullvad add-on", onClick = { showMullvad = true })
+            }
+        }
+        Hint("Apps reach them by name (${own.firstOrNull()?.shortName ?: "laptop"}, or the full name) or by their 100.x address.", Modifier.padding(horizontal = 16.dp))
+        if (showMullvad) MullvadPeersDialog(mullvad) { showMullvad = false }
+    }
+
     if (confirmLogout) {
         AlertDialog(
             onDismissRequest = { confirmLogout = false },
@@ -357,6 +369,41 @@ private fun TailnetJoined(s: AppSettings, joinedAs: String?, update: ((AppSettin
             dismissButton = { TextButton(onClick = { confirmLogout = false }) { Text("Cancel") } },
         )
     }
+}
+
+/** The tailnet's Mullvad exit nodes, apart from own devices: a searchable list by name. */
+@Composable
+private fun MullvadPeersDialog(peers: List<TailnetPeer>, onDismiss: () -> Unit) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val q = query.trim().lowercase()
+    val shown = remember(peers, q) {
+        peers.filter { q.isEmpty() || it.shortName.lowercase().contains(q) || it.dnsName.lowercase().contains(q) }.sortedBy { it.shortName }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Mullvad exit nodes") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    query, { query = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("Country or city code, e.g. se-sto") },
+                )
+                LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                    items(shown, key = { it.dnsName.ifEmpty { it.hostname } }) { p ->
+                        Column(Modifier.padding(vertical = 6.dp)) {
+                            Text(p.shortName + if (p.online) "" else " · offline")
+                            p.ips.firstOrNull()?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        }
+                    }
+                }
+                Text(
+                    "Use one in a chain: Home → Add a hop → Tailnet exit node.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
 }
 
 /** Device name and coordination server: defaults suit almost everyone, so folded away. */

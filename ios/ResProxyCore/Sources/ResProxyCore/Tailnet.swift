@@ -112,11 +112,13 @@ public struct TailnetPeer: Codable, Equatable, Sendable, Identifiable {
     public var os = ""
     /// Subnets this device routes for us (accepted routes only).
     public var routes: [String] = []
+    /// An exit node from the tailnet's Mullvad add-on: listed apart from own devices.
+    public var mullvad = false
 
     public init(hostname: String = "", dnsName: String = "", ips: [String] = [], online: Bool = false, os: String = "",
-                routes: [String] = []) {
+                routes: [String] = [], mullvad: Bool = false) {
         self.hostname = hostname; self.dnsName = dnsName; self.ips = ips; self.online = online; self.os = os
-        self.routes = routes
+        self.routes = routes; self.mullvad = mullvad
     }
 
     public init(from decoder: Decoder) throws {
@@ -127,6 +129,7 @@ public struct TailnetPeer: Codable, Equatable, Sendable, Identifiable {
         online = c.v("online", false)
         os = c.v("os", "")
         routes = c.v("routes", [String]())
+        mullvad = c.v("mullvad", false)
     }
 
     public var id: String { dnsName.isEmpty ? hostname : dnsName }
@@ -300,6 +303,15 @@ extension Tailnet {
     public static func excluding(_ lan: [String], routes: [String]) -> [Cidr] {
         let holes = routes.compactMap(Cidr.init)
         return lan.compactMap(Cidr.init).flatMap { $0.subtracting(holes) }
+    }
+
+    /// Accepted subnet routes minus the networks this device is on right now (its Wi-Fi's subnet): at home, a subnet
+    /// router sharing the home network would otherwise pull the local network into the tunnel, and the iPhone's own
+    /// local traffic with it (an Apple Watch's link through the iPhone, AirPlay, printers: UDP that the relay drops).
+    /// Those addresses then go straight to the local network; away from home the route works as before.
+    public static func routesOffLocal(_ routes: [String], local: [String]) -> [String] {
+        let holes = local.compactMap(Cidr.init)
+        return routes.compactMap(Cidr.init).flatMap { $0.subtracting(holes) }.map(\.description)
     }
 }
 
