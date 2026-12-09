@@ -34,7 +34,7 @@
     "sessions": {
       "GEONODE|fr||paris": { "id": "ab12cd34", "createdAt": 1762290000000, "lifetimeMinutes": 720 }
     },
-    "tailnet": { "enabled": false, "hostname": "", "controlUrl": "", "acceptInbound": true, "loopbackPorts": [], "acceptRoutes": true },
+    "tailnet": { "enabled": false, "hostname": "", "controlUrl": "", "acceptInbound": true, "loopbackPorts": [], "acceptRoutes": true, "controlRpc": false },
     "proxyType": "RESIDENTIAL",
     "proxyId": "",
     "keepIp": ["ISP"],

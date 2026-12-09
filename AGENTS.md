@@ -377,6 +377,41 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   apps' internet) plus AirPlay and other local UDP. Android doesn't do this yet (there the LAN still goes through the
   subnet router at home).
 
+## Control RPC (Android, merged Dec 2026 from Vahe's `feature/tailnet-control-rpc`)
+
+- `native/wgbridge/internal/control` is the bounded HTTP command/receipt bridge. `internal/tailnet/control.go`
+  serves it directly on tsnet TCP 8443 with TLS 1.3 and exact pinned-client mTLS, never on a local/Wi-Fi socket.
+  While the RPC is on (`Node.controlWanted`), 8443 is kept from inbound forwarding even if the listener failed;
+  off, 8443 forwards like any port. Tailnet startup failures in RPC do not fail the VPN.
+- **Off by default**: the setting `tailnet.controlRpc` (`shared/FORMAT.md` → settings; on every platform's model for
+  round trips, used only by Android), Settings → Remote control → Enable RPC. It travels in backups; a config push
+  never changes it on the receiver (kept like `acceptInbound`); "Remove this phone" turns it off (the pairings go with
+  the node's directory). `ControlRpc` (launched by `TailnetController.bind`) applies it through JNI while the node
+  runs; toggling closes/recreates only the RPC listener (and its volatile commands/receipts), never the tailnet or
+  VPN. Pairing alone cannot enable RPC; no policy file means no listener.
+- Pair via `scripts/pair-control.py` using authorized ADB/debug run-as, only for the foreground Android user.
+  Public pin/role policy: `files/tailnet/control-clients.json`; exported public server certificate:
+  `files/tailnet/control-server.pem`. Private TLS identity: `files/tailnet/control/state.enc`, encrypted under
+  the tailnet state key. None of these travels in backups or pushes.
+  `adb exec-out` exits 0 whatever the device command does, mixes stderr into stdout and never closes stdin: the
+  script passes the policy as base64 in the command line, checks end markers and reads the policy back.
+  Removing the last pin deletes the file (an empty client list is an invalid policy).
+- `vpn/ControlRpc.kt` follows the setting (off = no polling, no JNI); while on it polls every 250 ms: publishes an allowlisted snapshot and dispatches commands via JNI. Commands
+  still drive the legacy fields (location, `chainEnabled` / `vpnExit`), which `reconcile` pushes into the active
+  chain: `location` needs a PROXY hop (`no_proxy`), `vpn` refuses a VPN behind an EXIT hop (`unsupported_chain`),
+  `connect` wants an account only when the chain has a proxy (as Home). `disconnect` = ResProxy off, which stops the
+  node and so the RPC itself: the phone is unreachable until turned on locally. It also publishes the active
+  provider's location catalog (`Tailnet.controlLocations`, only when it changes or a new node runs), served read-only
+  as `GET /v1/locations` and `/v1/locations/CC`. Never serialize whole settings, profiles, accounts or raw errors.
+- Roles are read/control. Pins are checked on TLS, every request and queued dispatch. Receipts are volatile:
+  ten-minute deduplication, 30-second queued expiry, new instanceId on listener restart. `dispatched` means
+  submitted to Android, never a checked connection. Phone behaviour a poller sees: docs/CONTROL-API.md.
+- Protocol/provisioning: `docs/CONTROL-API.md`; control-center prompt: `docs/CONTROL-CENTER-HANDOFF.md`. Go tests
+  include mTLS/role/revocation/queue and an HTTPS exchange between two tsnet nodes. Race checks:
+  `CGO_ENABLED=1 go test -race ./internal/control ./internal/tailnet`. Tested on the emulator against
+  `cmd/tailnettest` (pair, switch on, status / locations / recheck over mTLS, switch off = refused). Not on iOS (the Go code is linked there but
+  never enabled).
+
 ## Invariants (don't break these)
 
 1. **No leaks.** In full-tunnel mode the TUN is established before any upstream I/O, and it stays up across
@@ -806,3 +841,4 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 When staged changes touch `android/`, `chrome/` sources, `ios/`, `native/`, `shared/` or `scripts/` but not `AGENTS.md`, the commit is blocked with a
 reminder to review this file. If nothing here needs to change, the commit can go through with
 `AGENTS_MD_OK=1 git commit …`.
+

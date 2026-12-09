@@ -85,6 +85,7 @@ fun SettingsScreen(onBack: () -> Unit, onAccount: (Provider) -> Unit, onPage: (S
     val profiles by c.vpn.profiles.collectAsState(initial = emptyList())
     val mullvad by c.vpn.mullvad.collectAsState(initial = null)
     val balances by c.balances.balances.collectAsState(initial = emptyMap())
+    val scope = rememberCoroutineScope()
     val s = settings ?: return
 
     Page("Settings", onBack) {
@@ -155,6 +156,12 @@ fun SettingsScreen(onBack: () -> Unit, onAccount: (Provider) -> Unit, onPage: (S
             SettingRow("Advanced", "Protocol, session, gateway, routing", Icons.Default.Tune, onClick = { onPage(SettingsPage.ADVANCED) })
             GroupDivider()
             SettingRow("Diagnostics", "Connection log: drops, repairs, reconnects", Icons.Default.BugReport, onClick = { onPage(SettingsPage.DIAGNOSTICS) })
+        }
+        SettingsGroup("Remote control") {
+            SwitchRow("Enable RPC", "Allow paired controllers to view status and control the proxy over the tailnet", s.tailnet.controlRpc) { enabled ->
+                scope.launch { c.settings.update { it.copy(tailnet = it.tailnet.copy(controlRpc = enabled)) } }
+            }
+            Hint("Requires Tailnet to be on and a paired controller. Off by default. Saved in backups; removing this phone from the tailnet turns it off.")
         }
     }
 }

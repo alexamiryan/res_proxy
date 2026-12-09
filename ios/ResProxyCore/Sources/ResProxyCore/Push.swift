@@ -244,6 +244,7 @@ public enum Push {
         x.tailnet.hostname = s.tailnet.hostname
         x.tailnet.acceptInbound = s.tailnet.acceptInbound
         x.tailnet.loopbackPorts = s.tailnet.loopbackPorts
+        x.tailnet.controlRpc = s.tailnet.controlRpc
         if let i = x.chains.firstIndex(where: { $0.id == x.activeChain }), x.chains[i].hop(.EXIT) == nil {
             x.chains[i].tailnet = s.tailnet.enabled
         }

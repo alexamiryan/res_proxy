@@ -317,6 +317,8 @@ data class TailnetSettings(
     val loopbackPorts: Set<Int> = emptySet(),
     /** Use subnet routes other devices advertise (e.g. a home LAN behind a subnet router). */
     val acceptRoutes: Boolean = true,
+    /** Control RPC on the tailnet (Android only, `vpn/ControlRpc.kt`): off by default; also needs a paired controller. */
+    val controlRpc: Boolean = false,
 )
 
 @Serializable

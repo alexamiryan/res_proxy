@@ -140,6 +140,7 @@ class TailnetController(
             launch { pollStatus() }
             // The config-push window (Backup & transfer → Accept configs): the node's listener follows it.
             launch { push.until.collect { applyPushWindow() } }
+            launch { ControlRpc(context).run() }
             // Debounced: text fields save as you type, and every change of the spec restarts the node.
             combine(settings.settings, secrets.current) { s, k -> Spec(s.tailnet, k.authKey) }
                 .distinctUntilChanged()
@@ -283,7 +284,8 @@ class TailnetController(
             stopLocked()
             e
         }
-        settings.update { it.tailnetOffEverywhere() }
+        // The RPC's pairings live in the node's directory and go with it: switch the RPC off too.
+        settings.update { it.tailnetOffEverywhere().let { s -> s.copy(tailnet = s.tailnet.copy(controlRpc = false)) } }
         lock.withLock {
             dir.deleteRecursively()
             secrets.clear()

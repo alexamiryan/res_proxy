@@ -316,6 +316,8 @@ public struct TailnetSettings: Codable, Equatable, Sendable {
     public var loopbackPorts: [Int] = []
     /// Use subnet routes other devices advertise (a home LAN behind a subnet router).
     public var acceptRoutes = true
+    /// Android's control RPC (off by default); kept for backups to round-trip.
+    public var controlRpc = false
 
     public init() {}
 
@@ -327,6 +329,7 @@ public struct TailnetSettings: Codable, Equatable, Sendable {
         acceptInbound = c.v("acceptInbound", true)
         loopbackPorts = Array(Set(c.v("loopbackPorts", [Int]()).filter { $0 > 0 && $0 < 65536 })).sorted()
         acceptRoutes = c.v("acceptRoutes", true)
+        controlRpc = c.v("controlRpc", false)
     }
 }
 

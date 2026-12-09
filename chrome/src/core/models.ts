@@ -127,6 +127,8 @@ export interface TailnetSettings {
   acceptInbound: boolean
   loopbackPorts: number[]
   acceptRoutes: boolean
+  /** Android's control RPC (off by default). */
+  controlRpc: boolean
 }
 
 export interface AppSettings {
@@ -239,7 +241,7 @@ export const defaultConnection = (): ConnectionSettings => ({
 })
 
 export const defaultTailnet = (): TailnetSettings =>
-  ({ enabled: false, hostname: '', controlUrl: '', acceptInbound: true, loopbackPorts: [], acceptRoutes: true })
+  ({ enabled: false, hostname: '', controlUrl: '', acceptInbound: true, loopbackPorts: [], acceptRoutes: true, controlRpc: false })
 
 export const defaultSettings = (): AppSettings => normalizeChains({
   schema: SCHEMA,
@@ -396,6 +398,7 @@ function normTailnet(v: unknown): TailnetSettings {
     acceptInbound: bool(o.acceptInbound, d.acceptInbound),
     loopbackPorts: ports,
     acceptRoutes: bool(o.acceptRoutes, d.acceptRoutes),
+    controlRpc: bool(o.controlRpc, d.controlRpc),
   }
 }
 

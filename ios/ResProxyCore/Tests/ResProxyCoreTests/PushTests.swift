@@ -324,6 +324,9 @@ final class PushTests: XCTestCase {
         XCTAssertFalse(x.tailnet.acceptInbound)
         XCTAssertEqual(x.tailnet.loopbackPorts, [22])
         XCTAssertEqual(x.sessions, r.settings.sessions)
+        var rpcOn = p
+        rpcOn.backup.settings.tailnet.controlRpc = true
+        XCTAssertFalse(Push.fullSettings(rpcOn, current: r.settings).tailnet.controlRpc)
         XCTAssertFalse(x.wasConnected)
         XCTAssertEqual(x.killSwitch, false)
         XCTAssertEqual(x.chains[0].hop(.PROXY)?.proxyId, "myProxy")

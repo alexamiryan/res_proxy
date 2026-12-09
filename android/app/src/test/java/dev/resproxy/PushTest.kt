@@ -138,8 +138,10 @@ class PushTest {
             sessions = mapOf("k" to SavedSession("mine", 1, 10)),
             tailnet = receiver.tailnet.copy(hostname = "tablet", acceptInbound = false, loopbackPorts = setOf(22)),
         ).let { it.copy(chains = it.chains.map { c -> c.copy(tailnet = true) }) }.normalizeChains()
-        val p = PushPayload.build("Pixel", sender.copy(settings = sender.settings.copy(tailnet = sender.settings.tailnet.copy(hostname = "pixel"))), "", emptySet(), full = true)
+        val p = PushPayload.build("Pixel", sender.copy(settings = sender.settings.copy(tailnet = sender.settings.tailnet.copy(hostname = "pixel", controlRpc = true))), "", emptySet(), full = true)
         val s = PushMerge.fullSettings(p, mine)
+        // A push never turns on remote control here.
+        assertFalse(s.tailnet.controlRpc)
         assertEquals(mine.sessions, s.sessions)
         assertEquals("tablet", s.tailnet.hostname)
         assertFalse(s.tailnet.acceptInbound)

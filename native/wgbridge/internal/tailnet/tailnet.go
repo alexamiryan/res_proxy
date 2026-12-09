@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -26,7 +27,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"resproxy/wgbridge/internal/control"
 
 	"tailscale.com/envknob"
 	"tailscale.com/ipn"
@@ -131,6 +135,15 @@ type Node struct {
 	cancel    context.CancelFunc
 	wake      chan struct{} // watchBus → poll
 	started   time.Time
+	// controlWanted: the app has the RPC on (SetControlEnabled), whether or not its listener started. Atomic:
+	// inboundHandler runs under tsnet's lock.
+	controlWanted atomic.Bool
+	controlMu     sync.Mutex
+	control       *control.Bridge
+	// The location catalog the app published last; a listener that starts later gets it too (ControlLocations).
+	controlLocations string
+	controlListener  net.Listener
+	controlServer    *http.Server
 
 	mu     sync.Mutex
 	status Status
@@ -279,6 +292,7 @@ func Start(cfg Config) (*Node, error) {
 	n.socks, n.socksPass = ln, hex.EncodeToString(pw[:])
 	s5 := &socks5.Server{Username: SocksUser, Password: n.socksPass, Dialer: n.dialPeer, Logf: func(string, ...any) {}}
 	go s5.Serve(ln)
+	// RPC stays off until explicitly enabled by the app.
 	go n.poll()
 	return n, nil
 }
@@ -304,6 +318,7 @@ func (n *Node) Dial(ctx context.Context, host string, port int) (net.Conn, error
 func (n *Node) Close() {
 	n.closePushes()
 	n.cancel()
+	n.SetControlEnabled(false)
 	if n.socks != nil {
 		n.socks.Close()
 	}
@@ -776,6 +791,10 @@ func (n *Node) inboundHandler(src, dst netip.AddrPort) (func(net.Conn), bool) {
 	if !mine {
 		return nil, true // reject
 	}
+	// While the RPC is on, its port is reserved even if the listener couldn't start; off, 8443 forwards as any port.
+	if dst.Port() == control.Port && n.controlWanted.Load() {
+		return nil, true
+	}
 	target := n.localTarget(int(dst.Port()))
 	if target == "" {
 		return nil, true
@@ -819,4 +838,28 @@ func closeWrite(c net.Conn) {
 	if cw, ok := c.(interface{ CloseWrite() error }); ok {
 		cw.CloseWrite()
 	}
+}
+
+// ControlLocations publishes the active provider's location catalog to the RPC listener, now or when it starts.
+func (n *Node) ControlLocations(catalog string) {
+	if len(catalog) > control.MaxLocationsBytes {
+		return
+	}
+	n.controlMu.Lock()
+	defer n.controlMu.Unlock()
+	n.controlLocations = catalog
+	if n.control != nil {
+		n.control.SetLocations(catalog)
+	}
+}
+
+// ControlExchange is called only by the in-process Android controller.
+func (n *Node) ControlExchange(snapshot, id, result string) string {
+	n.controlMu.Lock()
+	defer n.controlMu.Unlock()
+	if n.control == nil {
+		return ""
+	}
+	n.control.Update(snapshot, id, result)
+	return n.control.Next()
 }

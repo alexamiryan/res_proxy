@@ -113,7 +113,7 @@ mobileproxy.space `MOBILE`; Custom `RESIDENTIAL`.
 | `vpnExit` | string | `wg:<profile id>` or `mullvad:<country \| country-city \| relay hostname>` |
 | `bypassLan` | bool, true | |
 | `sessions` | `{"PROVIDER\|country\|state\|city": {id, createdAt, lifetimeMinutes}}` | sticky session per place; expired one minute early |
-| `tailnet` | `{enabled: false, hostname: "", controlUrl: "", acceptInbound: true, loopbackPorts: [], acceptRoutes: true}` | Android and iOS (Chrome keeps it). `enabled` mirrors the active chain's `tailnet` (see Chains). `hostname` empty = `resproxy-<model>`, `controlUrl` empty = Tailscale, `loopbackPorts` sorted unique 1–65535 (`acceptInbound` and `loopbackPorts` Android only). `acceptRoutes`: use subnet routes other devices advertise (Android and iOS). The auth key and node key are per install and never in a backup |
+| `tailnet` | `{enabled: false, hostname: "", controlUrl: "", acceptInbound: true, loopbackPorts: [], acceptRoutes: true, controlRpc: false}` | Android and iOS (Chrome keeps it). `enabled` mirrors the active chain's `tailnet` (see Chains). `hostname` empty = `resproxy-<model>`, `controlUrl` empty = Tailscale, `loopbackPorts` sorted unique 1–65535 (`acceptInbound` and `loopbackPorts` Android only). `acceptRoutes`: use subnet routes other devices advertise (Android and iOS). `controlRpc`: the control RPC on the tailnet (Android only, off by default; travels in backups, not in pushes, turned off when the phone leaves the tailnet; client pairings and the server key are per install, never in a backup). The auth key and node key are per install and never in a backup |
 | `proxyType` | `RESIDENTIAL` \| `ISP` \| `MOBILE`, `RESIDENTIAL` | which product of `provider` is used |
 | `proxyId` | string | selected `StaticProxy.id` for ISP / mobile; gone or empty = first proxy of that type |
 | `keepIp` | `[ProxyType]`, `["ISP"]` | never change the IP on its own (no auto-rotate, no dead-exit switch); New IP / picking another IP asks twice |
@@ -267,7 +267,7 @@ The same UTF-8 JSON on both transports, at most 1 MiB:
 - **Partial** never disconnects. The settings are saved through the usual reconcile, so a changed active chain is
   rebuilt live.
 - A push never sets these: the provider, location and proxy selection; `activeChain` (except full); `wasConnected`;
-  sessions; `tailnet.hostname`, `enabled`, `acceptInbound`, `loopbackPorts`; the Mullvad device; the tailnet node
+  sessions; `tailnet.hostname`, `enabled`, `acceptInbound`, `loopbackPorts`, `controlRpc`; the Mullvad device; the tailnet node
   state.
 
 ### Tailnet transport (TCP 47332)

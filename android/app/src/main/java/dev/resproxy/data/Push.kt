@@ -133,7 +133,7 @@ object PushMerge {
         var x = p.backup.settings.copy(wasConnected = false, sessionId = "", sessions = cur.sessions)
         x = x.copy(
             chains = x.chains.map { keepingProxyId(it, cur.chains) },
-            tailnet = x.tailnet.copy(hostname = cur.tailnet.hostname, acceptInbound = cur.tailnet.acceptInbound, loopbackPorts = cur.tailnet.loopbackPorts),
+            tailnet = x.tailnet.copy(hostname = cur.tailnet.hostname, acceptInbound = cur.tailnet.acceptInbound, loopbackPorts = cur.tailnet.loopbackPorts, controlRpc = cur.tailnet.controlRpc),
         )
         val i = x.chains.indexOfFirst { it.id == x.activeChain }
         if (i >= 0 && x.chains[i].hop(HopKind.EXIT) == null) {

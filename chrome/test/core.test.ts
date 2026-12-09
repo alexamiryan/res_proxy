@@ -122,9 +122,9 @@ describe('settings', () => {
   })
 
   it('keeps Android\'s tailnet settings with defaults', () => {
-    expect(normSettings({ schema: 3 }).tailnet).toEqual({ enabled: false, hostname: '', controlUrl: '', acceptInbound: true, loopbackPorts: [], acceptRoutes: true })
-    const t = normSettings({ schema: 3, tailnet: { enabled: true, hostname: 'phone', controlUrl: 'https://hs.example', acceptInbound: false, loopbackPorts: [8022, 22, 8022, 0, 'x', 70000], acceptRoutes: false } }).tailnet
-    expect(t).toEqual({ enabled: true, hostname: 'phone', controlUrl: 'https://hs.example', acceptInbound: false, loopbackPorts: [22, 8022], acceptRoutes: false })
+    expect(normSettings({ schema: 3 }).tailnet).toEqual({ enabled: false, hostname: '', controlUrl: '', acceptInbound: true, loopbackPorts: [], acceptRoutes: true, controlRpc: false })
+    const t = normSettings({ schema: 3, tailnet: { enabled: true, hostname: 'phone', controlUrl: 'https://hs.example', acceptInbound: false, loopbackPorts: [8022, 22, 8022, 0, 'x', 70000], acceptRoutes: false, controlRpc: true } }).tailnet
+    expect(t).toEqual({ enabled: true, hostname: 'phone', controlUrl: 'https://hs.example', acceptInbound: false, loopbackPorts: [22, 8022], acceptRoutes: false, controlRpc: true })
   })
 
   it('remembers sticky sessions per provider + location', () => {
