@@ -123,7 +123,7 @@ class ReputationRepository(private val settings: SettingsRepository) {
             Parsers.ipqs(get("https://ipqualityscore.com/api/json/ip/${k.ipqs.trim()}/$ip?strictness=1&allow_public_access_points=true"))
         })
         if (k.scamalyticsUser.isNotBlank() && k.scamalyticsKey.isNotBlank()) add(SourceId.SCAMALYTICS to {
-            val url = "https://api11.scamalytics.com/v3/${k.scamalyticsUser.trim()}/".toHttpUrl().newBuilder()
+            val url = "https://${dev.resproxy.data.scamalyticsApiHost(k.scamalyticsHost)}/v3/${k.scamalyticsUser.trim()}/".toHttpUrl().newBuilder()
                 .addQueryParameter("key", k.scamalyticsKey.trim()).addQueryParameter("ip", ip).build()
             Parsers.scamalytics(get(url.toString()))
         })

@@ -62,6 +62,14 @@ class ReputationTest {
         assertEquals(Verdict.BAD, v(10, abuse = true))
     }
 
+    @Test fun scamalyticsHost() {
+        assertEquals("api12.scamalytics.com", dev.resproxy.data.scamalyticsApiHost(""))
+        assertEquals("api11.scamalytics.com", dev.resproxy.data.scamalyticsApiHost(" API11.scamalytics.com "))
+        assertEquals("api13.scamalytics.com", dev.resproxy.data.scamalyticsApiHost("https://api13.scamalytics.com/v3/me/?key=k&ip=1.2.3.4"))
+        assertEquals("api12.scamalytics.com", dev.resproxy.data.scamalyticsApiHost("evil.com/x.scamalytics.com"))
+        assertEquals("api12.scamalytics.com", dev.resproxy.data.scamalyticsApiHost("api.scamalytics.com.evil.com"))
+    }
+
     @Test fun scamalyticsBothShapes() {
         val v3 = Parsers.scamalytics("""{"scamalytics":{"status":"ok","scamalytics_score":72,"scamalytics_risk":"high"}}""")
         assertEquals("high", v3.riskLabel)

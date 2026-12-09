@@ -3,8 +3,8 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { open, seal, normPayload, WrongPassphraseError, looksLikeBackup } from '../src/core/backup'
 import { buildEndpoint, parseProxyLine, type Profile } from '../src/core/presets'
-import { defaultSettings, emptyAccount, normSettings, restoreSession, withSession, sessionKey, MAX_LIFETIME_MINUTES, reconcile, activeChainOf, warnOnly } from '../src/core/models'
-import { aggregate, interpretDnsbl, Parsers, dnsblName, parseEcho, isDeadExitStatus } from '../src/core/reputation'
+import { defaultSettings, emptyAccount, normSettings, restoreSession, withSession, sessionKey, MAX_LIFETIME_MINUTES, reconcile, activeChainOf, warnOnly, emptyApiKeys } from '../src/core/models'
+import { aggregate, interpretDnsbl, Parsers, dnsblName, parseEcho, isDeadExitStatus, scamalyticsApiHost, sourceRequests } from '../src/core/reputation'
 import { parseWireGuard, parseRelays, pickRelay, relayLabel, wgQuick, parseDevices } from '../src/core/vpn'
 import { buildPac, evalPac, normalizeSite } from '../src/core/pac'
 import { parseGeonode, parseIpRoyal, geonodeAuth, builtInCatalog } from '../src/core/locations'
@@ -169,6 +169,13 @@ describe('reputation', () => {
     expect(Parsers.ipApi(JSON.stringify({ status: 'fail', message: 'quota' }))).toMatchObject({ ok: false, error: 'quota' })
     expect(Parsers.abuseIpDb(JSON.stringify({ data: { abuseConfidenceScore: 0, totalReports: 0, usageType: 'Data Center/Web Hosting/Transit' } }))).toMatchObject({ datacenter: true, score: 0 })
     expect(Parsers.scamalytics(JSON.stringify({ scamalytics: { status: 'ok', scamalytics_score: 12, scamalytics_risk: 'Low' } }))).toMatchObject({ score: 12, riskLabel: 'low' })
+    expect(scamalyticsApiHost('')).toBe('api12.scamalytics.com')
+    expect(scamalyticsApiHost(' API11.scamalytics.com ')).toBe('api11.scamalytics.com')
+    expect(scamalyticsApiHost('https://api13.scamalytics.com/v3/me/?key=k&ip=1.2.3.4')).toBe('api13.scamalytics.com')
+    expect(scamalyticsApiHost('evil.com/x.scamalytics.com')).toBe('api12.scamalytics.com')
+    expect(scamalyticsApiHost('api.scamalytics.com.evil.com')).toBe('api12.scamalytics.com')
+    const keys = { ...emptyApiKeys(), scamalyticsUser: 'me', scamalyticsKey: 'kk', scamalyticsHost: 'api11.scamalytics.com' }
+    expect(sourceRequests('1.2.3.4', keys).find((r) => r.id === 'SCAMALYTICS')!.url).toBe('https://api11.scamalytics.com/v3/me/?key=kk&ip=1.2.3.4')
     expect(Parsers.ipqs(JSON.stringify({ success: true, fraud_score: '90', ASN: 123 }))).toMatchObject({ score: 90, asn: 'AS123' })
   })
 

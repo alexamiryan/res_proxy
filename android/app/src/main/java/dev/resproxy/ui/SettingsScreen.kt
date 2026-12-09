@@ -314,6 +314,10 @@ private fun ReputationSettings(s: AppSettings, update: ((AppSettings) -> AppSett
                 OutlinedTextField(k.scamalyticsUser, { v -> edit { it.copy(scamalyticsUser = v.trim()) } },
                     label = { Text("Scamalytics username") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 KeyField("Scamalytics key", k.scamalyticsKey) { v -> edit { it.copy(scamalyticsKey = v) } }
+                OutlinedTextField(k.scamalyticsHost, { v -> edit { it.copy(scamalyticsHost = v.trim()) } },
+                    label = { Text("Scamalytics API host") }, placeholder = { Text("api12.scamalytics.com") },
+                    supportingText = { Text("From the API URL in your Scamalytics dashboard; pasting the whole URL works.") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
                 Text("Saved automatically. While connected, the IP is re-checked with the new keys.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

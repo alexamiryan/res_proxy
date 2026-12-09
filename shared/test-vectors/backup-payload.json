@@ -83,7 +83,7 @@
     { "provider": "GENERIC", "username": "u", "password": "p:with:colons", "apiToken": "", "apiLogin": "", "apiPassword": "", "apiToken2": "", "proxies": [] }
   ],
   "chain": null,
-  "apiKeys": { "abuseIpDb": "abuse-key", "ipqs": "", "proxycheck": "pc-key", "ipapiIs": "", "scamalyticsUser": "scamuser", "scamalyticsKey": "scamkey" },
+  "apiKeys": { "abuseIpDb": "abuse-key", "ipqs": "", "proxycheck": "pc-key", "ipapiIs": "", "scamalyticsUser": "scamuser", "scamalyticsKey": "scamkey", "scamalyticsHost": "" },
   "vpnProfiles": [
     { "id": "a1b2c3d4", "name": "Proton NL", "config": "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = nl.example.net:51820\n" }
   ],

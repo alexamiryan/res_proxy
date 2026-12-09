@@ -39,7 +39,7 @@ long lines).
   "settings": { …AppSettings… },
   "accounts": [ { "provider": "IPROYAL", "username": "", "password": "", "apiToken": "", "apiLogin": "", "apiPassword": "", "apiToken2": "", "proxies": [] } ],
   "chain": null,
-  "apiKeys": { "abuseIpDb": "", "ipqs": "", "proxycheck": "", "ipapiIs": "", "scamalyticsUser": "", "scamalyticsKey": "" },
+  "apiKeys": { "abuseIpDb": "", "ipqs": "", "proxycheck": "", "ipapiIs": "", "scamalyticsUser": "", "scamalyticsKey": "", "scamalyticsHost": "" },
   "vpnProfiles": [ { "id": "a1b2c3d4", "name": "Proton NL", "config": "<wg-quick .conf text>" } ],
   "mullvadNumber": "1234567890123456",
   "mullvadDevice": null
@@ -286,6 +286,9 @@ keys; AbuseIPDB, IPQualityScore, Scamalytics with keys. Verdict = worst reason, 
 - SUSPICIOUS: datacenter/hosting; AbuseIPDB 1–49; IPQS 75–84; Scamalytics medium; proxycheck risk ≥ 67; VPN flag
   from ≥ 2 sources.
 - Being detected as a proxy is informational only (residential proxies always are).
+- Scamalytics gives every account its own API host (`apiNN.scamalytics.com`, shown with the API URL in its
+  dashboard): `scamalyticsHost` holds it (a pasted URL is reduced to its host). Only `*.scamalytics.com` is used;
+  empty or anything else means `api12.scamalytics.com`. Request: `https://<host>/v3/<user>/?key=<key>&ip=<ip>`.
 - Spamhaus answers 127.0.0.10/11 (PBL) are not a listing; 127.255.255.x means the query was refused (source failed).
 
 ## WireGuard configs

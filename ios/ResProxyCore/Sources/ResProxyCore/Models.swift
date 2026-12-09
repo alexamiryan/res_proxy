@@ -487,11 +487,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
 public struct ApiKeys: Codable, Equatable, Sendable {
     public var abuseIpDb = "", ipqs = "", proxycheck = "", ipapiIs = "", scamalyticsUser = "", scamalyticsKey = ""
+    /// The account's API host from the Scamalytics dashboard (`apiNN.scamalytics.com`); see `Reputation.scamalyticsHost`.
+    public var scamalyticsHost = ""
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
         abuseIpDb = c.v("abuseIpDb", ""); ipqs = c.v("ipqs", ""); proxycheck = c.v("proxycheck", "")
         ipapiIs = c.v("ipapiIs", ""); scamalyticsUser = c.v("scamalyticsUser", ""); scamalyticsKey = c.v("scamalyticsKey", "")
+        scamalyticsHost = c.v("scamalyticsHost", "")
     }
 }
 

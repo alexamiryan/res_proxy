@@ -233,6 +233,18 @@ final class ReputationTests: XCTestCase {
         XCTAssertEqual(reqs.map(\.id), [.IPAPI_IS, .PROXYCHECK, .IP_API])
         XCTAssertEqual(reqs[1].url, "https://proxycheck.io/v2/1.2.3.4?vpn=1&asn=1&risk=1&key=a%2Bb")
     }
+
+    func testScamalyticsHost() {
+        XCTAssertEqual(Reputation.scamalyticsHost(""), "api12.scamalytics.com")
+        XCTAssertEqual(Reputation.scamalyticsHost(" API11.scamalytics.com "), "api11.scamalytics.com")
+        XCTAssertEqual(Reputation.scamalyticsHost("https://api13.scamalytics.com/v3/me/?key=k&ip=1.2.3.4"), "api13.scamalytics.com")
+        XCTAssertEqual(Reputation.scamalyticsHost("evil.com/x.scamalytics.com"), "api12.scamalytics.com")
+        XCTAssertEqual(Reputation.scamalyticsHost("api.scamalytics.com.evil.com"), "api12.scamalytics.com")
+        var k = ApiKeys()
+        k.scamalyticsUser = "me"; k.scamalyticsKey = "kk"; k.scamalyticsHost = "api11.scamalytics.com"
+        let r = Reputation.sourceRequests(ip: "1.2.3.4", keys: k).first { $0.id == .SCAMALYTICS }!
+        XCTAssertEqual(r.url, "https://api11.scamalytics.com/v3/me/?key=kk&ip=1.2.3.4")
+    }
 }
 
 final class VpnTests: XCTestCase {

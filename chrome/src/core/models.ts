@@ -178,6 +178,8 @@ export interface ApiKeys {
   ipapiIs: string
   scamalyticsUser: string
   scamalyticsKey: string
+  /** The account's API host from the Scamalytics dashboard (`apiNN.scamalytics.com`); see scamalyticsApiHost. */
+  scamalyticsHost: string
 }
 
 export interface VpnProfile { id: string; name: string; config: string }
@@ -222,7 +224,7 @@ export function accountReady(a: Account | undefined, type: ProxyType): boolean {
 export const readyTypes = (a: Account | undefined): ProxyType[] => (a ? PROVIDER_INFO[a.provider].types.filter((t) => accountReady(a, t)) : [])
 
 export const emptyApiKeys = (): ApiKeys =>
-  ({ abuseIpDb: '', ipqs: '', proxycheck: '', ipapiIs: '', scamalyticsUser: '', scamalyticsKey: '' })
+  ({ abuseIpDb: '', ipqs: '', proxycheck: '', ipapiIs: '', scamalyticsUser: '', scamalyticsKey: '', scamalyticsHost: '' })
 
 export const defaultConnection = (): ConnectionSettings => ({
   protocol: 'SOCKS5',

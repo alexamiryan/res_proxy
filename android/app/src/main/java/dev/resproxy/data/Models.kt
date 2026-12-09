@@ -204,7 +204,15 @@ data class ApiKeys(
     val ipapiIs: String = "",
     val scamalyticsUser: String = "",
     val scamalyticsKey: String = "",
+    /** The account's API host from the Scamalytics dashboard (`apiNN.scamalytics.com`); see [scamalyticsApiHost]. */
+    val scamalyticsHost: String = "",
 )
+
+/** Scamalytics API host from what the user typed (host or the dashboard's whole URL); only `*.scamalytics.com`. */
+fun scamalyticsApiHost(raw: String): String {
+    val h = raw.trim().lowercase().substringAfter("://").substringBefore('/').substringBefore('?').substringBefore(':')
+    return if (Regex("^[a-z0-9-]+\\.scamalytics\\.com$").matches(h)) h else "api12.scamalytics.com"
+}
 
 @Serializable
 data class AppSettings(

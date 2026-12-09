@@ -82,19 +82,26 @@ func settingBinding<T>(_ model: AppModel, _ kp: WritableKeyPath<AppSettings, T>)
 }
 
 /// Text field that keeps its own text while typing; optional masking with a show/hide toggle.
+/// The title stays above the field, so a filled-in field still says what it is.
 struct SecretField: View {
     let title: String
     @Binding var text: String
     var secure = false
+    var placeholder = "Not set"
     @State private var reveal = false
     var body: some View {
-        HStack {
-            if secure && !reveal { SecureField(title, text: $text) } else { TextField(title, text: $text) }
-            if secure {
-                Button { reveal.toggle() } label: { Image(systemName: reveal ? "eye.slash" : "eye") }
-                    .buttonStyle(.borderless).accessibilityLabel("Show password")
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            HStack {
+                if secure && !reveal { SecureField(placeholder, text: $text) } else { TextField(placeholder, text: $text) }
+                if secure {
+                    Button { reveal.toggle() } label: { Image(systemName: reveal ? "eye.slash" : "eye") }
+                        .buttonStyle(.borderless).accessibilityLabel(reveal ? "Hide \(title)" : "Show \(title)")
+                }
             }
+            .accessibilityLabel(title)
         }
+        .padding(.vertical, 2)
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
     }
@@ -205,14 +212,15 @@ struct ReputationView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section {
-                SecretField(title: "AbuseIPDB", text: $k.abuseIpDb, secure: true)
-                SecretField(title: "IPQualityScore", text: $k.ipqs, secure: true)
-                SecretField(title: "proxycheck.io", text: $k.proxycheck, secure: true)
-                SecretField(title: "ipapi.is", text: $k.ipapiIs, secure: true)
+                SecretField(title: "AbuseIPDB key", text: $k.abuseIpDb, secure: true)
+                SecretField(title: "IPQualityScore key", text: $k.ipqs, secure: true)
+                SecretField(title: "proxycheck.io key", text: $k.proxycheck, secure: true)
+                SecretField(title: "ipapi.is key", text: $k.ipapiIs, secure: true)
                 SecretField(title: "Scamalytics username", text: $k.scamalyticsUser)
                 SecretField(title: "Scamalytics key", text: $k.scamalyticsKey, secure: true)
+                SecretField(title: "Scamalytics API host", text: $k.scamalyticsHost, placeholder: "api12.scamalytics.com")
             } header: { Text("API keys") } footer: {
-                Text("ipapi.is, proxycheck.io, ip-api.com and DNS blacklists work without keys. Keys raise limits and add AbuseIPDB, IPQualityScore and Scamalytics.\n\nSaved automatically. While connected, the IP is re-checked with the new keys.")
+                Text("ipapi.is, proxycheck.io, ip-api.com and DNS blacklists work without keys. Keys raise limits and add AbuseIPDB, IPQualityScore and Scamalytics. The Scamalytics API host is in the API URL on your Scamalytics dashboard (pasting the whole URL works).\n\nSaved automatically. While connected, the IP is re-checked with the new keys.")
             }
         }
         .navigationTitle("IP reputation")

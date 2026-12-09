@@ -666,6 +666,8 @@ function ReputationPage({ keys }: { keys: ApiKeys }) {
         <TextField label="ipapi.is" type="password" value={keys.ipapiIs} onSave={save('ipapiIs')} />
         <TextField label="Scamalytics username" value={keys.scamalyticsUser} onSave={save('scamalyticsUser')} />
         <TextField label="Scamalytics key" type="password" value={keys.scamalyticsKey} onSave={save('scamalyticsKey')} />
+        <TextField label="Scamalytics API host" value={keys.scamalyticsHost} onSave={save('scamalyticsHost')} />
+        <Hint>The host from the API URL in your Scamalytics dashboard (e.g. api12.scamalytics.com); pasting the whole URL works.</Hint>
         <Hint>Saved automatically. While connected, the IP is re-checked with the new keys.</Hint>
       </div>
     </Group>

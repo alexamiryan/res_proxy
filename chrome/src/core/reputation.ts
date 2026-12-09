@@ -298,6 +298,12 @@ export interface SourceRequest {
   parse: (body: string) => SourceResult
 }
 
+/** Scamalytics API host from what the user typed (host or the dashboard's whole URL); only `*.scamalytics.com`. */
+export function scamalyticsApiHost(raw: string): string {
+  const h = raw.trim().toLowerCase().replace(/^.*?:\/\//, '').split(/[/?:]/)[0]
+  return /^[a-z0-9-]+\.scamalytics\.com$/.test(h) ? h : 'api12.scamalytics.com'
+}
+
 export function sourceRequests(ip: string, k: ApiKeys): SourceRequest[] {
   const q = (base: string, params: Record<string, string>) => {
     const u = new URL(base)
@@ -330,7 +336,7 @@ export function sourceRequests(ip: string, k: ApiKeys): SourceRequest[] {
   }
   if (k.scamalyticsUser.trim() && k.scamalyticsKey.trim()) {
     list.push({
-      id: 'SCAMALYTICS', url: q(`https://api11.scamalytics.com/v3/${encodeURIComponent(k.scamalyticsUser.trim())}/`, { key: k.scamalyticsKey.trim(), ip }),
+      id: 'SCAMALYTICS', url: q(`https://${scamalyticsApiHost(k.scamalyticsHost)}/v3/${encodeURIComponent(k.scamalyticsUser.trim())}/`, { key: k.scamalyticsKey.trim(), ip }),
       parse: Parsers.scamalytics,
     })
   }

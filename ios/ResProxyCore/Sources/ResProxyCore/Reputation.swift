@@ -339,6 +339,16 @@ public enum Reputation {
         s.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.!~*'()")) ?? s
     }
 
+    /// Scamalytics API host from what the user typed (host or the dashboard's whole URL); only `*.scamalytics.com`.
+    public static func scamalyticsHost(_ raw: String) -> String {
+        var h = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let r = h.range(of: "://") { h = String(h[r.upperBound...]) }
+        h = String(h.split(separator: "/", omittingEmptySubsequences: false)[0])
+        h = String(h.split(separator: "?", omittingEmptySubsequences: false)[0])
+        h = String(h.split(separator: ":", omittingEmptySubsequences: false)[0])
+        return h.range(of: #"^[a-z0-9-]+\.scamalytics\.com$"#, options: .regularExpression) != nil ? h : "api12.scamalytics.com"
+    }
+
     public static func sourceRequests(ip: String, keys k: ApiKeys) -> [SourceRequest] {
         func t(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
         var list: [SourceRequest] = [
@@ -358,7 +368,7 @@ public enum Reputation {
                                       parse: Parsers.ipqs))
         }
         if !t(k.scamalyticsUser).isEmpty && !t(k.scamalyticsKey).isEmpty {
-            list.append(SourceRequest(id: .SCAMALYTICS, url: q("https://api11.scamalytics.com/v3/\(pathEnc(t(k.scamalyticsUser)))/", [("key", t(k.scamalyticsKey)), ("ip", ip)]),
+            list.append(SourceRequest(id: .SCAMALYTICS, url: q("https://\(scamalyticsHost(k.scamalyticsHost))/v3/\(pathEnc(t(k.scamalyticsUser)))/", [("key", t(k.scamalyticsKey)), ("ip", ip)]),
                                       parse: Parsers.scamalytics))
         }
         return list
