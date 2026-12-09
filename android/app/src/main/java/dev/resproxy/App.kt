@@ -120,10 +120,9 @@ class AppContainer(context: Context) {
     suspend fun applyPush(p: dev.resproxy.data.PushPayload) = appScope.async {
         val parts = p.partSet
         if (p.full) {
-            val before = settings.current().tailnet
+            val kept = dev.resproxy.data.PushMerge.fullSettings(p, settings.current())
             dev.resproxy.vpn.TunnelController.disconnect(appContext)
-            importBackup(p.backup.copy(mullvadDevice = null))
-            settings.update { it.copy(tailnet = it.tailnet.copy(hostname = before.hostname, enabled = before.enabled)).reconcile(it) }
+            importBackup(p.backup.copy(settings = kept, mullvadDevice = null))
             if (p.tailnetAuthKey.isNotEmpty()) tailnetSecrets.setAuthKey(p.tailnetAuthKey)
             return@async
         }

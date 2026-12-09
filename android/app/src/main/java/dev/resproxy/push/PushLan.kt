@@ -91,7 +91,14 @@ class PushLanServer(
     private val onCode: (LanIncoming?) -> Unit,
     /** A payload arrived and was decrypted: queue it for the user. */
     private val onPush: (from: String, payload: PushPayload) -> Unit,
+    /** Too many sessions got this side's key without delivering anything: the window should close. */
+    private val onTooMany: () -> Unit = {},
 ) {
+    /**
+     * Sessions that got our key but delivered no valid payload, this window. Each is one guess at a 6-digit code for
+     * someone relaying between the sender and us: after [MAX_FAILED] the listener stops (shared/FORMAT.md).
+     */
+    @Volatile private var failed = 0
     private var server: ServerSocket? = null
     private var job: Job? = null
     @Volatile private var session: Socket? = null
@@ -103,6 +110,7 @@ class PushLanServer(
         val s = runCatching { ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(Frames.PORT)) } }
             .getOrElse { ServerSocket(0) }
         server = s
+        failed = 0
         job = scope.launch(Dispatchers.IO) {
             while (true) {
                 val c = runCatching { s.accept() }.getOrNull() ?: break
@@ -146,6 +154,8 @@ class PushLanServer(
             val commit = Frames.expect(Frames.read(input), "commit")
             val from = with(Frames) { commit.str("name") }.take(64).ifEmpty { addr }
             val keys = PushKeys()
+            // From here the sender has a guess at the code: count it until a valid payload arrives.
+            failed++
             Frames.write(out, buildJsonObject { put("t", "key"); put("k", PushKeys.b64(keys.public)) })
             val sPub = PushKeys.unb64(with(Frames) { Frames.expect(Frames.read(input), "key").str("k") })
             if (sPub.size != 32 || !MessageDigest.isEqual(PushKeys.commit(sPub), PushKeys.unb64(with(Frames) { commit.str("c") }))) {
@@ -161,12 +171,22 @@ class PushLanServer(
             }.getOrElse { Frames.write(out, err("Couldn't decrypt it")); return }
             val payload = runCatching { PushPayload.decode(plain.decodeToString()) }
                 .getOrElse { Frames.write(out, err("Not a ResProxy config")); return }
+            failed--
             Frames.write(out, buildJsonObject { put("t", "ok") })
             DiagLog.log("push: received from $from on the LAN")
             onPush(payload.from.ifEmpty { from }, payload)
         } catch (e: Exception) {
             DiagLog.log("push: LAN session from $addr ended: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            if (failed >= MAX_FAILED) {
+                DiagLog.log("push: $failed LAN sessions ended without a config; no longer accepting")
+                onTooMany()
+            }
         }
+    }
+
+    companion object {
+        const val MAX_FAILED = 5
     }
 }
 

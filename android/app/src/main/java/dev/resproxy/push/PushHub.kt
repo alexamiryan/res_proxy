@@ -53,7 +53,17 @@ class PushHub(private val context: Context, private val scope: CoroutineScope, p
     val lanCode: StateFlow<LanIncoming?> = _lanCode.asStateFlow()
 
     val nsd = PushNsd(context)
-    private val server = PushLanServer(scope, ::deviceName, { _lanCode.value = it }) { from, p -> received(from, "LAN", null, p) }
+    private val _notice = MutableStateFlow<String?>(null)
+    /** Why the window closed early (shown under the switch). */
+    val notice: StateFlow<String?> = _notice.asStateFlow()
+
+    private val server = PushLanServer(scope, ::deviceName, { _lanCode.value = it }, { from, p -> received(from, "LAN", null, p) }) {
+        scope.launch {
+            close()
+            _notice.value = "Turned off: several devices on this network started a push and stopped before sending. " +
+                "Turn it on again when you push."
+        }
+    }
     private var timer: Job? = null
     private var seq = 0L
 
@@ -73,6 +83,7 @@ class PushHub(private val context: Context, private val scope: CoroutineScope, p
         val end = System.currentTimeMillis() + minutes * 60_000L
         runCatching { file.writeText(end.toString()) }
         _until.value = end
+        _notice.value = null
         DiagLog.log("push: accepting configs for $minutes min")
         startWindow()
     }

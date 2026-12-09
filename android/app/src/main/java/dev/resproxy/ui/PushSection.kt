@@ -56,10 +56,12 @@ import java.util.Date
 fun AcceptConfigsRow() {
     val c = LocalContext.current.container
     val until by c.push.until.collectAsState()
+    val notice by c.push.notice.collectAsState()
     val on = until > 0
     SwitchRow(
         "Accept configs",
-        if (on) "On until ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(until))} as “${c.push.deviceName()}”. " +
+        if (!on && notice != null) notice
+        else if (on) "On until ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(until))} as “${c.push.deviceName()}”. " +
             "Push from the other device now; you'll see what it sends before anything changes."
         else "Lets another ResProxy on this Wi-Fi or your tailnet push its setup here. Turns itself off after 10 minutes.",
         on,

@@ -103,6 +103,9 @@ public struct PushState: Equatable, Sendable {
 }
 
 public enum Push {
+    /// LAN sessions that got the receiver's key but delivered nothing, per window, before it closes.
+    public static let maxFailedSessions = 5
+
     public static let maxBytes = 1 << 20
     /// The tailnet listener's port, and the LAN listener's when it is free.
     public static let port: UInt16 = 47332
@@ -464,6 +467,9 @@ public final class PushReceiverSession {
     /// The sender's device name from its commit (not trusted: only for the code dialog).
     public private(set) var senderName = ""
     public private(set) var code: String?
+    /// This side's key went out: from here the sender holds one guess at the code (shared/FORMAT.md: the receiver
+    /// stops after `Push.maxFailedSessions` such sessions without a payload).
+    public var revealedKey: Bool { !rPub.isEmpty }
 
     public init(name: String, platform: String, privateKey: Curve25519.KeyAgreement.PrivateKey = .init()) {
         self.name = name; self.platform = platform; priv = privateKey

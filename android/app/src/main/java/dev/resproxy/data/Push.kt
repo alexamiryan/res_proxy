@@ -109,17 +109,37 @@ object PushMerge {
         if (PushPart.CHAINS in parts) {
             val used = p.chains.flatMap { it.dns.servers }.toSet()
             val servers = p.dnsServers.filter { it.id in used }
-            // A proxy hop keeps this device's own ISP / mobile pick when the chain was here with the same product.
-            val chains = p.chains.map { c ->
-                val mine = s.chains.firstOrNull { it.id == c.id }?.hop(HopKind.PROXY)
-                c.copy(hops = c.hops.map { h ->
-                    if (h.hopKind == HopKind.PROXY && mine != null && mine.provider == h.provider && mine.proxyType == h.proxyType) h.copy(proxyId = mine.proxyId) else h
-                })
-            }
+            val chains = p.chains.map { c -> keepingProxyId(c, s.chains) }
             s = s.copy(chains = upsert(s.chains, chains) { it.id }, dnsServers = upsert(s.dnsServers, servers) { it.id }, badIpAction = p.badIpAction)
         }
         if (PushPart.RULES in parts) s = s.copy(rules = p.rules)
         return s.reconcile(cur)
+    }
+
+    /** A proxy hop keeps this device's own ISP / mobile pick when the chain was here with the same product. */
+    private fun keepingProxyId(c: Chain, mine: List<Chain>): Chain {
+        val m = mine.firstOrNull { it.id == c.id }?.hop(HopKind.PROXY) ?: return c
+        return c.copy(hops = c.hops.map { h ->
+            if (h.hopKind == HopKind.PROXY && m.provider == h.provider && m.proxyType == h.proxyType) h.copy(proxyId = m.proxyId) else h
+        })
+    }
+
+    /**
+     * A full push's settings (then imported like a backup): the sender's, except what stays this device's own: its
+     * sessions, its ISP / mobile pick in each chain it had, its tailnet name and inbound options, and whether the
+     * tailnet is on (in the pushed active chain, unless that one needs it for an exit node). Same rule as iOS.
+     */
+    fun fullSettings(p: PushPayload, cur: AppSettings): AppSettings {
+        var x = p.backup.settings.copy(wasConnected = false, sessionId = "", sessions = cur.sessions)
+        x = x.copy(
+            chains = x.chains.map { keepingProxyId(it, cur.chains) },
+            tailnet = x.tailnet.copy(hostname = cur.tailnet.hostname, acceptInbound = cur.tailnet.acceptInbound, loopbackPorts = cur.tailnet.loopbackPorts),
+        )
+        val i = x.chains.indexOfFirst { it.id == x.activeChain }
+        if (i >= 0 && x.chains[i].hop(HopKind.EXIT) == null) {
+            x = x.copy(chains = x.chains.toMutableList().also { it[i] = it[i].copy(tailnet = cur.tailnet.enabled) })
+        }
+        return x.normalizeChains()
     }
 
     /** One line per part for the preview, from what the push carries. */

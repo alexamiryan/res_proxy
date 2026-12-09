@@ -115,6 +115,10 @@ final class LanPushReceiver {
     var onEnded: ((String?) -> Void)?
     /// The listener failed (e.g. Local Network access off).
     var onError: ((String?) -> Void)?
+    /// Too many sessions got our key without delivering anything (someone guessing the code): close the window.
+    var onTooMany: (() -> Void)?
+    /// Such sessions since `start`.
+    private var failed = 0
 
     private var listener: NWListener?
     private var current: LineConnection?
@@ -127,6 +131,7 @@ final class LanPushReceiver {
     func start(name: String) {
         guard listener == nil else { return }
         self.name = name
+        failed = 0
         listen(port: NWEndpoint.Port(rawValue: Push.port)!)
     }
 
@@ -200,6 +205,7 @@ final class LanPushReceiver {
     private func run(_ c: LineConnection, _ s: PushReceiverSession) async {
         var step = s.start()
         var why: String?
+        var delivered = false
         do {
             while true {
                 try await c.send(step.send)
@@ -209,6 +215,7 @@ final class LanPushReceiver {
                 step = s.handle(f)
                 if let p = step.payload {
                     try? await c.send(step.send)
+                    delivered = true
                     onPayload?(p, s.senderName)
                     break
                 }
@@ -218,6 +225,10 @@ final class LanPushReceiver {
             why = error.localizedDescription
         }
         await c.close()
+        if s.revealedKey && !delivered {
+            failed += 1
+            if failed >= Push.maxFailedSessions { onTooMany?() }
+        }
         guard current === c else { return } // cancelled by the user
         current = nil
         session = nil

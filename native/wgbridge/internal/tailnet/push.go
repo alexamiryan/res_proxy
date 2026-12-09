@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -258,7 +259,13 @@ func (n *Node) FindPushTargets(ctx context.Context) []PushTarget {
 func (n *Node) probePush(ctx context.Context, ip string) (PushHello, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	c, err := n.Dial(ctx, ip, PushPort)
+	// Not through Dial: most devices aren't accepting, and those refused dials must not count as the node's dial
+	// failures (the apps restart a node whose dials keep failing). Peers' tailnet IPs only.
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || !InTailnetRange(addr) {
+		return PushHello{}, errors.New("not a tailnet address")
+	}
+	c, err := n.srv.Dial(ctx, "tcp", netip.AddrPortFrom(addr, PushPort).String())
 	if err != nil {
 		return PushHello{}, err
 	}

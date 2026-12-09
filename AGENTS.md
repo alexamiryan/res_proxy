@@ -129,7 +129,12 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   the background); tailnet pushes wait in the node until the app takes them (`TunnelCommand.takePushes`, the tunnel
   posts one notification; `Notify.acceptChanged` re-applies the window); `RP_SCREEN=push`, `RP_PUSH=1` (demo preview).
   A full push keeps the receiver's tailnet on / off in the pushed active chain (unless it has an exit node). The
-  tailnet auth key travels only in a push with the Tailnet part (never in a backup). Not device-tested yet; LAN can't reach other Android users of the same phone (Android 17), the tailnet can.
+  tailnet auth key travels only in a push with the Tailnet part (never in a backup). LAN stops a window after 5
+  sessions that got the receiver's key without a payload (`PushLanServer.MAX_FAILED`, `Push.maxFailedSessions`).
+  Discovery probes dial with `srv.Dial` directly, so refused probes don't count as node dial failures (the watchdog).
+  Tested: Go two-node, Android LAN receive on the emulator and iOS LAN receive in the simulator against an independent
+  sender, unit tests. Not yet on devices: Android ↔ iOS sessions, Bonjour on real Wi-Fi, tailnet push end to end. LAN
+  can't reach other Android users of the same phone (Android 17); whether the tailnet does between them is untested.
 - Rule runners (both): `stop` / `stopNow` bump a generation; an `apply` that was suspended across a teardown stops
   (and undoes what it just built) instead of leaving rule chains running. Android's rebuild key is made of the
   unresolved hops (round-robin proxy DNS mustn't rebuild them). Both set the exit-node pref to the plan's exit node

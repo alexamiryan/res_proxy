@@ -345,4 +345,13 @@ final class PushTests: XCTestCase {
         XCTAssertEqual(Push.summary(.RULES, b, tailnetAuthKey: k), "2 rules")
         XCTAssertEqual(Push.summary(.TAILNET, b, tailnetAuthKey: k), "Auth key · https://hs.example · no subnet routes")
     }
+
+    func testReceiverCountsAGuessOnceItsKeyIsOut() {
+        let r = PushReceiverSession(name: "iPhone", platform: "ios")
+        _ = r.start()
+        XCTAssertFalse(r.revealedKey)
+        _ = r.handle(.commit(c: PushCrypto.commit(Data(repeating: 1, count: 32)), name: "Guesser"))
+        XCTAssertTrue(r.revealedKey)
+        XCTAssertEqual(Push.maxFailedSessions, 5)
+    }
 }

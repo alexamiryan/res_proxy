@@ -133,6 +133,25 @@ class PushTest {
     }
 
     @Test
+    fun fullKeepsWhatIsThisDevicesOwn() {
+        val mine = receiver.copy(
+            sessions = mapOf("k" to SavedSession("mine", 1, 10)),
+            tailnet = receiver.tailnet.copy(hostname = "tablet", acceptInbound = false, loopbackPorts = setOf(22)),
+        ).let { it.copy(chains = it.chains.map { c -> c.copy(tailnet = true) }) }.normalizeChains()
+        val p = PushPayload.build("Pixel", sender.copy(settings = sender.settings.copy(tailnet = sender.settings.tailnet.copy(hostname = "pixel"))), "", emptySet(), full = true)
+        val s = PushMerge.fullSettings(p, mine)
+        assertEquals(mine.sessions, s.sessions)
+        assertEquals("tablet", s.tailnet.hostname)
+        assertFalse(s.tailnet.acceptInbound)
+        assertEquals(setOf(22), s.tailnet.loopbackPorts)
+        // The sender's chains and active chain, with this device's ISP pick and its tailnet switch.
+        assertEquals(listOf("main", "new"), s.chains.map { it.id })
+        assertEquals("receiverPick", s.chains[0].hop(dev.resproxy.data.HopKind.PROXY)!!.proxyId)
+        assertTrue(s.tailnet.enabled)
+        assertFalse(s.killSwitch)
+    }
+
+    @Test
     fun storesMerge() {
         val accts = PushMerge.accounts(listOf(Account(Provider.IPROYAL, "old"), Account(Provider.GEONODE, "g")), listOf(Account(Provider.IPROYAL, "u"), Account(Provider.MOBILEPROXY, "m")))
         assertEquals(listOf("u", "g", "m"), accts.map { it.username })
@@ -155,7 +174,7 @@ class PushLanTest {
         val got = java.util.concurrent.CopyOnWriteArrayList<PushPayload>()
         val codes = java.util.concurrent.LinkedBlockingQueue<String>()
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
-        val server = dev.resproxy.push.PushLanServer(scope, { "Tablet" }, { it?.let { l -> codes.add(l.code) } }) { _, p -> got.add(p) }
+        val server = dev.resproxy.push.PushLanServer(scope, { "Tablet" }, { it?.let { l -> codes.add(l.code) } }, { _, p -> got.add(p) })
         val port = server.start()
         try {
             val client = dev.resproxy.push.PushLanClient.open(java.net.InetAddress.getLoopbackAddress(), port, "Phone")
@@ -179,6 +198,25 @@ class PushLanTest {
         val (err, got) = runPush { it }
         assertEquals(null, err)
         assertEquals("k", got.single().backup.apiKeys.scamalyticsKey)
+    }
+
+    @Test
+    fun stopsAfterTooManyGuesses() = kotlinx.coroutines.runBlocking {
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
+        val tooMany = java.util.concurrent.CountDownLatch(1)
+        val server = dev.resproxy.push.PushLanServer(scope, { "Tablet" }, {}, { _, _ -> }) { tooMany.countDown() }
+        val port = server.start()
+        try {
+            repeat(dev.resproxy.push.PushLanServer.MAX_FAILED) {
+                val client = dev.resproxy.push.PushLanClient.open(java.net.InetAddress.getLoopbackAddress(), port, "Guesser")
+                client.cancel()
+                Thread.sleep(100)
+            }
+            assertTrue(tooMany.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        } finally {
+            server.stop()
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
     }
 
     @Test

@@ -17,6 +17,10 @@ func TestPushWindow(t *testing.T) {
 	if got := a.FindPushTargets(ctx); len(got) != 0 {
 		t.Fatalf("targets with the window closed: %+v", got)
 	}
+	// Probing devices that aren't accepting isn't a dial failure of the node (the watchdog would restart it).
+	if f := a.Status().DialFails; f != 0 {
+		t.Fatalf("probes counted as %d dial failures", f)
+	}
 	if err := a.SendPush(ctx, "tablet", payload); err == nil {
 		t.Fatal("pushed with the window closed")
 	}

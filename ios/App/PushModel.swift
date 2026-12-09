@@ -78,6 +78,11 @@ extension AppModel {
             if let why { self.pushNote = "Nothing received: \(why)" }
         }
         lanReceiver.onError = { [weak self] e in self?.lanError = e }
+        lanReceiver.onTooMany = { [weak self] in
+            guard let self else { return }
+            self.setAccepting(false)
+            self.pushNote = "Turned off: several devices on this network started a push and stopped before sending. Turn it on again when you push."
+        }
         scheduleAcceptEnd()
         updateLanReceiver()
     }

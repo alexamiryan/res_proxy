@@ -298,7 +298,9 @@ The tailnet already encrypts and authenticates, so there is no extra crypto here
 - **Code.** The user types the 6-digit code shown on the receiver into the sender. The sender sends nothing secret
   until the code matches.
 - **Commit first.** The sender commits to its key before the receiver reveals its own, so a man in the middle gets
-  one guess at the code.
+  one guess at the code per session.
+- **Guess limit.** A session counts as a failed guess once the receiver has sent its key and no valid payload arrives.
+  After 5 such sessions in one window the receiver closes the window and tells the user why.
 - **Frames.** One JSON object per line, in this order:
 
 1. R → `{"t":"hello","v":1,"name":"…","platform":"…"}`
