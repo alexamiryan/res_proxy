@@ -138,6 +138,8 @@ class TailnetController(
         if (job?.isActive == true) return
         job = scope.launch {
             launch { pollStatus() }
+            // The config-push window (Backup & transfer → Accept configs): the node's listener follows it.
+            launch { push.until.collect { applyPushWindow() } }
             // Debounced: text fields save as you type, and every change of the spec restarts the node.
             combine(settings.settings, secrets.current) { s, k -> Spec(s.tailnet, k.authKey) }
                 .distinctUntilChanged()
@@ -216,6 +218,7 @@ class TailnetController(
             DiagLog.log("tailnet: started as $host (" + (spec.s.controlUrl.trim().ifEmpty { "Tailscale" }) + ")")
             // The pref lives in the node's state: a node that ran with an exit node before keeps it unless told otherwise.
             Tailnet.setExitNode(desiredExit)?.let { DiagLog.log("tailnet: exit node ${desiredExit.ifEmpty { "none" }}: $it") }
+            applyPushWindowLocked()
             _ui.update { it.copy(running = true, error = null) }
         }
     }
@@ -242,6 +245,16 @@ class TailnetController(
             delay(500)
         }
         return false
+    }
+
+    private val push get() = (context.applicationContext as App).container.push
+
+    private suspend fun applyPushWindow() = lock.withLock { applyPushWindowLocked() }
+
+    private fun applyPushWindowLocked() {
+        if (!Tailnet.running) return
+        val until = push.until.value
+        Tailnet.acceptPushes(until, push.deviceName())?.let { DiagLog.log("tailnet: push window: $it") }
     }
 
     /** Exit nodes this node can use (throws with the reason). */
@@ -322,6 +335,7 @@ class TailnetController(
             val st = if (Tailnet.running) runCatching { Tailnet.status() }.getOrNull() else null
             if (st != null) _ui.update { it.copy(status = st, running = true) }
             if (st != null && st.inbox > 0) Tailnet.takeShares().forEach(::received)
+            if (st != null && st.pushes > 0) push.takeTailnet()
             if (st != null && st.running) {
                 markJoined(st.dnsName.substringBefore('.').ifEmpty { st.ips.firstOrNull() ?: "this phone" })
                 if (enabled && acceptRoutes) setRoutes(st.routes)

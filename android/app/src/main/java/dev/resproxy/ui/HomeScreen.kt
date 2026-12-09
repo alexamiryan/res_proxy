@@ -296,6 +296,10 @@ private fun WelcomeCard(onAccount: (Provider) -> Unit) {
             HorizontalDivider()
             Text("Or import a backup from another profile or phone:", style = MaterialTheme.typography.bodyMedium)
             BackupSection(importOnly = true)
+            HorizontalDivider()
+            Text("Or push the setup from another ResProxy on this Wi-Fi (there: Settings → Backup & transfer → Push to other devices):",
+                style = MaterialTheme.typography.bodyMedium)
+            AcceptConfigsRow()
         }
     }
 }

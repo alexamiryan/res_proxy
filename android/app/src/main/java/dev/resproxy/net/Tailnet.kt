@@ -58,6 +58,9 @@ data class TailnetStatus(
     val exitReady: Boolean = false,
     /** Chains the user's other devices sent, waiting for [Tailnet.takeShares]. */
     val inbox: Int = 0,
+    /** Configs other devices pushed, waiting for [Tailnet.takePushes]; the push listener is open. */
+    val pushes: Int = 0,
+    val acceptingPushes: Boolean = false,
     /** The tailnet's DNS settings (admin console): global nameservers and split-DNS domains (DNS "Tailnet"). */
     val dnsServers: List<String> = emptyList(),
     val dnsDomains: List<String> = emptyList(),
@@ -67,6 +70,14 @@ data class TailnetStatus(
 }
 
 /** A chain another of the user's devices sent (a resproxy://chain link; may hold a VPN key: never log [text]). */
+/** A config another device pushed ([data] = the payload JSON, with secrets). */
+@Serializable
+data class TailnetPush(val from: String = "", val own: Boolean = false, val data: String = "", val at: Long = 0)
+
+/** A device with its push window open. */
+@Serializable
+data class TailnetPushTarget(val addr: String = "", val device: String = "", val name: String = "", val platform: String = "", val os: String = "")
+
 @Serializable
 data class TailnetShare(val from: String = "", val text: String = "", val at: Long = 0)
 
@@ -207,6 +218,30 @@ object Tailnet : TailnetRoute {
         return nativeSendShare(peer, text).ifEmpty { null }
     }
 
+    /** Opens the config-push window until [untilMs] (0 = closes it); the node closes it itself then. Null = done. */
+    fun acceptPushes(untilMs: Long, name: String): String? {
+        if (!available || !running) return "The tailnet isn't running"
+        return nativeAcceptPushes(untilMs, name, "android").ifEmpty { null }
+    }
+
+    /** Configs other devices pushed since the last call (hold secrets: never log [TailnetPush.data]). */
+    fun takePushes(): List<TailnetPush> {
+        if (!available || !running) return emptyList()
+        return runCatching { json.decodeFromString(ListSerializer(TailnetPush.serializer()), nativeTakePushes()) }.getOrDefault(emptyList())
+    }
+
+    /** Devices of the tailnet whose push window is open (takes a few seconds). */
+    fun pushTargets(): List<TailnetPushTarget> {
+        if (!available || !running) return emptyList()
+        return runCatching { json.decodeFromString(ListSerializer(TailnetPushTarget.serializer()), nativePushTargets()) }.getOrDefault(emptyList())
+    }
+
+    /** Pushes a config payload to a device; null = delivered, else why not. */
+    fun sendPush(peer: String, data: String): String? {
+        if (!available || !running) return "The tailnet isn't running"
+        return nativeSendPush(peer, data).ifEmpty { null }
+    }
+
     /** Chains other devices sent since the last call. */
     fun takeShares(): List<TailnetShare> {
         if (!available || !running) return emptyList()
@@ -331,4 +366,8 @@ object Tailnet : TailnetRoute {
     @JvmStatic private external fun nativePingExit(): Int
     @JvmStatic private external fun nativeSendShare(peer: String, text: String): String
     @JvmStatic private external fun nativeTakeShares(): String
+    @JvmStatic private external fun nativeAcceptPushes(until: Long, name: String, platform: String): String
+    @JvmStatic private external fun nativeTakePushes(): String
+    @JvmStatic private external fun nativePushTargets(): String
+    @JvmStatic private external fun nativeSendPush(peer: String, data: String): String
 }

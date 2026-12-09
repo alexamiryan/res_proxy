@@ -312,3 +312,67 @@ func Java_dev_resproxy_net_Tailnet_nativeTakeShares(env *C.JNIEnv, cls C.jclass)
 	b, _ := json.Marshal(n.TakeShares())
 	return jStr(env, string(b))
 }
+
+// Config push (shared/FORMAT.md → Config push). The payload holds secrets: never log it.
+
+// nativeAcceptPushes opens the push window until the given unix ms (0 = close); returns "" or the error.
+//
+//export Java_dev_resproxy_net_Tailnet_nativeAcceptPushes
+func Java_dev_resproxy_net_Tailnet_nativeAcceptPushes(env *C.JNIEnv, cls C.jclass, until C.jlong, name, platform C.jstring) C.jstring {
+	n := node()
+	if n == nil {
+		return jStr(env, "The tailnet isn't running")
+	}
+	var t time.Time
+	if until > 0 {
+		t = time.UnixMilli(int64(until))
+	}
+	if err := n.AcceptPushes(t, goStr(env, name), goStr(env, platform)); err != nil {
+		return jStr(env, err.Error())
+	}
+	return jStr(env, "")
+}
+
+// nativeTakePushes returns the configs other devices pushed (JSON list of {from, own, data, at}) and forgets them.
+//
+//export Java_dev_resproxy_net_Tailnet_nativeTakePushes
+func Java_dev_resproxy_net_Tailnet_nativeTakePushes(env *C.JNIEnv, cls C.jclass) C.jstring {
+	n := node()
+	if n == nil {
+		return jStr(env, "[]")
+	}
+	b, _ := json.Marshal(n.TakePushes())
+	return jStr(env, string(b))
+}
+
+// nativePushTargets probes the tailnet for devices with an open push window (JSON list of PushTarget).
+//
+//export Java_dev_resproxy_net_Tailnet_nativePushTargets
+func Java_dev_resproxy_net_Tailnet_nativePushTargets(env *C.JNIEnv, cls C.jclass) C.jstring {
+	n := node()
+	if n == nil {
+		return jStr(env, "[]")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	t := n.FindPushTargets(ctx)
+	if t == nil {
+		t = []tailnet.PushTarget{}
+	}
+	b, _ := json.Marshal(t)
+	return jStr(env, string(b))
+}
+
+// nativeSendPush sends a config payload to a device; returns "" or the error.
+//
+//export Java_dev_resproxy_net_Tailnet_nativeSendPush
+func Java_dev_resproxy_net_Tailnet_nativeSendPush(env *C.JNIEnv, cls C.jclass, peer, data C.jstring) C.jstring {
+	n := node()
+	if n == nil {
+		return jStr(env, "The tailnet isn't running")
+	}
+	if err := n.SendPush(context.Background(), goStr(env, peer), goStr(env, data)); err != nil {
+		return jStr(env, err.Error())
+	}
+	return jStr(env, "")
+}

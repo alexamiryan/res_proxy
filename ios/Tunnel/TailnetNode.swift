@@ -7,6 +7,7 @@
 import Foundation
 import ResProxyCore
 import UIKit
+import UserNotifications
 
 @MainActor
 final class TailnetNode {
@@ -111,6 +112,8 @@ final class TailnetNode {
                 fastSince = Date()
                 nodeStartedAt = Date(); netmapSeen = false
                 log.info("tailnet: started as \(next.hostname) (\(next.controlUrl.isEmpty ? "Tailscale" : next.controlUrl))")
+                acceptSent = nil
+                await applyAcceptLocked()
                 settleTask?.cancel()
                 settleTask = Task { [weak self] in
                     try? await Task.sleep(nanoseconds: 60_000_000_000)
@@ -145,6 +148,7 @@ final class TailnetNode {
         }
         info.running = false
         exitSet = nil
+        acceptSent = nil
     }
 
     /// Removes this device from the tailnet (the coordination server hears it while the node runs), turns the tailnet
@@ -237,6 +241,7 @@ final class TailnetNode {
             log.info("tailnet: \(st.state), \(st.peers.filter(\.online).count)/\(st.peers.count) devices online, connections out \(st.outboundConns)")
         }
         watchDials(st)
+        notifyPushes(st)
         if st != before { publish() }
         // DNS of the tailnet-only tunnel follows the suffix, device names and the tailnet's nameservers (light tunnel).
         if before?.running != st.running || Tailnet.matchDomains(before) != Tailnet.matchDomains(st) || before?.routes != st.routes
@@ -286,6 +291,79 @@ final class TailnetNode {
     }
 
     private func publish() { store.saveTailnet(info) }
+
+    // MARK: config push (shared/FORMAT.md → Config push). Payloads hold secrets: never log or store them.
+
+    /// The accept window last sent to the node (unix ms, 0 = closed); nil = not sent since the node started.
+    private var acceptSent: Int64?
+    private var pushesNotified = 0
+
+    /// The app opened or closed "Accept configs" (`Notify.acceptChanged`).
+    func acceptChanged() {
+        Task { await lock.run { await applyAcceptLocked() } }
+    }
+
+    /// Opens or closes the node's push listener to match the App Group's window (after every node start too).
+    private func applyAcceptLocked() async {
+        guard info.running else { return }
+        let until = store.acceptUntil() ?? 0
+        guard until != acceptSent else { return }
+        do {
+            _ = try await Bridge.call("tailnetAcceptPushes", ["until": until, "name": Self.deviceName(store), "platform": "ios"])
+            acceptSent = until
+            log.info(until > 0 ? "tailnet: accepting configs for \((until - nowMs()) / 1000) s" : "tailnet: not accepting configs")
+        } catch {
+            log.warning("tailnet: accept configs: \(error.localizedDescription)")
+        }
+    }
+
+    static func deviceName(_ store: SharedStore) -> String { store.pushDeviceName(fallback: UIDevice.current.name) }
+
+    /// A push arrived: tell the user once (the app takes it when it opens).
+    private func notifyPushes(_ st: TailnetStatus) {
+        defer { pushesNotified = st.pushes }
+        guard st.pushes > pushesNotified else { return }
+        log.info("tailnet: a config push arrived (\(st.pushes) waiting)")
+        let c = UNMutableNotificationContent()
+        c.title = "Settings received"
+        c.body = "Another device sent its ResProxy settings. Open ResProxy to look at them and apply."
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "config-push", content: c, trigger: nil))
+    }
+
+    func takePushes() async -> [TailnetPush] {
+        guard info.running, let out = try? await Bridge.call("tailnetTakePushes"),
+              let data = try? JSONSerialization.data(withJSONObject: out["pushes"] ?? []),
+              let list = try? JSONDecoder().decode([TailnetPush].self, from: data) else { return [] }
+        if !list.isEmpty {
+            pushesNotified = 0
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["config-push"])
+        }
+        return list
+    }
+
+    func pushTargets() async -> ([PushTarget]?, String?) {
+        guard info.running else { return (nil, info.enabled ? "The tailnet is starting" : "The tailnet is off") }
+        do {
+            let out = try await Bridge.call("tailnetPushTargets")
+            let data = try JSONSerialization.data(withJSONObject: out["targets"] ?? [])
+            return (try JSONDecoder().decode([PushTarget].self, from: data), nil)
+        } catch {
+            return (nil, error.localizedDescription)
+        }
+    }
+
+    /// Why not, or nil when delivered (the receiver answered ok).
+    func sendPush(to peer: String, data: String) async -> String? {
+        guard info.running else { return "The tailnet isn't running" }
+        do {
+            _ = try await Bridge.call("tailnetSendPush", ["peer": peer, "data": data])
+            log.info("tailnet: pushed settings to \(peer)")
+            return nil
+        } catch {
+            log.warning("tailnet: pushing settings to \(peer): \(error.localizedDescription)")
+            return error.localizedDescription
+        }
+    }
 
     // MARK: exit node (EXIT hops)
 

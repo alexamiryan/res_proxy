@@ -79,9 +79,11 @@ class MainActivity : ComponentActivity() {
                     }
                     composable("settings/{page}") { entry ->
                         val page = SettingsPage.valueOf(entry.arguments?.getString("page") ?: SettingsPage.VPN.name)
-                        SettingsPageScreen(page, onBack = { nav.popBackStack() })
+                        SettingsPageScreen(page, onBack = { nav.popBackStack() }, onPage = { p -> nav.navigate("settings/${p.name}") })
                     }
                 }
+                // Config pushes from other devices: a LAN sender's code, then the preview (Apply / Discard).
+                dev.resproxy.ui.PushDialogs()
             }
         }
     }

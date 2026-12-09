@@ -17,6 +17,8 @@ package main
 //	tailnetPingExit          {ms} round trip to the exit node
 //	tailnetExitDebug         {text} one line on what the node sees of its exit node (diagnostics)
 //	tailnetSetExit {node}      use that exit node ("" = none): this node's own pref, nothing in the tailnet changes
+//	tailnetAcceptPushes {until, name, platform}  open (until unix ms) or close (0) the config-push window
+//	tailnetTakePushes / tailnetPushTargets / tailnetSendPush {peer, data}  config push (shared/FORMAT.md)
 //	tailnetSendShare {peer, text}  send a resproxy://chain link to one of the user's devices (Android takes them)
 //
 // No inbound: iOS apps rarely listen and are suspended in the background, so peers' connections to this device are
@@ -343,6 +345,60 @@ func init() {
 			return nil, errors.New("tailnet is not running")
 		}
 		return nil, n.SendShare(context.Background(), a.Peer, a.Text)
+	}
+	// Config push (shared/FORMAT.md → Config push). The payload holds secrets: never log it.
+	extraCmds["tailnetAcceptPushes"] = func(st *state, req request) (map[string]any, error) {
+		var a struct {
+			Until    int64  `json:"until"`
+			Name     string `json:"name"`
+			Platform string `json:"platform"`
+		}
+		if err := json.Unmarshal(req.Raw, &a); err != nil {
+			return nil, err
+		}
+		n := currentNode()
+		if n == nil {
+			return nil, errors.New("tailnet is not running")
+		}
+		var until time.Time
+		if a.Until > 0 {
+			until = time.UnixMilli(a.Until)
+		}
+		return nil, n.AcceptPushes(until, a.Name, a.Platform)
+	}
+	extraCmds["tailnetTakePushes"] = func(st *state, req request) (map[string]any, error) {
+		n := currentNode()
+		if n == nil {
+			return map[string]any{"pushes": []tailnet.Push{}}, nil
+		}
+		return map[string]any{"pushes": n.TakePushes()}, nil
+	}
+	extraCmds["tailnetPushTargets"] = func(st *state, req request) (map[string]any, error) {
+		n := currentNode()
+		if n == nil {
+			return nil, errors.New("tailnet is not running")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		t := n.FindPushTargets(ctx)
+		if t == nil {
+			t = []tailnet.PushTarget{}
+		}
+		return map[string]any{"targets": t}, nil
+	}
+	extraCmds["tailnetSendPush"] = func(st *state, req request) (map[string]any, error) {
+		var a struct {
+			Peer string `json:"peer"`
+			Data string `json:"data"`
+		}
+		if err := json.Unmarshal(req.Raw, &a); err != nil {
+			return nil, err
+		}
+		n := currentNode()
+		if n == nil {
+			return nil, errors.New("tailnet is not running")
+		}
+		return nil, n.SendPush(context.Background(), a.Peer, a.Data)
 	}
 	extraCmds["tailnetPingExit"] = func(st *state, req request) (map[string]any, error) {
 		n := currentNode()

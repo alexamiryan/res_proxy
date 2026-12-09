@@ -11,6 +11,7 @@ Everything the platforms exchange or must compute identically. The Android app (
 | `test-vectors/backup-chrome.txt` | made by Chrome (`WRITE_VECTORS=1 npm test`); Android and iOS open it |
 | `test-vectors/backup-ios.txt` | made by iOS (`cd ios/ResProxyCore && WRITE_VECTORS=1 swift test`); Android and Chrome open it |
 | `test-vectors/presets.json` | provider credential building (input profile → expected endpoint), residential and ISP / mobile |
+| `test-vectors/push-lan.json` | config push LAN session: keys → commit, code, key, ciphertext |
 | `test-vectors/providers.json` | pasted proxy lists and provider API answers (IPRoyal `/me` and orders, mobileproxy.space, Geonode usage) → parsed values |
 
 Passphrase of both backup vectors: `correct horse battery staple`.
@@ -220,6 +221,108 @@ TCP port 47331 on the receiver's tailnet IP, writes the link (≤ 64 KB, nothing
 answers one line, `ok` or `error: <why>`. The receiver accepts only devices of its own tailnet user (tsnet WhoIs; not
 tagged, not shared in), queues at most 5 (the same link once) and shows the usual preview: nothing is saved without
 the user. Android receives (notification → Import preview); iOS only sends (no inbound). Never log the link.
+
+## Config push
+
+Settings → Backup & transfer → Push to other devices: copies all of the setup, or chosen parts, to other ResProxy
+installs on the same LAN or tailnet. Android and iOS send and receive; Chrome does neither.
+
+**Accept window.** A device takes pushes only while the user has "Accept configs" on (Backup & transfer, and the first
+-run screen). It turns itself off after 10 minutes. Its end time is kept outside settings, so it is never in a backup
+(Android `files/accept_until`, iOS App Group `accept-configs.json`). While it is on, the device listens on LAN and, if
+the tailnet runs, on the tailnet, and advertises itself on the LAN. Every push that arrives shows a preview first, and
+nothing changes until the user taps Apply.
+
+### Payload
+
+The same UTF-8 JSON on both transports, at most 1 MiB:
+
+```json
+{ "v": 1, "createdAt": 1762300000000, "from": "Pixel 8", "full": false, "parts": ["REPUTATION"],
+  "backup": { …Backup payload… }, "tailnetAuthKey": "" }
+```
+
+- `backup.settings` is the sender's whole settings, with `wasConnected` false, `sessionId` "", `sessions` {} and
+  `proxyId` "". The receiver reads from it only the fields of the parts it applies.
+- `backup.mullvadDevice` is always null: a Mullvad device never travels in a push.
+- Secrets travel only with their part. Without it, `accounts` [], `apiKeys` all "", `vpnProfiles` [],
+  `mullvadNumber` "" and `tailnetAuthKey` "".
+- `full` true: `parts` lists every part.
+- Unknown parts are ignored.
+
+| Part | Carries | Applied as |
+|---|---|---|
+| `PROVIDERS` | `accounts` | each account replaces the receiver's account of the same provider; other providers stay. The receiver's `proxyId` stays while it names one of its proxies |
+| `VPN` | `vpnProfiles`, `mullvadNumber` | profiles upserted by `id` (none deleted); the Mullvad number set when not empty. The same number keeps this install's device |
+| `REPUTATION` | `apiKeys`; `recheckOnConnect`, `autoRotate`, `rotateThreshold` | replaced |
+| `TAILNET` | `tailnetAuthKey`; `tailnet.controlUrl`, `tailnet.acceptRoutes` | auth key replaced when not empty (a device that already joined stays logged in); the two settings replaced |
+| `CHAINS` | `chains`, `badIpAction`, the `dnsServers` the chains name | chains upserted by `id` (existing ones keep their place, new ones are appended in the sender's order); a `PROXY` hop keeps the receiver's own `proxyId` when its chain of that id had a proxy hop of the same provider and type; the servers upserted by `id`; `activeChain` stays |
+| `RULES` | `rules` | the list replaced (order matters). Rules whose chain the receiver lacks are skipped as usual |
+| `DNS` | `dnsServers`, `dns` | servers upserted by `id`, `dns` replaced |
+| `PROTECTION` | `killSwitch`, `autoConnect`, `bypassLan`, `keepIp`, `balanceAlerts`, `lowTrafficMb`, `lowDays`, `healthIntervalSec` | replaced |
+| `CONNECTION` | `connection` (protocol, sticky, lifetime, gateways, split tunnelling: `tunnelMode`, `splitMode`, `apps`, `siteSplitMode`, `sites`) | replaced |
+
+- **Full** is applied as a backup import: it replaces everything and disconnects, then applies `TAILNET`. The receiver
+  keeps its own `tailnet.hostname` and `tailnet.enabled`.
+- **Partial** never disconnects. The settings are saved through the usual reconcile, so a changed active chain is
+  rebuilt live.
+- A push never sets these: the provider, location and proxy selection; `activeChain` (except full); `wasConnected`;
+  sessions; `tailnet.hostname`, `enabled`, `acceptInbound`, `loopbackPorts`; the Mullvad device; the tailnet node
+  state.
+
+### Tailnet transport (TCP 47332)
+
+The tailnet already encrypts and authenticates, so there is no extra crypto here.
+
+- **Listener.** The receiver's tailnet node listens on port 47332 only while the window is open. That port is not
+  the chain inbox's 47331.
+- **Hello.** On connect, the receiver writes one line,
+  `{"t":"hello","v":1,"name":"<device name>","platform":"android"|"ios"}`.
+- **Probe.** A sender that only probes closes the connection at this point. Probing is how senders discover devices:
+  online peers that aren't Mullvad nodes, 3 s each, a few at a time.
+- **Send.** Otherwise the sender writes the payload JSON and closes its side. The receiver answers one line, `ok` or
+  `error: <why>`.
+- **Who may send.** Any device of the tailnet may push. The receiver records the sender's tailnet name, and whether the
+  sender is the node user's own untagged device (`own`), from tsnet WhoIs and never from the payload. The preview
+  flags any other device.
+- **Queue.** At most 3 pushes wait for the user.
+- **Never log the payload.**
+
+### LAN transport (Bonjour `_resproxy._tcp`, TCP 47332 or any free port)
+
+- **Advertising.** The receiver's app listens on all interfaces, on 47332 or any free port if that one is taken
+  (several Android users on one phone share the ports), and advertises `_resproxy._tcp`, with the device
+  name as the instance name and TXT `v=1`, `platform=android|ios`.
+- **Why encrypt.** Anyone on the network could advertise or listen, so each session runs an ephemeral X25519
+  exchange.
+- **Code.** The user types the 6-digit code shown on the receiver into the sender. The sender sends nothing secret
+  until the code matches.
+- **Commit first.** The sender commits to its key before the receiver reveals its own, so a man in the middle gets
+  one guess at the code.
+- **Frames.** One JSON object per line, in this order:
+
+1. R → `{"t":"hello","v":1,"name":"…","platform":"…"}`
+2. S → `{"t":"commit","c":"<b64 SHA-256(Spub)>","name":"<sender's device name>"}`. The name is only for R's code
+   dialog and is not trusted.
+3. R → `{"t":"key","k":"<b64 Rpub>"}`
+4. S → `{"t":"key","k":"<b64 Spub>"}`. R checks it against the commit, else `error`.
+5. Both compute the code: the first 4 bytes of SHA-256(`"resproxy-push-code"` ‖ Rpub ‖ Spub), read as a big-endian
+   uint32, mod 1 000 000, zero-padded to 6 digits. R shows it, and the user types it on S. If it doesn't match, S
+   sends `{"t":"cancel"}` and stops.
+6. S → `{"t":"data","iv":"<b64 12 bytes>","d":"<b64 ciphertext+tag>"}`.
+   - Key: HKDF-SHA256 with ikm X25519(own private, peer public), salt Rpub ‖ Spub, info `"resproxy-push-v1"`, 32
+     bytes.
+   - Cipher: AES-256-GCM, 128-bit tag appended, AAD `"resproxy-push-v1"`.
+   - Plaintext: the payload.
+7. R → `{"t":"ok"}` or `{"t":"error","m":"<why>"}`.
+
+- **Rules.**
+  - Keys are raw 32-byte X25519, and base64 is standard with padding.
+  - Either side may send `{"t":"cancel"}` or `{"t":"error","m":…}` at any step and close the connection.
+  - Each step times out after 15 s, except waiting for the data, which times out after 3 min.
+  - R handles one session at a time.
+- **Vector.** `test-vectors/push-lan.json` holds fixed keys, IV and plaintext, with the expected commit, code, key and
+  data. Android and iOS check it.
 
 ## Provider presets
 

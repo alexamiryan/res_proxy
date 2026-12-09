@@ -110,6 +110,26 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   `TailnetNode.sendChain` → bridge `tailnetSendShare`; `ShareChainView`). The link may carry a WireGuard key: never log
   it. `cmd/tailnettest` puts all nodes under one user and has `share <ip> <link>` on stdin plus a :47331 receiver.
   Only peers whose OS is `android` are offered (iOS can't receive, computers have only the extension).
+- **Config push** (Dec 2026, `shared/FORMAT.md` → Config push): Settings → Backup & transfer → Push to other devices
+  sends everything (applied as a backup import: replaces, disconnects; the receiver keeps its tailnet name / switch) or
+  chosen parts (`PushPart`: providers, VPN, reputation, tailnet auth key + server, chains, rules, DNS, protection,
+  connection; merged by id, never disconnects) to devices whose **Accept configs** window is open (10 min, end time in
+  `files/accept_until` / App Group `accept-configs.json`, not settings; also on the first-run screen). Every push shows
+  a preview first. Tailnet: `internal/tailnet/push.go` (port 47332, listener only while the window is open, hello line
+  = discovery by probing peers, WhoIs `own` flag, no extra crypto; `push_test.go`), JNI `nativeAcceptPushes /
+  TakePushes / PushTargets / SendPush`, iOS bridge `tailnetAcceptPushes / …`. LAN: in the app process (Android
+  `push/PushLan.kt`: `ServerSocket` + NSD `_resproxy._tcp`; iOS Network.framework), X25519 with the sender's key
+  committed first, a 6-digit code typed on the sender before anything secret is sent, AES-GCM (vector
+  `push-lan.json`). Android: `data/Push.kt` (payload, `PushMerge`, `PushKeys`), `push/PushHub.kt` (window, LAN
+  listener, incoming queue, `container.push`), `ui/PushSection.kt` (`AcceptConfigsRow`, `PushPage`, app-wide
+  `PushDialogs`), `AppContainer.buildPush / applyPush`; `TailnetController` opens the node's listener from the window
+  and takes pushes with the status poll. iOS: `ResProxyCore/Push.swift` (payload, merge, crypto, LAN sessions, the
+  window in `accept-configs.json`; `PushTests`), `App/PushLan.swift` (NWListener + Bonjour, NWBrowser, sender),
+  `App/PushModel.swift`, `App/PushViews.swift`; LAN receiving only while the app is in front (the listener stops in
+  the background); tailnet pushes wait in the node until the app takes them (`TunnelCommand.takePushes`, the tunnel
+  posts one notification; `Notify.acceptChanged` re-applies the window); `RP_SCREEN=push`, `RP_PUSH=1` (demo preview).
+  A full push keeps the receiver's tailnet on / off in the pushed active chain (unless it has an exit node). The
+  tailnet auth key travels only in a push with the Tailnet part (never in a backup). Not device-tested yet; LAN can't reach other Android users of the same phone (Android 17), the tailnet can.
 - Rule runners (both): `stop` / `stopNow` bump a generation; an `apply` that was suspended across a teardown stops
   (and undoes what it just built) instead of leaving rule chains running. Android's rebuild key is made of the
   unresolved hops (round-robin proxy DNS mustn't rebuild them). Both set the exit-node pref to the plan's exit node
@@ -402,7 +422,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
    out of Mullvad" until the user taps Log in.
 8. Secrets (accounts, VPN profiles, Mullvad, API keys, tailnet auth key) are stored encrypted with Keystore AES-GCM
    (`data/SecretStore.kt`). The tailnet node state (node key) is an AES-GCM file (`files/tailnet/state.enc`) whose key
-   is in `TailnetRepository`; like Mullvad devices it is per install and never in a backup. Backups are PBKDF2 + AES-GCM (`data/Backup.kt`, prefix `resproxy-backup-v1:`).
+   is in `TailnetRepository`; like Mullvad devices it is per install and never in a backup. The tailnet auth key is
+   never in a backup either; only a config push with the Tailnet part sends it (to a device the user accepts it on). Backups are PBKDF2 + AES-GCM (`data/Backup.kt`, prefix `resproxy-backup-v1:`).
 9. Never show the proxy password, the API keys or the backup passphrase in UI or logs (including the extension's
    Diagnostics log in `chrome.storage.session`).
 10. Chrome: secrets are AES-GCM encrypted with a non-extractable key in IndexedDB (`background/store.ts`); only the
@@ -485,7 +506,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   Xcode → Settings → Accounts once, for `-allowProvisioningUpdates` to create its profile. Without one,
   `RP_NO_WIDGET=1 python3 scripts/gen-project.py` writes the project without the widget target (re-run without it after).
 - Packet tunnels don't run in the Simulator; test the VPN on a device. The UI does: Debug builds take launch env
-  `RP_DEMO=1` (sample account + connected status in memory, nothing saved), `RP_SCREEN=settings|import|share|vpn|protection|reputation|advanced|backup|account|vpnpicker|exitpicker|dns|rules|providers|proxypicker|tailnet|tailnetsetup`
+  `RP_DEMO=1` (sample account + connected status in memory, nothing saved), `RP_SCREEN=settings|import|share|push|vpn|protection|reputation|advanced|backup|account|vpnpicker|exitpicker|dns|rules|providers|proxypicker|tailnet|tailnetsetup`
   (`import` shows the text in `RP_IMPORT`) and `RP_SCROLL=1` (Home scrolled to the bottom), e.g. `SIMCTL_CHILD_RP_DEMO=1 xcrun simctl launch <sim> dev.resproxy`,
   then `xcrun simctl io <sim> screenshot x.png`. Demo edits (chain switches etc.) stay in memory.
 - Tunnel log: Settings → Diagnostics (`diag.log` in the App Group, written by `TunnelController`'s `log`, also to the

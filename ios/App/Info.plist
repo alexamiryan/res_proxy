@@ -44,6 +44,12 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Find your other devices running ResProxy and send or receive settings over this network.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_resproxy._tcp</string>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan QR codes of WireGuard configs, proxies and shared chains.</string>
 	<key>CFBundleURLTypes</key>

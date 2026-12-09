@@ -33,6 +33,9 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
     /// The tailnet's DNS settings (admin console): global nameservers and split-DNS domains (DNS "Tailnet").
     public var dnsServers: [String] = []
     public var dnsDomains: [String] = []
+    /// Config pushes waiting to be taken, and whether the push listener is open.
+    public var pushes = 0
+    public var acceptingPushes = false
 
     public init() {}
 
@@ -57,6 +60,8 @@ public struct TailnetStatus: Codable, Equatable, Sendable {
         exitReady = c.v("exitReady", false)
         dnsServers = c.v("dnsServers", [String]())
         dnsDomains = c.v("dnsDomains", [String]())
+        pushes = c.int("pushes", 0)
+        acceptingPushes = c.v("acceptingPushes", false)
     }
 
     public var running: Bool { state == "Running" }

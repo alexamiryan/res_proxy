@@ -25,6 +25,13 @@ struct BackupView: View {
                 .buttonStyle(.bordered).controlSize(.large)
                 if let m = message { Text(m).font(.footnote).foregroundStyle(Color.accentColor) }
             }
+            Section {
+                NavigationLink { PushView() } label: {
+                    SettingLabel(title: "Push to other devices", subtitle: "Send everything or chosen parts to ResProxy on your other phones, over this Wi-Fi or the tailnet",
+                                 icon: "paperplane.fill")
+                }
+                AcceptConfigsRow()
+            } header: { Text("Between devices") }
         }
         .navigationTitle("Backup & transfer")
         .sheet(isPresented: $showExport) { ExportSheet { message = $0 } }

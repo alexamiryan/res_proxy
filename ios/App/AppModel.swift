@@ -59,6 +59,18 @@ final class AppModel: ObservableObject {
     @Published var exitNodesNote: String?
     /// The last speed test (this run of the app only).
     @Published var speed: SpeedResult?
+    /// Config push: "Accept configs" open until (unix ms), pushes waiting for the user (the preview shows the first),
+    /// the LAN session's code dialog, the LAN listener's problem, and the last apply / receive message.
+    @Published var acceptUntil: Int64?
+    @Published var incomingPushes: [IncomingPush] = []
+    @Published var lanCode: LanCodePrompt?
+    @Published var lanError: String?
+    @Published var pushNote: String?
+    /// The app is in the foreground (the LAN listener runs only then).
+    var foreground = true
+    let lanReceiver = LanPushReceiver()
+    var acceptTimer: Task<Void, Never>?
+    var takingPushes = false
 
     private let vpn = VpnSwitch.shared
     private var manager: NETunnelProviderManager? { vpn.manager }
@@ -77,6 +89,7 @@ final class AppModel: ObservableObject {
         tailnetJoined = store.tailnetJoined()
         tailnet = TailnetInfo(enabled: settings.tailnet.enabled)
         exitNodes = store.exitNodes()
+        acceptUntil = store.acceptUntil()
         for p in [Provider.IPROYAL, .GEONODE] { catalogs[p] = store.cachedCatalog(p) ?? Locations.builtIn() }
         #if DEBUG
         if ProcessInfo.processInfo.environment["RP_DEMO"] != nil { loadDemo(); return }
@@ -98,6 +111,7 @@ final class AppModel: ObservableObject {
             }
         }
         Task { await loadManager() }
+        setUpPush()
     }
 
     #if !DEBUG
@@ -163,6 +177,17 @@ final class AppModel: ObservableObject {
                 TailnetPeer(hostname: "us-nyc-wg-301", dnsName: "us-nyc-wg-301.mullvad.ts.net", ips: ["100.80.1.3"], online: true, os: "linux", mullvad: true),
             ]
             tailnet = TailnetInfo(enabled: true, running: true, status: ts)
+        }
+        // RP_PUSH=1: "Accept configs" on and a received push in the preview.
+        if ProcessInfo.processInfo.environment["RP_PUSH"] != nil {
+            acceptUntil = nowMs() + 8 * 60_000
+            var b = BackupPayload()
+            b.settings = settings
+            b.settings.chains.append(Chain(id: "work", name: "Work", hops: [.vpn("wg:missing"), .proxy(.IPROYAL)]))
+            b.accounts = [Account(provider: .IPROYAL, username: "u", password: "p")]
+            b.apiKeys.abuseIpDb = "k"
+            let p = Push.make(b, tailnetAuthKey: "", from: "Pixel 8", parts: [.PROVIDERS, .CHAINS, .REPUTATION, .RULES], full: false)
+            incomingPushes = [IncomingPush(payload: p, via: .tailnet, from: "pixel-8", own: true)]
         }
     }
     #endif
@@ -376,6 +401,7 @@ final class AppModel: ObservableObject {
                 if s.profileId != status.profileId && status.profileId != nil { settings = store.settings() }
                 status = s
                 if let t = r.tailnet, t != tailnet { tailnet = t }
+                if (r.tailnet?.status?.pushes ?? 0) > 0 { Task { await takeTailnetPushes() } }
                 let joined = store.tailnetJoined()
                 if joined != tailnetJoined { tailnetJoined = joined }
             } else if !isActive {
@@ -664,6 +690,17 @@ final class AppModel: ObservableObject {
     func importBackup(_ text: String, passphrase: String) async throws {
         var b = try Backup.open(text, passphrase: passphrase)
         b.migrateLegacyChain()
+        await importPayload(b) { s, x in
+            // Each device picks its own ISP / mobile IP: keep this one's choice while it names an imported proxy.
+            let acc = b.accounts.last(where: { a in a.provider == x.provider })
+            if !s.proxyId.isEmpty, acc?.proxies.contains(where: { p in p.type == x.proxyType && p.id == s.proxyId }) == true {
+                x.proxyId = s.proxyId
+            }
+        }
+    }
+
+    /// The import itself (a backup, or a full config push): `adjust` gets this device's settings and the imported ones.
+    func importPayload(_ b: BackupPayload, adjust: (AppSettings, inout AppSettings) -> Void) async {
         store.saveVpnProfiles(b.vpnProfiles)
         // Keep this install's Mullvad device when the number is unchanged; a new number logs in again on connect.
         let n = Mullvad.normalize(b.mullvadNumber)
@@ -680,11 +717,7 @@ final class AppModel: ObservableObject {
             var x = b.settings
             x.wasConnected = false
             x.sessionId = ""
-            // Each device picks its own ISP / mobile IP: keep this one's choice while it names an imported proxy.
-            let acc = b.accounts.last(where: { a in a.provider == x.provider })
-            if !s.proxyId.isEmpty, acc?.proxies.contains(where: { p in p.type == x.proxyType && p.id == s.proxyId }) == true {
-                x.proxyId = s.proxyId
-            }
+            adjust(s, &x)
             s = x
         }
         store.saveAccounts(b.accounts)

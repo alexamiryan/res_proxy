@@ -11,6 +11,7 @@ struct ResProxyApp: App {
             RootView()
                 .environmentObject(model)
                 .onChange(of: phase) { p in
+                    model.setForeground(p != .background)
                     if p == .active {
                         model.reload()
                         model.startPolling()
@@ -29,7 +30,17 @@ struct RootView: View {
 
     var body: some View {
         // First run shows the welcome card inline on Home, like Android.
-        NavigationStack { start }
+        NavigationStack {
+            start
+                // Config pushes (LAN or tailnet): the code to type on the sender, then the preview.
+                .sheet(item: $model.lanCode) { c in LanCodeSheet(prompt: c).environmentObject(model).tint(Brand.green) }
+                .background {
+                    Color.clear.sheet(item: Binding(get: { model.lanCode == nil ? model.incomingPushes.first : nil },
+                                                    set: { _ in })) { p in
+                        PushPreviewSheet(push: p).environmentObject(model).tint(Brand.green)
+                    }
+                }
+        }
             .tint(Brand.green)
             // resproxy://chain?d=… links and files (.conf, proxy lists) opened with the app.
             .onOpenURL { url in
@@ -56,6 +67,7 @@ struct RootView: View {
         case "reputation": ReputationView()
         case "advanced": AdvancedView()
         case "backup": BackupView()
+        case "push": PushView()
         case "account": AccountView(provider: .GEONODE)
         case "providers": ProvidersView()
         case "proxypicker": ProxyPicker { _ in }

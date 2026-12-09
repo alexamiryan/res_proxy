@@ -352,6 +352,9 @@ struct WelcomeCard: View {
             Text("Or import a backup from another phone or browser:").font(.subheadline)
             NavigationLink { BackupView(startWithImport: true) } label: { Text("Import backup").frame(maxWidth: .infinity) }
                 .buttonStyle(.bordered).controlSize(.large)
+            Divider()
+            Text("Or turn this on, then push from ResProxy on your other phone (Settings → Backup & transfer):").font(.subheadline)
+            AcceptConfigsRow()
         }
     }
 }

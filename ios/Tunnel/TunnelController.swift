@@ -122,6 +122,7 @@ final class TunnelController {
         bypassLan = s.bypassLan
         Notify.observe(Notify.settingsChanged) { [weak self] in self?.settingsChanged(); self?.tailnet.settingsChanged() }
         Notify.observe(Notify.apiKeysChanged) { [weak self] in self?.apiKeysChanged() }
+        Notify.observe(Notify.acceptChanged) { [weak self] in self?.tailnet.acceptChanged() }
         tailnet.onChange = { [weak self] in self?.tailnetChanged() }
         tailnet.bind()
         memoryTask = Task { [weak self] in await self?.memoryLoop() }
@@ -1861,6 +1862,13 @@ final class TunnelController {
         case .sendChain:
             let why = await tailnet.sendChain(to: msg.peer ?? "", link: msg.text ?? "")
             return TunnelReply(status: status, text: why)
+        case .takePushes:
+            return TunnelReply(status: status, tailnet: tailnet.info, pushes: await tailnet.takePushes())
+        case .pushTargets:
+            let (targets, why) = await tailnet.pushTargets()
+            return TunnelReply(status: status, text: why, pushTargets: targets)
+        case .sendPush:
+            return TunnelReply(status: status, text: await tailnet.sendPush(to: msg.peer ?? "", data: msg.text ?? ""))
         }
         return TunnelReply(status: status, tailnet: tailnet.info)
     }

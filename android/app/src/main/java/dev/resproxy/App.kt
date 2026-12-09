@@ -58,6 +58,8 @@ class AppContainer(context: Context) {
     /** This install's tailnet node (runs inside the tunnel service). */
     val tailnet = dev.resproxy.vpn.TailnetController(context.applicationContext, settings, tailnetSecrets)
     val mullvad = MullvadClient(File(context.filesDir, "mullvad_relays.json"))
+    /** Config push: the accept window, LAN listener and pushes waiting for the user. */
+    val push = dev.resproxy.push.PushHub(context.applicationContext, appScope) { tailnet.joined.value }
     val latency = dev.resproxy.net.LatencyProbe()
     val reputation = ReputationRepository(settings)
     private val locationCatalogs = Provider.entries.associateWith {
@@ -104,6 +106,46 @@ class AppContainer(context: Context) {
         accounts.replaceAll(b.accounts)
         b.accounts.forEach { acc -> locationCatalogs[acc.provider]?.let { appScope.launch { it.refresh(acc, force = true) } } }
         appScope.launch { refreshBalances(force = true) }
+    }.await()
+
+    /** What this device sends for [parts] (everything with [full]); see shared/FORMAT.md → Config push. */
+    suspend fun buildPush(parts: Set<dev.resproxy.data.PushPart>, full: Boolean): dev.resproxy.data.PushPayload =
+        dev.resproxy.data.PushPayload.build(push.deviceName(), exportBackup(false), tailnetSecrets.get().authKey, parts, full)
+
+    /**
+     * Applies a push the user accepted. Full: as a backup import (replaces everything, disconnects), keeping this
+     * device's tailnet name and switch. Partial: merged part by part, never disconnecting. Runs in [appScope] with
+     * accounts written last (as [importBackup]).
+     */
+    suspend fun applyPush(p: dev.resproxy.data.PushPayload) = appScope.async {
+        val parts = p.partSet
+        if (p.full) {
+            val before = settings.current().tailnet
+            dev.resproxy.vpn.TunnelController.disconnect(appContext)
+            importBackup(p.backup.copy(mullvadDevice = null))
+            settings.update { it.copy(tailnet = it.tailnet.copy(hostname = before.hostname, enabled = before.enabled)).reconcile(it) }
+            if (p.tailnetAuthKey.isNotEmpty()) tailnetSecrets.setAuthKey(p.tailnetAuthKey)
+            return@async
+        }
+        val b = p.backup
+        if (dev.resproxy.data.PushPart.VPN in parts) {
+            vpn.saveProfiles(dev.resproxy.data.PushMerge.profiles(vpn.profiles(), b.vpnProfiles))
+            if (b.mullvadNumber.isNotEmpty()) setMullvadNumber(b.mullvadNumber)
+        }
+        if (dev.resproxy.data.PushPart.REPUTATION in parts) settings.setKeys(b.apiKeys)
+        if (dev.resproxy.data.PushPart.TAILNET in parts && p.tailnetAuthKey.isNotEmpty()) tailnetSecrets.setAuthKey(p.tailnetAuthKey)
+        settings.update { cur -> dev.resproxy.data.PushMerge.settings(cur, p) }
+        if (dev.resproxy.data.PushPart.PROVIDERS in parts) {
+            val merged = dev.resproxy.data.PushMerge.accounts(accounts.accounts.first().values.toList(), b.accounts)
+            // This device's ISP / mobile pick stays while it still names one of its proxies.
+            settings.update { s ->
+                val acc = merged.firstOrNull { it.provider == s.provider }
+                if (s.proxyId.isEmpty() || acc?.proxies(s.proxyType)?.any { it.id == s.proxyId } == true) s else s.copy(proxyId = "").reconcile(s)
+            }
+            accounts.replaceAll(merged)
+            b.accounts.forEach { acc -> locationCatalogs[acc.provider]?.let { appScope.launch { it.refresh(acc, force = true) } } }
+            appScope.launch { refreshBalances(force = true) }
+        }
     }.await()
 
     /**

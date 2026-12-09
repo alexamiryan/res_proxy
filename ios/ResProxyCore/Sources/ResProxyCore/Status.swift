@@ -98,6 +98,13 @@ public enum TunnelCommand: String, Codable, Sendable {
     /// Send `text` (a resproxy://chain link) to the user's device `peer` over the tailnet; the reply's `text` is why
     /// not, nil when it was delivered. Never logged: the link can hold a VPN key.
     case sendChain
+    /// Config pushes the tailnet node received (taken: the reply's `pushes`). Never logged: they hold secrets.
+    case takePushes
+    /// Tailnet devices whose accept window is open (`pushTargets`; takes 3–10 s).
+    case pushTargets
+    /// Send a config push (`text`, the payload JSON) to `peer` (a tailnet IP); the reply's `text` is why not, nil when
+    /// it was delivered. Never logged.
+    case sendPush
 }
 
 public struct TunnelMessage: Codable, Sendable {
@@ -122,10 +129,13 @@ public struct TunnelReply: Codable, Sendable {
     /// exitNodes' answer (nil with `text` = why there is none).
     public var exitNodes: [TailnetExitNode]?
     public var speed: SpeedResult?
+    public var pushes: [TailnetPush]?
+    public var pushTargets: [PushTarget]?
     public init(status: TunnelStatus? = nil, pings: [String: Int]? = nil, tailnet: TailnetInfo? = nil, text: String? = nil,
-                exitNodes: [TailnetExitNode]? = nil, speed: SpeedResult? = nil) {
+                exitNodes: [TailnetExitNode]? = nil, speed: SpeedResult? = nil, pushes: [TailnetPush]? = nil,
+                pushTargets: [PushTarget]? = nil) {
         self.status = status; self.pings = pings; self.tailnet = tailnet; self.text = text; self.exitNodes = exitNodes
-        self.speed = speed
+        self.speed = speed; self.pushes = pushes; self.pushTargets = pushTargets
     }
 }
 
@@ -161,6 +171,8 @@ public struct SpeedResult: Codable, Equatable, Sendable {
 public enum Notify {
     public static let settingsChanged = "dev.resproxy.settings-changed"
     public static let apiKeysChanged = "dev.resproxy.apikeys-changed"
+    /// The config-push accept window opened or closed (`SharedStore.setAcceptUntil`).
+    public static let acceptChanged = "dev.resproxy.accept-changed"
 
     public static func post(_ name: String) {
         CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFNotificationName(name as CFString), nil, nil, true)

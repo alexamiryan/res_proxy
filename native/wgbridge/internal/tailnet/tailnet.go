@@ -115,6 +115,10 @@ type Status struct {
 	DNSDomains []string `json:"dnsDomains"`
 	// Inbox is how many chains other devices sent that [Node.TakeShares] hasn't returned yet.
 	Inbox int `json:"inbox"`
+	// Pushes: configs other devices pushed that [Node.TakePushes] hasn't returned yet; AcceptingPushes: the push
+	// listener is open ([Node.AcceptPushes]).
+	Pushes          int  `json:"pushes"`
+	AcceptingPushes bool `json:"acceptingPushes"`
 }
 
 // Node is a running tailnet node.
@@ -149,6 +153,7 @@ type Node struct {
 
 	inbound, outbound counter
 	shares            inbox
+	pushes            pushInbox
 
 	dialMu        sync.Mutex
 	dialFails     int64
@@ -297,6 +302,7 @@ func (n *Node) Dial(ctx context.Context, host string, port int) (net.Conn, error
 
 // Close stops the node (it stays registered in the tailnet).
 func (n *Node) Close() {
+	n.closePushes()
 	n.cancel()
 	if n.socks != nil {
 		n.socks.Close()
@@ -624,6 +630,8 @@ func (n *Node) status0() Status {
 	s.InboundConns = n.inbound.get()
 	s.OutboundConns = n.outbound.get()
 	s.Inbox = n.shares.count()
+	s.Pushes = n.pushCount()
+	s.AcceptingPushes = n.pushAccepting()
 	n.dialMu.Lock()
 	s.DialFails, s.DialError, s.DialFailingAt, s.DialFailTargets = n.dialFails, n.dialError, n.dialFailingAt, len(n.dialTargets)
 	n.dialMu.Unlock()

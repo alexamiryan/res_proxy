@@ -73,7 +73,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class SettingsPage(val title: String) {
-    VPN("VPN"), TAILNET("Tailnet"), DNS("DNS"), RULES("Site rules"), IMPORT("Import"), SPLIT("Split tunnelling"), PROTECTION("Protection"), REPUTATION("IP reputation"), BACKUP("Backup & transfer"), USAGE("Data usage"), ADVANCED("Advanced"), DIAGNOSTICS("Diagnostics")
+    VPN("VPN"), TAILNET("Tailnet"), DNS("DNS"), RULES("Site rules"), IMPORT("Import"), SPLIT("Split tunnelling"), PROTECTION("Protection"), REPUTATION("IP reputation"), BACKUP("Backup & transfer"), PUSH("Push to other devices"), USAGE("Data usage"), ADVANCED("Advanced"), DIAGNOSTICS("Diagnostics")
 }
 
 /** Settings home: accounts plus one row per page. */
@@ -160,7 +160,7 @@ fun SettingsScreen(onBack: () -> Unit, onAccount: (Provider) -> Unit, onPage: (S
 }
 
 @Composable
-fun SettingsPageScreen(page: SettingsPage, onBack: () -> Unit) {
+fun SettingsPageScreen(page: SettingsPage, onBack: () -> Unit, onPage: (SettingsPage) -> Unit = {}) {
     val ctx = LocalContext.current
     val c = ctx.container
     val scope = rememberCoroutineScope()
@@ -240,8 +240,15 @@ fun SettingsPageScreen(page: SettingsPage, onBack: () -> Unit) {
             }
             SettingsPage.REPUTATION -> ReputationSettings(s, ::update)
             SettingsPage.BACKUP -> {
-                SettingsGroup { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { BackupSection() } }
+                SettingsGroup("Push over the network") {
+                    SettingRow("Push to other devices", "Send everything, or only parts (a new API key, a VPN), to ResProxy on this Wi-Fi or your tailnet",
+                        onClick = { onPage(SettingsPage.PUSH) })
+                    GroupDivider()
+                    AcceptConfigsRow()
+                }
+                SettingsGroup("Backup file") { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { BackupSection() } }
             }
+            SettingsPage.PUSH -> PushPage()
             SettingsPage.USAGE -> UsageSettings()
             SettingsPage.ADVANCED -> AdvancedSettings(s, ::updateConn)
             SettingsPage.DIAGNOSTICS -> DiagnosticsSettings()
