@@ -10,7 +10,10 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 const localDNSAddr = "100.100.100.100"
@@ -24,7 +27,73 @@ func (s *state) setDNS(h dnsHandler) {
 		s.dns.Store(nil)
 		return
 	}
+	h = limitDNS(h, maxDNSInFlight)
 	s.dns.Store(&h)
+}
+
+// maxDNSInFlight: distinct queries answered at once. Each may wait seconds (the tailnet's DNS, then 1.1.1.1); apps
+// keep sending while they wait, and after a network switch that piled up hundreds and the iOS extension was killed
+// at its memory limit.
+const maxDNSInFlight = 32
+
+// limitDNS answers a query that is already being asked (the same question, another ID: apps and iOS resend while
+// they wait) with the first one's answer instead of asking again, and refuses (SERVFAIL) new questions beyond max in
+// flight at once.
+func limitDNS(h dnsHandler, max int) dnsHandler {
+	type call struct {
+		done chan struct{}
+		ans  []byte
+	}
+	var mu sync.Mutex
+	inflight := map[string]*call{}
+	return func(q []byte) []byte {
+		if len(q) < 12 {
+			return h(q) // no DNS header: nothing to match on
+		}
+		key := string(q[2:]) // everything but the ID
+		mu.Lock()
+		if c, ok := inflight[key]; ok {
+			mu.Unlock()
+			<-c.done
+			return withID(c.ans, q)
+		}
+		if len(inflight) >= max {
+			mu.Unlock()
+			return servFail(q)
+		}
+		c := &call{done: make(chan struct{})}
+		inflight[key] = c
+		mu.Unlock()
+		c.ans = h(q)
+		mu.Lock()
+		delete(inflight, key)
+		mu.Unlock()
+		close(c.done)
+		return c.ans
+	}
+}
+
+// servFail: the SERVFAIL answer to q (nil if q isn't a DNS message). Like tailnet.ServFail, which this file can't
+// use: it is in the Chrome helper too, which doesn't link tailscale.
+func servFail(q []byte) []byte {
+	var m dnsmessage.Message
+	if m.Unpack(q) != nil {
+		return nil
+	}
+	m.Header.Response, m.Header.RecursionAvailable, m.Header.RCode = true, true, dnsmessage.RCodeServerFailure
+	m.Answers, m.Authorities, m.Additionals = nil, nil, nil
+	b, _ := m.Pack()
+	return b
+}
+
+// withID: answer a with q's ID (a copy; nil stays nil).
+func withID(a, q []byte) []byte {
+	if len(a) < 2 {
+		return a
+	}
+	out := append([]byte(nil), a...)
+	out[0], out[1] = q[0], q[1]
+	return out
 }
 
 func (s *state) serveDNSUDP(c net.Conn, br *bufio.Reader, h dnsHandler) {

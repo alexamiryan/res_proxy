@@ -78,6 +78,13 @@ func newResolver(servers []string, dialIP, dialAuto func(ctx context.Context, ta
 			TLSHandshakeTimeout: 10 * time.Second,
 			MaxIdleConns:        2,
 			IdleConnTimeout:     60 * time.Second,
+			// With its own DialContext a Transport stays on HTTP/1.1 unless asked: every query in flight then had a TLS
+			// connection of its own (hundreds in a burst of apps' DNS after a network switch: the iOS extension was
+			// killed at its memory limit). HTTP/2 puts them all on one; pings find a connection that died with the
+			// network instead of every query waiting out its deadline on it; and never more than a few connections.
+			ForceAttemptHTTP2: true,
+			MaxConnsPerHost:   4,
+			HTTP2:             &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second},
 		},
 	}
 	return r, nil

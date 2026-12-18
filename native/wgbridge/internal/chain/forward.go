@@ -106,6 +106,15 @@ func (p *PublicDNS) Exchange(ctx context.Context, q []byte) ([]byte, error) {
 	return p.r.exchange(ctx, q, h.ID)
 }
 
+// CloseIdle drops the DoH / DoT servers' idle connections (a network switch: they went with the old network).
+func (f *DNSForwarder) CloseIdle() {
+	f.t.mu.Lock()
+	defer f.t.mu.Unlock()
+	for _, r := range f.t.res {
+		r.doh.CloseIdleConnections()
+	}
+}
+
 // Exchange passes query q on and returns the answer (with q's ID).
 func (f *DNSForwarder) Exchange(ctx context.Context, q []byte) ([]byte, error) {
 	var p dnsmessage.Parser

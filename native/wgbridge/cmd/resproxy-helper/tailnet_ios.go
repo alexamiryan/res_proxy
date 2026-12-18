@@ -306,6 +306,10 @@ func init() {
 		if n := currentNode(); n != nil && a.Inject {
 			n.NetworkChanged()
 		}
+		if a.Inject {
+			// The light tunnel's DoH connections went with the old network: queries would wait on them.
+			dnsForwarder.CloseIdle()
+		}
 		return nil, nil
 	}
 	extraCmds["tailnetExitNodes"] = func(st *state, req request) (map[string]any, error) {

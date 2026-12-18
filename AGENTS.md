@@ -174,6 +174,13 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   The node's `onChange` also fires when the tailnet's nameservers change. A hop-less chain resolves its DoH / DoT
   servers' names with the system, then 1.1.1.1 / 8.8.8.8 (`bootstrapDialer`: the extension's lookups failed after
   network switches). A failed A query never leaves the AAAA answer alone (it was cached and dialled on 5G without IPv6).
+  **DNS bursts killed the iOS extension** (Dec 2026): after a network switch the tailnet's DoH (NextDNS) hung, apps
+  and iOS kept resending, every datagram got a goroutine living up to 8 s, and the DoH transport (own `DialContext` =
+  HTTP/1.1 unless forced) opened a TLS connection per query in flight: 540 goroutines, 46 MB, killed (no jetsam report,
+  just "ended without a stop" in diag.log). Now: DoH is HTTP/2 (`ForceAttemptHTTP2`, ping timeouts, ≤ 4 connections
+  per host, `resolver.doh` in `internal/chain/dns.go`), the relay's DNS handler coalesces identical questions and
+  answers SERVFAIL beyond 32 in flight (`limitDNS`, `localdns.go`), and a network switch drops the forwarder's idle DoH
+  connections (`DNSForwarder.CloseIdle`).
 - Custom DNS / exit-node DNS: a lookup the DNS server answered (NXDOMAIN, an error code) is a target failure
   (`RefusedError`, reply 4); a server the chain can't reach is a hop failure (`lookupError`, reply 0x80), so a dead
   hop gets repaired instead of looking like dead sites.
