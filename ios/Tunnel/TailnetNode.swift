@@ -32,6 +32,14 @@ final class TailnetNode {
     /// The watchdog restarted the node for the current run of failed dials: not again until a dial works.
     private var restartedForFails = false
     private var watchdogAt = Date.distantPast
+    /// A start that failed (or was held back by the crash guard) is tried again by this task, with backoff: before,
+    /// the tailnet stayed "Couldn't start" until it was turned off and on or ResProxy reconnected.
+    private var retryTask: Task<Void, Never>?
+    private var retryDelay: TimeInterval = 5
+    /// The pending retry waits out a crash while starting (the network-switch shortcut doesn't apply to it).
+    private var retryAfterCrash = false
+    /// Crashes while starting in a row, kept in the marker file across extension restarts (a crash ends the process).
+    private var crashes = 0
 
     /// Exists while a node starts (and its first minute). A Go panic inside tsnet kills the whole extension, VPN
     /// included; if the extension died with this file present, the next start leaves the tailnet off instead of
@@ -43,7 +51,7 @@ final class TailnetNode {
 
     /// Reads the settings now (the tunnel starts) and on every change.
     func bind() {
-        Task { await apply(currentSpec()) }
+        Task { await apply() }
         if pollTask == nil { pollTask = Task { [weak self] in await self?.pollLoop() } }
     }
 
@@ -55,13 +63,14 @@ final class TailnetNode {
         debounce = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard let self, !Task.isCancelled else { return }
-            await self.apply(self.currentSpec())
+            await self.apply()
         }
     }
 
     /// The tunnel is stopping.
     func unbind() async {
         debounce?.cancel(); debounce = nil
+        retryTask?.cancel(); retryTask = nil
         pollTask?.cancel(); pollTask = nil
         await lock.run { await stopLocked() }
         spec = nil
@@ -77,10 +86,14 @@ final class TailnetNode {
                     acceptRoutes: t.acceptRoutes)
     }
 
-    private func apply(_ next: Spec) async {
+    /// Starts, restarts or stops the node to match the settings; `force` restarts it even when they didn't change.
+    private func apply(force: Bool = false) async {
         await lock.run {
-            guard next != spec else { return }
+            let next = currentSpec()
+            guard force || next != spec else { return }
+            if force && !next.enabled { return }
             spec = next
+            retryTask?.cancel(); retryTask = nil
             await stopLocked()
             info = TailnetInfo(enabled: next.enabled)
             defer { publish(); onChange?() }
@@ -88,19 +101,31 @@ final class TailnetNode {
                 // Turned off: a marker left from earlier is stale, and turning it on again should just try.
                 try? FileManager.default.removeItem(at: startingMarker)
                 crashChecked = true
+                retryDelay = 5
                 return
             }
             if !crashChecked {
                 crashChecked = true
-                if FileManager.default.fileExists(atPath: startingMarker.path) {
+                if let marker = try? String(contentsOf: startingMarker, encoding: .utf8) {
                     try? FileManager.default.removeItem(at: startingMarker)
-                    log.warning("tailnet: the tunnel ended while the tailnet was starting last time; leaving it off")
-                    info.error = "The VPN stopped unexpectedly while the tailnet was starting last time (out of memory or a crash), so the tailnet stays off. Turn it off and on to try again."
+                    // A crash loop is what this guards against: wait (2, 4, 8 min) and try again, the count going into
+                    // the marker of that start; after 3 crashes in a row it stays off until turned off and on.
+                    crashes = (marker.split(separator: " ").dropFirst().first.flatMap { Int($0) } ?? 0) + 1
+                    if crashes > 3 {
+                        log.warning("tailnet: the tunnel ended while the tailnet was starting, \(crashes - 1) times in a row; leaving it off")
+                        info.error = "The VPN stopped unexpectedly every time the tailnet was starting (out of memory or a crash), so the tailnet stays off. Turn it off and on to try again."
+                        crashes = 0
+                        return
+                    }
+                    let wait = 60 * pow(2, Double(crashes))
+                    log.warning("tailnet: the tunnel ended while the tailnet was starting last time; trying again in \(Int(wait / 60)) min")
+                    info.error = "The VPN stopped unexpectedly while the tailnet was starting last time (out of memory or a crash). Trying again in \(Int(wait / 60)) minutes."
+                    scheduleRetry(after: wait, crash: true)
                     return
                 }
             }
             try? FileManager.default.createDirectory(at: store.tailnetDir, withIntermediateDirectories: true)
-            try? Data("\(nowMs())".utf8).write(to: startingMarker)
+            try? Data("\(nowMs()) \(crashes)".utf8).write(to: startingMarker)
             do {
                 _ = try await Bridge.call("tailnetStart", [
                     "dir": store.tailnetDir.path, "hostname": next.hostname, "authKey": next.authKey,
@@ -109,6 +134,8 @@ final class TailnetNode {
                 ])
                 exitSet = desiredExit
                 info.running = true
+                retryDelay = 5
+                crashes = 0 // the marker of this start keeps the count until the node has run a minute
                 fastSince = Date()
                 nodeStartedAt = Date(); netmapSeen = false
                 log.info("tailnet: started as \(next.hostname) (\(next.controlUrl.isEmpty ? "Tailscale" : next.controlUrl))")
@@ -123,9 +150,27 @@ final class TailnetNode {
                 await refresh()
             } catch {
                 try? FileManager.default.removeItem(at: startingMarker)
-                log.warning("tailnet: start failed: \(error.localizedDescription)")
-                info.error = error.localizedDescription
+                let wait = retryDelay
+                retryDelay = min(retryDelay * 2, 120)
+                log.warning("tailnet: start failed: \(error.localizedDescription); trying again in \(Int(wait)) s")
+                let why = error.localizedDescription.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+                info.error = "\(why). Trying again in \(Int(wait)) s."
+                scheduleRetry(after: wait, crash: false)
             }
+        }
+    }
+
+    /// Starts the node again after `after` seconds, unless the settings changed meanwhile (apply then does it) or it
+    /// was turned off. Called with the lock held.
+    private func scheduleRetry(after: TimeInterval, crash: Bool) {
+        retryTask?.cancel()
+        retryAfterCrash = crash
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(after * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.retryTask = nil // so apply() doesn't cancel the task it runs in
+            log.info("tailnet: trying to start again")
+            await self.apply(force: true)
         }
     }
 
@@ -180,6 +225,11 @@ final class TailnetNode {
     /// minutes and dials to devices and subnet routes timed out.
     func networkChanged(iface: String?, switched: Bool) {
         if switched { switchedAt = Date(); fastSince = Date() }
+        // A start that failed most likely failed for want of a network: a new one is worth trying now.
+        if switched, retryTask != nil, !retryAfterCrash, !info.running {
+            retryDelay = 5
+            Task { await lock.run { if retryTask != nil, !retryAfterCrash, !info.running { scheduleRetry(after: 1, crash: false) } } }
+        }
         let inject = switched && info.running
         Task { _ = try? await Bridge.call("tailnetNetworkChanged", ["iface": iface ?? "", "inject": inject]) }
     }
@@ -285,8 +335,7 @@ final class TailnetNode {
             guard let self else { return }
             let tail = await self.recentLog().split(separator: "\n").suffix(30)
             for line in tail { log.info("tailnet log: \(line)") }
-            self.spec = nil // apply() restarts only on a change
-            await self.apply(self.currentSpec())
+            await self.apply(force: true)
         }
     }
 
