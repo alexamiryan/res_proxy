@@ -544,7 +544,13 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 
 ## Build and test (iOS, macOS host)
 
-- Go: `~/sdk/go/bin/go` (or `GO=`/PATH). Xcode 26. The Mac is Intel, so the simulator slice is x86_64.
+- The Mac is Apple Silicon (arm64; moved from an Intel MacBook in Dec 2026), Xcode 27. Toolchains live in the user's
+  folders, no Homebrew: Go `~/sdk/go` (`build-native.sh` finds it there), JDK 21 `~/sdk/jdk/Contents/Home`, Node
+  `~/sdk/node`, Android SDK + NDK `~/Library/Android/sdk`; `~/.zprofile` puts them on PATH (`JAVA_HOME`,
+  `ANDROID_HOME`). `~/.gradle/gradle.properties` overrides the Windows `org.gradle.java.home`, so no `-D` is needed.
+  The Android debug key is `~/.android/debug.keystore` (the same key as the builds on the phone; a copy in `~/work/`).
+  Simulator slice arm64. Signed device builds need an Apple ID in Xcode → Settings → Accounts; until then
+  `CODE_SIGNING_ALLOWED=NO` checks that everything (native libs included) builds.
 - `cd ios/ResProxyCore && swift test` (WRITE_VECTORS=1 rewrites `backup-ios.txt`).
 - `cd ios && xcodebuild -project ResProxy.xcodeproj -scheme ResProxy -destination 'generic/platform=iOS'
   -derivedDataPath build/dd -allowProvisioningUpdates build`. `RP_SKIP_NATIVE=1` skips the native libs (type-check
@@ -572,7 +578,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 - Same as Windows with Unix paths: `android/local.properties` (git-ignored) with `sdk.dir=$HOME/Android/Sdk` and `go.dir`
   (a Go install root), and `bash gradlew -Dorg.gradle.java.home=<JDK 21> …` (gradle.properties pins a Windows JDK path).
   Go: `CGO_ENABLED=0 go test ./cmd/... ./internal/...`. No Swift: iOS changes can't be checked here.
-- Emulator smoke test (Mac, AVD `Pixel_3a_API_29`, x86): run `cmd/testproxy` on the host (`-socks 127.0.0.1:11080`),
+- Emulator smoke test (old Intel Mac: AVD `Pixel_3a_API_29`, x86; the arm64 Mac has no emulator yet and needs an
+  arm64-v8a system image): run `cmd/testproxy` on the host (`-socks 127.0.0.1:11080`),
   then in the app an IPRoyal login `u` / `p…` and Settings → Advanced → Gateway `10.0.2.2:11080`; Connect, then
   `adb shell "(printf 'GET / HTTP/1.0\r\nHost: example.com\r\n\r\n'; sleep 4) | nc example.com 80"` goes through the tunnel.
 - Tailnet by hand: `go run ./cmd/tailnettest -ip <LAN IP>`, then on the device Settings → Tailnet → Coordination server
@@ -611,8 +618,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   windows/amd64, linux/amd64, darwin/arm64 and darwin/amd64, pushes via WSL and creates release
   `v0.1.<commit count>` with all of them attached and the commit subjects as notes.
 - From the Mac (iOS work) `release.sh` can't run (it needs Windows, WSL and `gh`): run the suites there
-  (`bash gradlew -Dorg.gradle.java.home=<JDK 21> testDebugUnitTest` with a git-ignored `local.properties` pointing at
-  `~/Library/Android/sdk`, `npm test`, `go test`, `swift test`), push with plain `git push`, and publish the release
+  (`bash gradlew testDebugUnitTest` (`gradlew` isn't executable in git) with a git-ignored `local.properties`:
+  `sdk.dir` = `~/Library/Android/sdk`, `go.dir` = `~/sdk/go`; `npm test`, `go test`, `swift test`), push with plain `git push`, and publish the release
   later from Windows (`release.sh` skips the push when there is nothing new and creates the missing release).
 - `versionCode` is the commit count (`android/app/build.gradle.kts`), so each release installs over the previous
   one. The extension version is `0.1.<commit count>` too (stamped by `chrome/build.mjs`).
