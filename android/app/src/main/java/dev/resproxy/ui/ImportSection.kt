@@ -281,7 +281,7 @@ fun ShareChainDialog(s: AppSettings, chain: Chain, onDismiss: () -> Unit) {
     )
 }
 
-private fun qrBitmap(text: String, size: Int): Bitmap {
+internal fun qrBitmap(text: String, size: Int): Bitmap {
     val m = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, mapOf(EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.L, EncodeHintType.MARGIN to 2))
     val px = IntArray(m.width * m.height) { i -> if (m.get(i % m.width, i / m.width)) 0xff000000.toInt() else 0xffffffff.toInt() }
     return Bitmap.createBitmap(px, m.width, m.height, Bitmap.Config.ARGB_8888)

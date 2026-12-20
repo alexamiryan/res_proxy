@@ -117,24 +117,45 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   `files/accept_until` / App Group `accept-configs.json`, not settings; also on the first-run screen). Every push shows
   a preview first. Tailnet: `internal/tailnet/push.go` (port 47332, listener only while the window is open, hello line
   = discovery by probing peers, WhoIs `own` flag, no extra crypto; `push_test.go`), JNI `nativeAcceptPushes /
-  TakePushes / PushTargets / SendPush`, iOS bridge `tailnetAcceptPushes / …`. LAN: in the app process (Android
-  `push/PushLan.kt`: `ServerSocket` + NSD `_resproxy._tcp`; iOS Network.framework), X25519 with the sender's key
-  committed first, a 6-digit code typed on the sender before anything secret is sent, AES-GCM (vector
-  `push-lan.json`). Android: `data/Push.kt` (payload, `PushMerge`, `PushKeys`), `push/PushHub.kt` (window, LAN
-  listener, incoming queue, `container.push`), `ui/PushSection.kt` (`AcceptConfigsRow`, `PushPage`, app-wide
-  `PushDialogs`), `AppContainer.buildPush / applyPush`; `TailnetController` opens the node's listener from the window
-  and takes pushes with the status poll. iOS: `ResProxyCore/Push.swift` (payload, merge, crypto, LAN sessions, the
-  window in `accept-configs.json`; `PushTests`), `App/PushLan.swift` (NWListener + Bonjour, NWBrowser, sender),
-  `App/PushModel.swift`, `App/PushViews.swift`; LAN receiving only while the app is in front (the listener stops in
-  the background); tailnet pushes wait in the node until the app takes them (`TunnelCommand.takePushes`, the tunnel
+  TakePushes / PushTargets / SendPush`, iOS bridge `tailnetAcceptPushes / …`. LAN and Bluetooth: in the app process,
+  X25519 with the sender's key committed first, a 6-digit code typed on the sender before anything secret is sent,
+  AES-GCM (vector `push-lan.json`), or **QR pairing** (Dec 2026, `push-qr.json`): the receiver shows a
+  `resproxy://push?…` QR code with a per-window X25519 key + 16-byte secret (memory only), its Wi-Fi `host:port`s and
+  whether it advertises over Bluetooth; the sender sends one `qr` frame sealed to that key, no code. Android has no
+  scanner (camera app → intent filter `push` → `IncomingPushLink` → Push page); iOS scans on the Push page and in
+  Import (→ `model.pushLink` / `showPushPage`). Sessions run over any byte stream: Android `push/PushSession.kt`
+  (`Frames`, `PushLink`, `PushReceiver`: one session at a time across transports, the guess count; `PushClient`
+  incl. `sendQr`), `push/PushLan.kt` (`SocketLink`, `PushLanListener`, NSD `_resproxy._tcp`), `push/PushBle.kt`; iOS
+  `App/PushLan.swift` (`PushChannel`: `NWChannel`, `LineConnection`, `LanPushReceiver` for both transports,
+  `LanPushBrowser`, `LanPushSend` for LAN / Bluetooth / QR), `App/PushBle.swift`. **Bluetooth** (shared/FORMAT.md →
+  Bluetooth transport): BLE service `5c2a7f30-…-9c01`, one readable characteristic (`…9c02`, JSON name / platform /
+  L2CAP PSM / window id), the session over an insecure L2CAP CoC (the frames encrypt). Android 10+ (permissions
+  asked when Accept configs is turned on / the Push page opens: Nearby devices on 12+, location for scanning on
+  10–11; `BleLink` has a watchdog since Bluetooth sockets have no read timeout); iOS only while the app is on screen
+  (`StreamChannel` runs the L2CAP streams on their own thread's run loop). **Why Wi-Fi rarely found devices** (Dec 2026,
+  not confirmed on devices): Android browsed and advertised without a Wi-Fi multicast lock (power saving drops mDNS),
+  gave up on a device after one failed resolve and connected only to the first address (could be IPv6 link-local
+  without scope); iOS connections could go into its own tunnel without LAN bypass. Now: `PushNsd` holds a counted
+  `MulticastLock`, retries resolves, tries every address (IPv4 first), logs discovery to diag.log; iOS `PushNet`
+  prohibits utun / ipsec interfaces and cellular and allows peer-to-peer Wi-Fi (AWDL, iPhone ↔ iPhone).
+  Android: `data/Push.kt` (payload, `PushMerge`, `PushKeys`, `PushQr`), `push/PushHub.kt` (window, QR window, LAN
+  listener, Bluetooth receiver, incoming queue, `container.push`), `ui/PushSection.kt` (`AcceptConfigsRow` with Show
+  QR code, `PushPage`, app-wide `PushDialogs`), `AppContainer.buildPush / applyPush`; `TailnetController` opens the
+  node's listener from the window and takes pushes with the status poll. iOS: `ResProxyCore/Push.swift` (payload,
+  merge, crypto, sessions incl. QR, `PushQrLink`, `PushQrWindow`, the window in `accept-configs.json`; `PushTests`),
+  `App/PushModel.swift`, `App/PushViews.swift` (`PushQrSheet`); LAN and Bluetooth receiving only while the app is in
+  front; tailnet pushes wait in the node until the app takes them (`TunnelCommand.takePushes`, the tunnel
   posts one notification; `Notify.acceptChanged` re-applies the window); `RP_SCREEN=push`, `RP_PUSH=1` (demo preview).
   A full push keeps the receiver's tailnet on / off in the pushed active chain (unless it has an exit node). The
-  tailnet auth key travels only in a push with the Tailnet part (never in a backup). LAN stops a window after 5
-  sessions that got the receiver's key without a payload (`PushLanServer.MAX_FAILED`, `Push.maxFailedSessions`).
+  tailnet auth key travels only in a push with the Tailnet part (never in a backup). LAN and Bluetooth stop a window
+  after 5 sessions that got the receiver's key without a payload (`PushReceiver.MAX_FAILED`, `Push.maxFailedSessions`;
+  a QR frame that doesn't decrypt isn't counted).
   Discovery probes dial with `srv.Dial` directly, so refused probes don't count as node dial failures (the watchdog).
   Tested: Go two-node, Android LAN receive on the emulator and iOS LAN receive in the simulator against an independent
-  sender, unit tests. Not yet on devices: Android ↔ iOS sessions, Bonjour on real Wi-Fi, tailnet push end to end. LAN
-  can't reach other Android users of the same phone (Android 17); whether the tailnet does between them is untested.
+  sender, unit tests (Android: code and QR sessions over TCP loopback and in-memory streams). Not yet on devices:
+  Android ↔ iOS sessions, Bonjour on real Wi-Fi, tailnet push end to end, anything Bluetooth (neither the emulator nor
+  the simulator has it), QR pairing. LAN can't reach other Android users of the same phone (Android 17); whether the
+  tailnet does between them is untested.
 - Rule runners (both): `stop` / `stopNow` bump a generation; an `apply` that was suspended across a teardown stops
   (and undoes what it just built) instead of leaving rule chains running. Android's rebuild key is made of the
   unresolved hops (round-robin proxy DNS mustn't rebuild them). Both set the exit-node pref to the plan's exit node

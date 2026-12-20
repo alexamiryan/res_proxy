@@ -55,6 +55,12 @@ class MainActivity : ComponentActivity() {
                         nav.navigate("settings/${SettingsPage.IMPORT.name}")
                     }
                 }
+                val pairing by dev.resproxy.ui.IncomingPushLink.qr.collectAsState()
+                LaunchedEffect(pairing) {
+                    if (pairing != null && nav.currentBackStackEntry?.arguments?.getString("page") != SettingsPage.PUSH.name) {
+                        nav.navigate("settings/${SettingsPage.PUSH.name}")
+                    }
+                }
                 NavHost(nav, startDestination = "home") {
                     composable("home") {
                         HomeScreen(
@@ -93,10 +99,15 @@ class MainActivity : ComponentActivity() {
         takeIncoming(intent)
     }
 
-    /** A resproxy://chain link (camera app, browser, messenger): the Import page shows it. */
+    /** A resproxy://chain link (camera app, browser, messenger): the Import page shows it. A resproxy://push link (a
+     *  pairing QR code): the Push page sends to it. */
     private fun takeIncoming(intent: android.content.Intent?) {
         val data = intent?.data ?: return
-        if (data.scheme == "resproxy" && data.host == "chain") dev.resproxy.ui.IncomingImport.text.value = data.toString()
+        if (data.scheme != "resproxy") return
+        when (data.host) {
+            "chain" -> dev.resproxy.ui.IncomingImport.text.value = data.toString()
+            "push" -> dev.resproxy.data.PushQr.parse(data.toString())?.let { dev.resproxy.ui.IncomingPushLink.qr.value = it }
+        }
     }
 
     /** Opening the app (or coming back to it) restarts the tunnel if the user had it on and it isn't running. */

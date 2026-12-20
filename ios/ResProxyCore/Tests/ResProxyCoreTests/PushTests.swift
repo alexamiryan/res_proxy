@@ -357,4 +357,72 @@ final class PushTests: XCTestCase {
         XCTAssertTrue(r.revealedKey)
         XCTAssertEqual(Push.maxFailedSessions, 5)
     }
+
+    // MARK: QR pairing (shared/FORMAT.md → QR pairing, test-vectors/push-qr.json)
+
+    struct QrVector: Decodable {
+        var receiverPrivate, receiverPublic, senderPrivate, senderPublic, secret, iv, plaintext, key, data, bleId, link: String
+        var linkName, linkPlatform: String
+        var linkAddrs: [String]
+        var linkBle: Bool
+    }
+
+    func qrVector() throws -> QrVector { try JSONDecoder().decode(QrVector.self, from: Data(try vec("push-qr.json").utf8)) }
+
+    func testQrVector() throws {
+        let v = try qrVector()
+        let r = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: b64(v.receiverPrivate))
+        let s = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: b64(v.senderPrivate))
+        let rPub = b64(v.receiverPublic), sPub = b64(v.senderPublic)
+        let kr = try PushCrypto.qrKey(r, peer: sPub, secret: b64(v.secret), receiverPublic: rPub, senderPublic: sPub)
+        let ks = try PushCrypto.qrKey(s, peer: rPub, secret: b64(v.secret), receiverPublic: rPub, senderPublic: sPub)
+        XCTAssertEqual(kr.withUnsafeBytes { Data($0) }.base64EncodedString(), v.key)
+        XCTAssertEqual(ks.withUnsafeBytes { Data($0) }.base64EncodedString(), v.key)
+        XCTAssertEqual(try PushCrypto.seal(Data(v.plaintext.utf8), key: ks, iv: b64(v.iv)).data.base64EncodedString(), v.data)
+        XCTAssertEqual(PushCrypto.bleId(rPub), v.bleId)
+
+        let q = try XCTUnwrap(PushQrLink(link: v.link))
+        XCTAssertEqual(q.name, v.linkName)
+        XCTAssertEqual(q.platform, v.linkPlatform)
+        XCTAssertEqual(q.key, rPub)
+        XCTAssertEqual(q.secret, b64(v.secret))
+        XCTAssertEqual(q.addrs, v.linkAddrs)
+        XCTAssertEqual(q.ble, v.linkBle)
+        XCTAssertEqual(q.bleId, v.bleId)
+        XCTAssertEqual(PushQrLink(link: q.link), q)
+    }
+
+    func testQrLinkRejectsWhatIsntOne() {
+        XCTAssertNil(PushQrLink(link: "resproxy://chain?d=abc"))
+        XCTAssertNil(PushQrLink(link: "resproxy://push?v=1&n=x"))
+        XCTAssertNil(PushQrLink(link: "resproxy://push?k=AAAA&s=AAAA"))
+    }
+
+    /// A QR session: no code, one frame, decrypted with the window's key; another window's QR code is refused.
+    func testQrSession() throws {
+        let v = try vector()
+        let w = PushQrWindow()
+        func run(_ q: PushQrLink, window: PushQrWindow) -> (PushStep, PushStep, PushReceiverSession) {
+            let r = PushReceiverSession(name: "iPhone", platform: "ios", qr: window)
+            let s = PushSenderSession(name: "Pixel 8", payload: Data(v.plaintext.utf8), qr: q)
+            func wire(_ f: PushFrame) -> PushFrame? { PushFrame.parse(f.line().dropLast()) }
+            let qrStep = s.handle(wire(r.start().send[0]))
+            XCTAssertFalse(s.needsCode)
+            let got = r.handle(wire(qrStep.send[0]))
+            let res = got.send.isEmpty ? PushStep() : s.handle(wire(got.send[0]))
+            return (got, res, r)
+        }
+        let q = PushQrLink(name: "iPhone", platform: "ios", key: w.publicKey, secret: w.secret, addrs: [], ble: true)
+        let (got, res, r) = run(q, window: w)
+        XCTAssertEqual(got.payload.map { String(decoding: $0, as: UTF8.self) }, v.plaintext)
+        XCTAssertTrue(r.viaQr)
+        XCTAssertFalse(r.revealedKey)
+        XCTAssertTrue(res.done)
+        XCTAssertNil(res.error)
+        let (bad, badRes, r2) = run(q, window: PushQrWindow())
+        XCTAssertNil(bad.payload)
+        XCTAssertNotNil(badRes.error)
+        XCTAssertFalse(r2.revealedKey)
+    }
 }
+

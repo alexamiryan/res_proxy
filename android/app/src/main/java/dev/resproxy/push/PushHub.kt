@@ -11,6 +11,7 @@ import dev.resproxy.MainActivity
 import dev.resproxy.R
 import dev.resproxy.data.DiagLog
 import dev.resproxy.data.PushPayload
+import dev.resproxy.data.PushQr
 import dev.resproxy.net.Tailnet
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -26,7 +27,7 @@ import java.io.File
 data class IncomingPush(
     val id: Long,
     val from: String,
-    /** "LAN" or "Tailnet". */
+    /** "LAN", "Bluetooth" or "Tailnet". */
     val via: String,
     /** Tailnet: the sender is this user's own untagged device; null on the LAN (no identity there). */
     val own: Boolean?,
@@ -35,8 +36,8 @@ data class IncomingPush(
 
 /**
  * Receiving config pushes (shared/FORMAT.md → Config push): the accept window (10 minutes at most, its end kept in
- * `files/accept_until`, not in settings or backups), the LAN listener and Bonjour advertisement while it is open, and
- * the pushes waiting for the user. The tailnet side runs in the node ([dev.resproxy.vpn.TailnetController] opens its
+ * `files/accept_until`, not in settings or backups), the LAN listener with its Bonjour advertisement, the Bluetooth
+ * advert and the pairing QR code while it is open, and the pushes waiting for the user. The tailnet side runs in the node ([dev.resproxy.vpn.TailnetController] opens its
  * listener from [until]); its pushes come in through [received].
  */
 class PushHub(private val context: Context, private val scope: CoroutineScope, private val joinedName: () -> String?) {
@@ -57,13 +58,22 @@ class PushHub(private val context: Context, private val scope: CoroutineScope, p
     /** Why the window closed early (shown under the switch). */
     val notice: StateFlow<String?> = _notice.asStateFlow()
 
-    private val server = PushLanServer(scope, ::deviceName, { _lanCode.value = it }, { from, p -> received(from, "LAN", null, p) }) {
+    @Volatile private var qrWindow: QrWindow? = null
+    private val _qr = MutableStateFlow<PushQr?>(null)
+    /** The pairing QR code's contents while the window is open (shared/FORMAT.md → QR pairing). */
+    val qr: StateFlow<PushQr?> = _qr.asStateFlow()
+
+    private val receiver = PushReceiver(scope, ::deviceName, { qrWindow }, { _lanCode.value = it }, { from, via, p -> received(from, via, null, p) }) {
         scope.launch {
             close()
-            _notice.value = "Turned off: several devices on this network started a push and stopped before sending. " +
+            _notice.value = "Turned off: several devices started a push and stopped before sending. " +
                 "Turn it on again when you push."
         }
     }
+    private val lan = PushLanListener(scope, receiver)
+    private val ble = PushBleReceiver(context, scope, receiver) { deviceName() to (qrWindow?.keys?.public?.let(dev.resproxy.data.PushKeys::bleId) ?: "") }
+    /** Why Bluetooth isn't advertising while the window is open (null = it is, or not applicable). */
+    val bluetoothNote: StateFlow<String?> = ble.state
     private var timer: Job? = null
     private var seq = 0L
 
@@ -93,15 +103,22 @@ class PushHub(private val context: Context, private val scope: CoroutineScope, p
         file.delete()
         _until.value = 0
         timer?.cancel()
-        server.stop()
+        lan.stop()
+        ble.stop()
+        receiver.stop()
         nsd.unregister()
+        qrWindow = null
+        _qr.value = null
         _lanCode.value = null
         DiagLog.log("push: no longer accepting configs")
     }
 
     private fun startWindow() {
-        val port = runCatching { server.start() }.getOrElse { DiagLog.log("push: LAN listener", it); 0 }
+        if (qrWindow == null) { qrWindow = QrWindow(); receiver.reset() }
+        val port = runCatching { lan.start() }.getOrElse { DiagLog.log("push: LAN listener", it); 0 }
         if (port > 0) nsd.register(deviceName(), port)
+        ble.start()
+        updateQr()
         timer?.cancel()
         timer = scope.launch {
             delay((_until.value - System.currentTimeMillis()).coerceAtLeast(0))
@@ -109,9 +126,23 @@ class PushHub(private val context: Context, private val scope: CoroutineScope, p
         }
     }
 
-    /** The user dismissed a LAN code: the sender is told. */
+    /** Rebuilds the QR code (addresses change with the network, Bluetooth with its switch). */
+    fun updateQr() {
+        val w = qrWindow ?: return
+        val addrs = if (lan.port > 0) nsd.localAddresses().map { "$it:${lan.port}" } else emptyList()
+        _qr.value = PushQr(deviceName(), "android", w.keys.public, w.secret, addrs, ble = ble.running)
+    }
+
+    /** Bluetooth permission granted or Bluetooth turned on while the window is open: try advertising again. */
+    fun retryBluetooth() {
+        if (_until.value == 0L) return
+        ble.start()
+        updateQr()
+    }
+
+    /** The user dismissed a code: the sender is told. */
     fun rejectLan() {
-        server.cancelSession()
+        receiver.cancelSession()
         _lanCode.value = null
     }
 

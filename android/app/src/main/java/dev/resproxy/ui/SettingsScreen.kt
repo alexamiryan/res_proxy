@@ -247,8 +247,8 @@ fun SettingsPageScreen(page: SettingsPage, onBack: () -> Unit, onPage: (Settings
             }
             SettingsPage.REPUTATION -> ReputationSettings(s, ::update)
             SettingsPage.BACKUP -> {
-                SettingsGroup("Push over the network") {
-                    SettingRow("Push to other devices", "Send everything, or only parts (a new API key, a VPN), to ResProxy on this Wi-Fi or your tailnet",
+                SettingsGroup("Push to your devices") {
+                    SettingRow("Push to other devices", "Send everything, or only parts (a new API key, a VPN), to ResProxy on this Wi-Fi, nearby over Bluetooth or on your tailnet",
                         onClick = { onPage(SettingsPage.PUSH) })
                     GroupDivider()
                     AcceptConfigsRow()

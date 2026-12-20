@@ -225,13 +225,13 @@ the user. Android receives (notification → Import preview); iOS only sends (no
 ## Config push
 
 Settings → Backup & transfer → Push to other devices: copies all of the setup, or chosen parts, to other ResProxy
-installs on the same LAN or tailnet. Android and iOS send and receive; Chrome does neither.
+installs on the same LAN, over Bluetooth or over the tailnet. Android and iOS send and receive; Chrome does neither.
 
 **Accept window.** A device takes pushes only while the user has "Accept configs" on (Backup & transfer, and the first
 -run screen). It turns itself off after 10 minutes. Its end time is kept outside settings, so it is never in a backup
 (Android `files/accept_until`, iOS App Group `accept-configs.json`). While it is on, the device listens on LAN and, if
-the tailnet runs, on the tailnet, and advertises itself on the LAN. Every push that arrives shows a preview first, and
-nothing changes until the user taps Apply.
+the tailnet runs, on the tailnet, advertises itself on the LAN and over Bluetooth (where it can), and shows a pairing
+QR code. Every push that arrives shows a preview first, and nothing changes until the user taps Apply.
 
 ### Payload
 
@@ -325,6 +325,58 @@ The tailnet already encrypts and authenticates, so there is no extra crypto here
   - R handles one session at a time.
 - **Vector.** `test-vectors/push-lan.json` holds fixed keys, IV and plaintext, with the expected commit, code, key and
   data. Android and iOS check it.
+- **Discovery.** Bonjour needs multicast, which many Wi-Fi networks and phones in power saving drop. Android holds a
+  Wi-Fi multicast lock while it advertises or browses, retries a resolve that failed, and tries every address a
+  resolve gives (IPv4 first). iOS keeps push connections off its own tunnel (`prohibitedInterfaceTypes` other and
+  cellular). Where discovery still fails, the QR code below carries the addresses.
+
+### QR pairing (`resproxy://push`)
+
+While the window is open the receiver shows a QR code with a link that lets a sender connect straight away, without
+Bonjour and without the 6-digit code: scanning it is what proves which device the sender meant.
+
+```
+resproxy://push?v=1&n=<name>&p=android|ios&k=<Rqr>&s=<secret>&a=<host:port>,<host:port>&b=1
+```
+
+- `k`: the window's X25519 public key, `s`: a 16-byte random secret, both unpadded base64url. Both are new for each
+  window and live only in memory (a restarted app shows a new code).
+- `n`: the device name, percent-encoded (UTF-8). `p`: its platform.
+- `a`: the receiver's LAN listener as IPv4 `host:port` (Wi-Fi / Ethernet addresses, not the tunnel's), comma-separated;
+  may be empty.
+- `b=1`: the receiver also advertises over Bluetooth; the sender finds it by the id `i` = the first 4 bytes of
+  SHA-256(Rqr) as lowercase hex.
+- Unknown parameters are ignored; a link without `k` or `s` is not a pairing link.
+- Android has no QR scanner: the camera app opens the link, which opens the app's Push page. iOS scans in the app
+  (Push page → Scan QR code, or Import) and opens the link too.
+
+The sender tries the addresses (3 s each), then Bluetooth, and runs this instead of steps 2–7 above:
+
+1. R → `{"t":"hello",…}` as above.
+2. S → `{"t":"qr","k":"<b64 Spub>","iv":"<b64 12 bytes>","d":"<b64 ciphertext+tag>"}` with a fresh Spub.
+   - Key: HKDF-SHA256 with ikm X25519(own private, peer public: R uses its window key), salt secret ‖ Rqr ‖ Spub, info
+     `"resproxy-push-qr-v1"`, 32 bytes.
+   - Cipher and AAD as in step 6; the plaintext is the payload.
+3. R → `{"t":"ok"}`, or `{"t":"error",…}` when it can't decrypt (wrong or old QR code).
+
+- A `qr` frame that doesn't decrypt reveals nothing and is not counted as a guess (the secret is 128 bits).
+- **Vector.** `test-vectors/push-qr.json`: fixed keys, secret, IV and plaintext with the expected key, data and BLE id,
+  and a link with its parsed fields. Android and iOS check it.
+
+### Bluetooth transport (BLE + L2CAP)
+
+Same frames, code and QR sessions as the LAN, carried by a Bluetooth LE L2CAP connection-oriented channel (a byte
+stream). Android 10+ and iOS; both sides need Bluetooth on. iOS advertises only while the app is on screen.
+
+- **Advertising.** The receiver advertises, connectable, the service `5c2a7f30-6d1e-4b8a-9f3c-2e7d1a4b9c01` (no name:
+  it doesn't fit). Its GATT service has one readable characteristic, `5c2a7f30-6d1e-4b8a-9f3c-2e7d1a4b9c02`, holding
+  UTF-8 JSON `{"v":1,"name":"…","platform":"android"|"ios","psm":<int>,"i":"<id>"}`.
+- **PSM.** The receiver listens on an L2CAP channel without Bluetooth encryption or pairing (Android
+  `listenUsingInsecureL2capChannel`, iOS `publishL2CAPChannel(withEncryption: false)`); `psm` names it. The frames'
+  own X25519 / AES-GCM protect the data.
+- **Sender.** Scans for the service, connects to each new device's GATT, reads the characteristic, disconnects, and
+  lists the device as Bluetooth. Sending opens the L2CAP channel to `psm` and runs the session.
+- One session at a time across LAN and Bluetooth; the guess limit counts both.
 
 ## Provider presets
 

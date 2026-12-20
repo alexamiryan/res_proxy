@@ -381,6 +381,19 @@ public enum PushCrypto {
         return shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: r + s, sharedInfo: info, outputByteCount: 32)
     }
 
+    /// QR pairing: HKDF-SHA256 over X25519 with salt secret ‖ Rqr ‖ Spub and info "resproxy-push-qr-v1".
+    public static func qrKey(_ own: Curve25519.KeyAgreement.PrivateKey, peer: Data, secret: Data, receiverPublic r: Data,
+                             senderPublic s: Data) throws -> SymmetricKey {
+        let shared = try own.sharedSecretFromKeyAgreement(with: Curve25519.KeyAgreement.PublicKey(rawRepresentation: peer))
+        return shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: secret + r + s, sharedInfo: Data("resproxy-push-qr-v1".utf8),
+                                              outputByteCount: 32)
+    }
+
+    /// The id a QR code's receiver advertises over Bluetooth: SHA-256(Rqr)[0..4] as hex.
+    public static func bleId(_ receiverPublic: Data) -> String {
+        Array(SHA256.hash(data: receiverPublic)).prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
     /// (iv, ciphertext + tag), both raw.
     public static func seal(_ plain: Data, key: SymmetricKey, iv: Data? = nil) throws -> (iv: Data, data: Data) {
         let nonce = try iv.map { try AES.GCM.Nonce(data: $0) } ?? AES.GCM.Nonce()
@@ -403,6 +416,8 @@ public enum PushFrame: Equatable, Sendable {
     case commit(c: String, name: String)
     case key(String)
     case data(iv: String, d: String)
+    /// QR pairing: the sender's key and the payload sealed to the window key (shared/FORMAT.md → QR pairing).
+    case qr(k: String, iv: String, d: String)
     case ok
     case error(String)
     case cancel
@@ -414,6 +429,7 @@ public enum PushFrame: Equatable, Sendable {
         case .commit(let c, let n): o = ["t": "commit", "c": c, "name": n]
         case .key(let k): o = ["t": "key", "k": k]
         case .data(let iv, let d): o = ["t": "data", "iv": iv, "d": d]
+        case .qr(let k, let iv, let d): o = ["t": "qr", "k": k, "iv": iv, "d": d]
         case .ok: o = ["t": "ok"]
         case .error(let m): o = ["t": "error", "m": m]
         case .cancel: o = ["t": "cancel"]
@@ -432,6 +448,7 @@ public enum PushFrame: Equatable, Sendable {
         case "commit": return .commit(c: s("c"), name: s("name"))
         case "key": return .key(s("k"))
         case "data": return .data(iv: s("iv"), d: s("d"))
+        case "qr": return .qr(k: s("k"), iv: s("iv"), d: s("d"))
         case "ok": return .ok
         case "error": return .error(s("m"))
         case "cancel": return .cancel
@@ -472,8 +489,13 @@ public final class PushReceiverSession {
     /// stops after `Push.maxFailedSessions` such sessions without a payload).
     public var revealedKey: Bool { !rPub.isEmpty }
 
-    public init(name: String, platform: String, privateKey: Curve25519.KeyAgreement.PrivateKey = .init()) {
-        self.name = name; self.platform = platform; priv = privateKey
+    /// The window's QR key and secret: a `qr` frame sealed to them is accepted instead of the code exchange.
+    private let qrWindow: PushQrWindow?
+    /// The payload came through a QR session (no code was shown).
+    public private(set) var viaQr = false
+
+    public init(name: String, platform: String, privateKey: Curve25519.KeyAgreement.PrivateKey = .init(), qr: PushQrWindow? = nil) {
+        self.name = name; self.platform = platform; priv = privateKey; qrWindow = qr
     }
 
     /// How long to wait for the sender's next frame.
@@ -493,6 +515,18 @@ public final class PushReceiverSession {
         }
         if case .error(let m) = f { state = .done; return .fail("The other device: \(m)") }
         switch (state, f) {
+        case (.waitCommit, .qr(let k, let iv, let d)):
+            state = .done
+            guard let w = qrWindow else { return .fail("Not accepting configs any more", tell: .error("not accepting")) }
+            guard let sPub = Data(base64Encoded: k), sPub.count == 32, let ivd = Data(base64Encoded: iv), let dd = Data(base64Encoded: d),
+                  let key = try? PushCrypto.qrKey(w.key, peer: sPub, secret: w.secret, receiverPublic: w.publicKey, senderPublic: sPub),
+                  let plain = try? PushCrypto.open(iv: ivd, data: dd, key: key) else {
+                // Wrong or old QR code: reveals nothing, not a guess (128-bit secret).
+                return .fail("A device sent settings for an old QR code", tell: .error("can't decrypt: scan the QR code shown now"))
+            }
+            guard plain.count <= Push.maxBytes else { return .fail(PushError.tooBig.localizedDescription, tell: .error("too big")) }
+            viaQr = true
+            var s = PushStep(); s.payload = plain; s.send = [.ok]; s.done = true; return s
         case (.waitCommit, .commit(let c, let n)):
             commit = c; senderName = String(n.prefix(64))
             rPub = priv.publicKey.rawRepresentation
@@ -539,9 +573,12 @@ public final class PushSenderSession {
     public private(set) var receiverName = ""
     public private(set) var receiverPlatform = ""
 
+    /// QR pairing: the scanned receiver; the session sends one `qr` frame after the hello and needs no code.
+    private let qrLink: PushQrLink?
+
     /// `payload`: the encoded PushPayload. `iv` only for tests.
-    public init(name: String, payload: Data, privateKey: Curve25519.KeyAgreement.PrivateKey = .init(), iv: Data? = nil) {
-        self.name = name; self.payload = payload; priv = privateKey; self.iv = iv
+    public init(name: String, payload: Data, privateKey: Curve25519.KeyAgreement.PrivateKey = .init(), iv: Data? = nil, qr: PushQrLink? = nil) {
+        self.name = name; self.payload = payload; priv = privateKey; self.iv = iv; qrLink = qr
     }
 
     public var timeout: TimeInterval { 15 }
@@ -553,6 +590,21 @@ public final class PushSenderSession {
         if case .cancel = f { state = .done; return .fail("Cancelled on the other device") }
         if case .error(let m) = f { state = .done; return .fail("The other device: \(m)") }
         switch (state, f) {
+        case (.waitHello, .hello(let n, let p)) where qrLink != nil:
+            receiverName = n; receiverPlatform = p
+            let q = qrLink!
+            let sPub = priv.publicKey.rawRepresentation
+            do {
+                let key = try PushCrypto.qrKey(priv, peer: q.key, secret: q.secret, receiverPublic: q.key, senderPublic: sPub)
+                let box = try PushCrypto.seal(payload, key: key, iv: iv)
+                state = .waitResult
+                var s = PushStep()
+                s.send = [.qr(k: sPub.base64EncodedString(), iv: box.iv.base64EncodedString(), d: box.data.base64EncodedString())]
+                return s
+            } catch {
+                state = .done
+                return .fail("Couldn't encrypt: \(error.localizedDescription)", tell: .error("encrypt failed"))
+            }
         case (.waitHello, .hello(let n, let p)):
             receiverName = n; receiverPlatform = p
             state = .waitKey
@@ -600,6 +652,71 @@ public final class PushSenderSession {
 
     /// Waiting for the receiver's answer after the data.
     public var resultTimeout: TimeInterval { 30 }
+}
+
+// MARK: - QR pairing
+
+/// The receiver's QR key and secret for one accept window (memory only).
+public struct PushQrWindow: Sendable {
+    public let key: Curve25519.KeyAgreement.PrivateKey
+    public let secret: Data
+    public var publicKey: Data { key.publicKey.rawRepresentation }
+    public var bleId: String { PushCrypto.bleId(publicKey) }
+    public init(key: Curve25519.KeyAgreement.PrivateKey = .init(), secret: Data? = nil) {
+        self.key = key
+        self.secret = secret ?? Data((0..<16).map { _ in UInt8.random(in: 0...255) })
+    }
+}
+
+/// A pairing QR code's link: `resproxy://push?v=1&n=…&p=…&k=…&s=…&a=host:port,…&b=1` (shared/FORMAT.md → QR pairing).
+public struct PushQrLink: Equatable, Hashable, Sendable {
+    public var name: String
+    public var platform: String
+    public var key: Data
+    public var secret: Data
+    public var addrs: [String]
+    public var ble: Bool
+    public var bleId: String { PushCrypto.bleId(key) }
+
+    public init(name: String, platform: String, key: Data, secret: Data, addrs: [String], ble: Bool) {
+        self.name = name; self.platform = platform; self.key = key; self.secret = secret; self.addrs = addrs; self.ble = ble
+    }
+
+    /// Nil unless it's a resproxy://push link with a 32-byte key and a 16-byte secret.
+    public init?(link: String) {
+        guard let c = URLComponents(string: link.trimmingCharacters(in: .whitespacesAndNewlines)),
+              c.scheme?.lowercased() == "resproxy", c.host?.lowercased() == "push" else { return nil }
+        var q: [String: String] = [:]
+        for i in c.queryItems ?? [] where q[i.name] == nil { q[i.name] = i.value ?? "" }
+        guard let k = q["k"].flatMap(Self.unb64u), k.count == 32, let s = q["s"].flatMap(Self.unb64u), s.count == 16 else { return nil }
+        name = String((q["n"] ?? "").prefix(64)); platform = q["p"] ?? ""; key = k; secret = s
+        addrs = Array((q["a"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.prefix(8))
+        ble = q["b"] == "1"
+    }
+
+    public var link: String {
+        var c = URLComponents()
+        c.scheme = "resproxy"; c.host = "push"
+        var items = [URLQueryItem(name: "v", value: "1"), URLQueryItem(name: "n", value: name), URLQueryItem(name: "p", value: platform),
+                     URLQueryItem(name: "k", value: Self.b64u(key)), URLQueryItem(name: "s", value: Self.b64u(secret)),
+                     URLQueryItem(name: "a", value: addrs.joined(separator: ","))]
+        if ble { items.append(URLQueryItem(name: "b", value: "1")) }
+        c.queryItems = items
+        // URLComponents leaves "+" alone, which some decoders read as a space.
+        c.percentEncodedQuery = c.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return c.string ?? ""
+    }
+
+    static func b64u(_ d: Data) -> String {
+        d.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func unb64u(_ s: String) -> Data? {
+        var t = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while t.count % 4 != 0 { t += "=" }
+        return Data(base64Encoded: t)
+    }
 }
 
 // MARK: - tailnet transport (the tunnel's bridge) and the accept window

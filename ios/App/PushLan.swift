@@ -13,19 +13,69 @@ struct PushNetError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-/// One JSON frame per line over a TCP connection, each read with a timeout.
-final class LineConnection: @unchecked Sendable {
+/// A byte stream a push session runs over: a TCP connection (`NWChannel`) or a Bluetooth L2CAP channel (`StreamChannel`).
+protocol PushChannel: AnyObject {
+    /// Outgoing channels: wait until usable (or fail).
+    func start(timeout: TimeInterval) async throws
+    func write(_ d: Data) async throws
+    /// The next bytes; throws once the channel is closed.
+    func read() async throws -> Data
+    func cancel()
+}
+
+/// What push connections may use: never our own tunnel (utun / ipsec), so a VPN without LAN bypass doesn't pull the
+/// LAN into it; peer-to-peer Wi-Fi (AWDL) too, so two iPhones meet even where the router blocks multicast.
+enum PushNet {
+    private static let monitor: NWPathMonitor = {
+        let m = NWPathMonitor()
+        m.start(queue: DispatchQueue(label: "dev.resproxy.push.path"))
+        return m
+    }()
+
+    static func warmUp() { _ = monitor }
+
+    static func parameters() -> NWParameters {
+        let p = NWParameters.tcp
+        p.includePeerToPeer = true
+        p.prohibitedInterfaceTypes = [.cellular]
+        let tunnels = monitor.currentPath.availableInterfaces.filter { $0.name.hasPrefix("utun") || $0.name.hasPrefix("ipsec") }
+        if !tunnels.isEmpty { p.prohibitedInterfaces = tunnels }
+        return p
+    }
+
+    /// This device's IPv4 addresses on Wi-Fi / Ethernet (en*), for the QR code.
+    static func localAddresses() -> [String] {
+        var out: [String] = []
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else { return [] }
+        defer { freeifaddrs(head) }
+        var p = head
+        while let i = p {
+            defer { p = i.pointee.ifa_next }
+            let name = String(cString: i.pointee.ifa_name)
+            guard name.hasPrefix("en"), let sa = i.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET),
+                  i.pointee.ifa_flags & UInt32(IFF_UP) != 0 else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let a = String(cString: host)
+            if !a.hasPrefix("169.254.") && !out.contains(a) { out.append(a) }
+        }
+        return out
+    }
+}
+
+/// A TCP connection through Network.framework.
+final class NWChannel: PushChannel, @unchecked Sendable {
     let conn: NWConnection
     private let queue = DispatchQueue(label: "dev.resproxy.push.conn")
-    private var buffer = Data()
-    private var timedOut = false
-    /// Payload frames are base64 of at most 1 MiB plus the tag.
-    static let maxLine = 2 << 20
 
-    init(_ c: NWConnection) { conn = c }
+    /// `incoming`: a listener's connection, started here.
+    init(_ c: NWConnection, incoming: Bool = false) {
+        conn = c
+        if incoming { c.start(queue: queue) }
+    }
 
-    /// Waits until the connection is ready (outgoing ones) or fails.
-    func start(timeout: TimeInterval = 15) async throws {
+    func start(timeout: TimeInterval) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             var done = false
             let finish: (Error?) -> Void = { e in
@@ -62,18 +112,53 @@ final class LineConnection: @unchecked Sendable {
         return e.localizedDescription
     }
 
-    func send(_ f: PushFrame) async throws {
+    func write(_ d: Data) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            conn.send(content: f.line(), completion: .contentProcessed { e in
+            conn.send(content: d, completion: .contentProcessed { e in
                 if let e { cont.resume(throwing: PushNetError(Self.describe(e))) } else { cont.resume() }
             })
         }
     }
 
-    /// The next frame (nil: a line that isn't one). Throws when the connection ends or `timeout` passes.
+    func read() async throws -> Data {
+        try await withCheckedThrowingContinuation { cont in
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { data, _, complete, err in
+                if let data, !data.isEmpty { cont.resume(returning: data); return }
+                if let err { cont.resume(throwing: PushNetError(Self.describe(err))); return }
+                cont.resume(throwing: PushNetError(complete ? "The other device closed the connection" : "Connection lost"))
+            }
+        }
+    }
+
+    func cancel() { conn.cancel() }
+}
+
+/// One JSON frame per line over a channel, each read with a timeout.
+final class LineConnection: @unchecked Sendable {
+    let channel: PushChannel
+    /// "LAN" or "Bluetooth".
+    let via: String
+    private var buffer = Data()
+    private var timedOut = false
+    private let lock = NSLock()
+    /// Payload frames are base64 of at most 1 MiB plus the tag.
+    static let maxLine = 2 << 20
+
+    init(_ c: PushChannel, via: String) { channel = c; self.via = via }
+
+    /// Waits until an outgoing channel is ready (or fails).
+    func start(timeout: TimeInterval = 15) async throws { try await channel.start(timeout: timeout) }
+
+    func send(_ f: PushFrame) async throws { try await channel.write(f.line()) }
+
+    /// The next frame (nil: a line that isn't one). Throws when the channel ends or `timeout` passes.
     func receive(timeout: TimeInterval) async throws -> PushFrame? {
-        let timer = DispatchWorkItem { [weak self] in self?.timedOut = true; self?.conn.cancel() }
-        queue.asyncAfter(deadline: .now() + timeout, execute: timer)
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock(); self.timedOut = true; self.lock.unlock()
+            self.channel.cancel()
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
         defer { timer.cancel() }
         while true {
             if let i = buffer.firstIndex(of: 10) {
@@ -82,15 +167,12 @@ final class LineConnection: @unchecked Sendable {
                 return PushFrame.parse(Data(line))
             }
             guard buffer.count <= Self.maxLine else { throw PushNetError("The other device sent too much") }
-            let chunk: Data = try await withCheckedThrowingContinuation { cont in
-                conn.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, complete, err in
-                    if let data, !data.isEmpty { cont.resume(returning: data); return }
-                    if self?.timedOut == true { cont.resume(throwing: PushNetError("The other device stopped answering")); return }
-                    if let err { cont.resume(throwing: PushNetError(Self.describe(err))); return }
-                    cont.resume(throwing: PushNetError(complete ? "The other device closed the connection" : "Connection lost"))
-                }
+            do {
+                buffer.append(try await channel.read())
+            } catch {
+                let t = lock.withLock { timedOut }
+                throw t ? PushNetError("The other device stopped answering") : error
             }
-            buffer.append(chunk)
         }
     }
 
@@ -99,24 +181,27 @@ final class LineConnection: @unchecked Sendable {
     /// Sends what's left (an error or cancel), then closes.
     func close(after frames: [PushFrame] = []) async {
         for f in frames { try? await send(f) }
-        conn.cancel()
+        channel.cancel()
     }
 }
 
-/// The receiving side: listens on TCP 47332 (any free port if that's taken) and advertises `_resproxy._tcp` while
-/// "Accept configs" is on and the app is in the foreground. One session at a time.
+/// The receiving side for the LAN and Bluetooth, while "Accept configs" is on and the app is in the foreground: the TCP
+/// listener on 47332 (any free port if that's taken) with its `_resproxy._tcp` advert, and the sessions the Bluetooth
+/// receiver hands over. One session at a time.
 @MainActor
 final class LanPushReceiver {
-    /// The session's code and the sender's name (from its commit, not trusted): show "Enter this code on …".
-    var onCode: ((String, String) -> Void)?
-    /// The decrypted payload (still to be decoded) and the sender's name.
-    var onPayload: ((Data, String) -> Void)?
+    /// The session's code, the sender's name (from its commit, not trusted) and the transport: show "Enter this code on …".
+    var onCode: ((String, String, String) -> Void)?
+    /// The decrypted payload (still to be decoded), the sender's name and the transport.
+    var onPayload: ((Data, String, String) -> Void)?
     /// A session ended without a payload (why), or nil when the code dialog should just close.
     var onEnded: ((String?) -> Void)?
     /// The listener failed (e.g. Local Network access off).
     var onError: ((String?) -> Void)?
     /// Too many sessions got our key without delivering anything (someone guessing the code): close the window.
     var onTooMany: (() -> Void)?
+    /// The listener's port changed (the QR code carries it).
+    var onPort: ((UInt16?) -> Void)?
     /// Such sessions since `start`.
     private var failed = 0
 
@@ -124,11 +209,15 @@ final class LanPushReceiver {
     private var current: LineConnection?
     private var session: PushReceiverSession?
     private var name = ""
+    /// The window's QR key: a sender that scanned the QR code needs no code.
+    private(set) var qr: PushQrWindow?
     /// Our own advert's name as registered (the sender's list leaves it out).
     private(set) var ownServiceName: String?
+    private(set) var port: UInt16?
     var running: Bool { listener != nil }
 
-    func start(name: String) {
+    func start(name: String, qr: PushQrWindow) {
+        self.qr = qr
         guard listener == nil else { return }
         self.name = name
         failed = 0
@@ -138,6 +227,7 @@ final class LanPushReceiver {
     private func listen(port: NWEndpoint.Port) {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        params.includePeerToPeer = true
         guard let l = try? NWListener(using: params, on: port) else {
             if port != .any { listen(port: .any) } else { onError?("Couldn't listen on the local network") }
             return
@@ -156,18 +246,21 @@ final class LanPushReceiver {
                 case .failed(let e):
                     l.cancel()
                     self.listener = nil
+                    self.port = nil
                     // 47332 taken (another app or install): any free port, Bonjour carries it.
-                    if port != .any { self.listen(port: .any) } else { self.onError?(LineConnection.describe(e)) }
+                    if port != .any { self.listen(port: .any) } else { self.onError?(NWChannel.describe(e)) }
                 case .waiting(let e):
-                    self.onError?(LineConnection.describe(e))
+                    self.onError?(NWChannel.describe(e))
                 case .ready:
                     self.onError?(nil)
+                    self.port = l.port?.rawValue
+                    self.onPort?(self.port)
                 default: break
                 }
             }
         }
         l.newConnectionHandler = { [weak self] c in
-            Task { @MainActor in self?.accept(c) }
+            Task { @MainActor in self?.accept(LineConnection(NWChannel(c, incoming: true), via: "LAN")) }
         }
         listener = l
         l.start(queue: .main)
@@ -176,6 +269,8 @@ final class LanPushReceiver {
     func stop() {
         listener?.cancel(); listener = nil
         ownServiceName = nil
+        port = nil
+        qr = nil
         cancelSession()
     }
 
@@ -186,19 +281,16 @@ final class LanPushReceiver {
         session = nil
     }
 
-    private func accept(_ nc: NWConnection) {
+    /// A connection from the listener or the Bluetooth receiver.
+    func accept(_ c: LineConnection) {
         guard current == nil else {
             // One session at a time.
-            let busy = LineConnection(nc)
-            nc.start(queue: .global())
-            Task { await busy.close(after: [.error("busy: another device is sending")]) }
+            Task { await c.close(after: [.error("busy: another device is sending")]) }
             return
         }
-        let c = LineConnection(nc)
-        let s = PushReceiverSession(name: name, platform: "ios")
+        let s = PushReceiverSession(name: name, platform: "ios", qr: qr)
         current = c
         session = s
-        nc.start(queue: DispatchQueue(label: "dev.resproxy.push.in"))
         Task { await run(c, s) }
     }
 
@@ -210,13 +302,13 @@ final class LanPushReceiver {
             while true {
                 try await c.send(step.send)
                 if step.done { break }
-                if let code = step.code { onCode?(code, s.senderName.isEmpty ? "the other device" : s.senderName) }
+                if let code = step.code { onCode?(code, s.senderName.isEmpty ? "the other device" : s.senderName, c.via) }
                 let f = try await c.receive(timeout: s.timeout)
                 step = s.handle(f)
                 if let p = step.payload {
                     try? await c.send(step.send)
                     delivered = true
-                    onPayload?(p, s.senderName)
+                    onPayload?(p, s.senderName, c.via)
                     break
                 }
                 if step.done { why = step.error; try? await c.send(step.send); break }
@@ -232,7 +324,7 @@ final class LanPushReceiver {
         guard current === c else { return } // cancelled by the user
         current = nil
         session = nil
-        // Before a code was shown it was a probe or a stray connection: nothing to tell the user.
+        // Before a code was shown it was a probe, a stray connection or an old QR code: nothing to tell the user.
         onEnded?(s.code != nil ? why : nil)
     }
 }
@@ -254,7 +346,10 @@ final class LanPushBrowser: ObservableObject {
 
     func start() {
         guard browser == nil else { return }
-        let b = NWBrowser(for: .bonjourWithTXTRecord(type: Push.serviceType, domain: nil), using: .tcp)
+        PushNet.warmUp()
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: Push.serviceType, domain: nil), using: params)
         b.browseResultsChangedHandler = { [weak self] results, _ in
             let list: [LanTarget] = results.compactMap { r in
                 guard case .service(let name, _, _, _) = r.endpoint else { return nil }
@@ -267,7 +362,7 @@ final class LanPushBrowser: ObservableObject {
         b.stateUpdateHandler = { [weak self] st in
             Task { @MainActor in
                 switch st {
-                case .failed(let e), .waiting(let e): self?.error = LineConnection.describe(e)
+                case .failed(let e), .waiting(let e): self?.error = NWChannel.describe(e)
                 case .ready: self?.error = nil
                 default: break
                 }
@@ -280,36 +375,88 @@ final class LanPushBrowser: ObservableObject {
     func stop() { browser?.cancel(); browser = nil }
 }
 
-/// The sending side of one LAN session: connect, exchange keys, wait for the code the user types, then send.
+/// The sending side of one session, over the LAN or Bluetooth: connect, exchange keys, wait for the code the user
+/// types, then send. A scanned QR code needs no code: connect (its addresses, then Bluetooth) and send.
 @MainActor
 final class LanPushSend: ObservableObject {
     enum Phase: Equatable { case idle, connecting, needCode, sending, sent, failed(String) }
+    enum Target { case lan(LanTarget), ble(BleTarget), qr(PushQrLink) }
     @Published var phase = Phase.idle
-    private(set) var target: LanTarget?
+    private(set) var targetName = ""
     private var conn: LineConnection?
     private var session: PushSenderSession?
 
-    func start(_ t: LanTarget, payload: Data, from name: String) {
+    func start(_ t: Target, payload: Data, from name: String, ble: BlePushBrowser) {
         cancel(quiet: true)
-        target = t
         phase = .connecting
-        let c = LineConnection(NWConnection(to: t.endpoint, using: .tcp))
-        let s = PushSenderSession(name: name, payload: payload)
-        conn = c; session = s
+        var qr: PushQrLink?
+        switch t {
+        case .lan(let l): targetName = l.name
+        case .ble(let b): targetName = b.name
+        case .qr(let q): targetName = q.name.isEmpty ? "the other device" : q.name; qr = q
+        }
+        let s = PushSenderSession(name: name, payload: payload, qr: qr)
+        session = s
         Task {
+            var c: LineConnection?
             do {
-                try await c.start()
+                let conn = try await self.connect(t, ble: ble)
+                c = conn
+                guard session === s else { conn.channel.cancel(); return }
+                self.conn = conn
                 while true {
-                    let step = s.handle(try await c.receive(timeout: s.timeout))
-                    try await c.send(step.send)
+                    let step = s.handle(try await conn.receive(timeout: s.timeout))
+                    try await conn.send(step.send)
                     if let e = step.error { throw PushNetError(e) }
                     if step.code != nil { break }
+                    if qr != nil { break }
                 }
-                guard conn === c else { return }
-                phase = .needCode
+                guard self.conn === conn else { return }
+                if qr != nil {
+                    phase = .sending
+                    let res = s.handle(try await conn.receive(timeout: 180))
+                    await conn.close(after: res.send)
+                    if let e = res.error { fail(conn, e); return }
+                    guard self.conn === conn else { return }
+                    phase = .sent
+                    self.conn = nil; session = nil
+                } else {
+                    phase = .needCode
+                }
             } catch {
-                fail(c, error.localizedDescription)
+                if let c { fail(c, error.localizedDescription) } else if session === s { session = nil; phase = .failed(error.localizedDescription) }
             }
+        }
+    }
+
+    private func connect(_ t: Target, ble: BlePushBrowser) async throws -> LineConnection {
+        switch t {
+        case .lan(let l):
+            let c = LineConnection(NWChannel(NWConnection(to: l.endpoint, using: PushNet.parameters())), via: "LAN")
+            try await c.start()
+            return c
+        case .ble(let b):
+            return LineConnection(try await ble.open(b), via: "Bluetooth")
+        case .qr(let q):
+            var why = q.addrs.isEmpty ? "it has no Wi-Fi address" : ""
+            for a in q.addrs {
+                guard let i = a.lastIndex(of: ":"), let port = NWEndpoint.Port(String(a[a.index(after: i)...])) else { continue }
+                let host = String(a[..<i])
+                // Only literal addresses: a QR code never makes us look a name up.
+                guard IPv4Address(host) != nil || IPv6Address(host) != nil else { continue }
+                let c = LineConnection(NWChannel(NWConnection(host: NWEndpoint.Host(host), port: port, using: PushNet.parameters())), via: "LAN")
+                do { try await c.start(timeout: 3); return c } catch { why = error.localizedDescription; c.channel.cancel() }
+            }
+            guard q.ble else {
+                throw PushNetError("Can't reach \(targetName) on this network (\(why)). Use the same Wi-Fi, or turn Bluetooth on there and show a new QR code.")
+            }
+            if let e = ble.unavailable {
+                throw PushNetError("Can't reach \(targetName) on this network, and \(e.prefix(1).lowercased() + e.dropFirst())")
+            }
+            guard let b = await ble.find(id: q.bleId, timeout: 15) else {
+                throw PushNetError("\(targetName) isn't on this network or nearby over Bluetooth. Is Accept configs still on there?")
+            }
+            return LineConnection(try await ble.open(b), via: "Bluetooth")
         }
     }
 
@@ -322,7 +469,7 @@ final class LanPushSend: ObservableObject {
             do {
                 try await c.send(step.send)
                 if let e = step.error { await c.close(); fail(c, e); return }
-                let res = s.handle(try await c.receive(timeout: s.resultTimeout))
+                let res = s.handle(try await c.receive(timeout: 180))
                 await c.close(after: res.send)
                 if let e = res.error { fail(c, e); return }
                 guard conn === c else { return }
@@ -335,7 +482,7 @@ final class LanPushSend: ObservableObject {
     }
 
     private func fail(_ c: LineConnection, _ why: String) {
-        guard conn === c else { return }
+        guard conn === c || conn == nil else { return }
         Task { await c.close() }
         conn = nil; session = nil
         phase = .failed(why)

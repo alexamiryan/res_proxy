@@ -208,12 +208,23 @@ class PushKeys(val private: ByteArray = ByteArray(32).also { SecureRandom().next
         }
 
         /** HKDF-SHA256(ikm = shared, salt = Rpub ‖ Spub, info, 32 bytes). */
-        fun key(shared: ByteArray, receiverPublic: ByteArray, senderPublic: ByteArray): ByteArray {
+        fun key(shared: ByteArray, receiverPublic: ByteArray, senderPublic: ByteArray): ByteArray =
+            hkdf(shared, receiverPublic + senderPublic, INFO)
+
+        /** QR pairing: HKDF-SHA256(ikm = shared, salt = secret ‖ Rqr ‖ Spub, info "resproxy-push-qr-v1", 32 bytes). */
+        fun qrKey(shared: ByteArray, secret: ByteArray, receiverPublic: ByteArray, senderPublic: ByteArray): ByteArray =
+            hkdf(shared, secret + receiverPublic + senderPublic, "resproxy-push-qr-v1")
+
+        /** The id a QR code's receiver advertises over Bluetooth: SHA-256(Rqr)[0..4] as hex. */
+        fun bleId(receiverPublic: ByteArray): String =
+            MessageDigest.getInstance("SHA-256").digest(receiverPublic).copyOf(4).joinToString("") { "%02x".format(it) }
+
+        private fun hkdf(ikm: ByteArray, salt: ByteArray, info: String): ByteArray {
             val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(receiverPublic + senderPublic, "HmacSHA256"))
-            val prk = mac.doFinal(shared)
+            mac.init(SecretKeySpec(salt, "HmacSHA256"))
+            val prk = mac.doFinal(ikm)
             mac.init(SecretKeySpec(prk, "HmacSHA256"))
-            return mac.doFinal(INFO.toByteArray() + byteArrayOf(1)).copyOf(32)
+            return mac.doFinal(info.toByteArray() + byteArrayOf(1)).copyOf(32)
         }
 
         fun seal(key: ByteArray, iv: ByteArray, plain: ByteArray): ByteArray = cipher(Cipher.ENCRYPT_MODE, key, iv).doFinal(plain)
@@ -227,5 +238,49 @@ class PushKeys(val private: ByteArray = ByteArray(32).also { SecureRandom().next
 
         fun b64(b: ByteArray): String = Base64.getEncoder().encodeToString(b)
         fun unb64(s: String): ByteArray = Base64.getDecoder().decode(s)
+    }
+}
+
+/**
+ * A pairing QR code's link (shared/FORMAT.md → QR pairing): `resproxy://push?v=1&n=…&p=…&k=…&s=…&a=host:port,…&b=1`.
+ * [key] and [secret] are the receiver's window key and secret; [addrs] its LAN listener; [ble] = it advertises over
+ * Bluetooth too.
+ */
+data class PushQr(val name: String, val platform: String, val key: ByteArray, val secret: ByteArray, val addrs: List<String>, val ble: Boolean) {
+    val bleId: String get() = PushKeys.bleId(key)
+
+    fun link(): String = buildString {
+        append("resproxy://push?v=1&n=").append(enc(name)).append("&p=").append(enc(platform))
+        append("&k=").append(b64u(key)).append("&s=").append(b64u(secret))
+        append("&a=").append(addrs.joinToString(",") { enc(it).replace("%3A", ":") })
+        if (ble) append("&b=1")
+    }
+
+    override fun equals(other: Any?) = other is PushQr && name == other.name && platform == other.platform &&
+        key.contentEquals(other.key) && secret.contentEquals(other.secret) && addrs == other.addrs && ble == other.ble
+    override fun hashCode() = name.hashCode() * 31 + key.contentHashCode()
+
+    companion object {
+        /** Null unless [link] is a resproxy://push link with a 32-byte key and a 16-byte secret. */
+        fun parse(link: String): PushQr? {
+            val t = link.trim()
+            if (!t.startsWith("resproxy://push?", ignoreCase = true)) return null
+            val q = t.substringAfter('?').split('&').mapNotNull { kv ->
+                val i = kv.indexOf('=')
+                if (i <= 0) null else kv.substring(0, i) to runCatching { dec(kv.substring(i + 1)) }.getOrNull()
+            }.filter { it.second != null }.associate { it.first to it.second!! }
+            val key = q["k"]?.let { runCatching { unb64u(it) }.getOrNull() }?.takeIf { it.size == 32 } ?: return null
+            val secret = q["s"]?.let { runCatching { unb64u(it) }.getOrNull() }?.takeIf { it.size == 16 } ?: return null
+            return PushQr(
+                name = q["n"].orEmpty().take(64), platform = q["p"].orEmpty(), key = key, secret = secret,
+                addrs = q["a"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }.take(8),
+                ble = q["b"] == "1",
+            )
+        }
+
+        private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+        private fun dec(s: String) = java.net.URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
+        private fun b64u(b: ByteArray) = Base64.getUrlEncoder().withoutPadding().encodeToString(b)
+        private fun unb64u(s: String) = Base64.getUrlDecoder().decode(s.trimEnd('='))
     }
 }

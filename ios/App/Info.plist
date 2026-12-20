@@ -50,8 +50,10 @@
 	<array>
 		<string>_resproxy._tcp</string>
 	</array>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Send settings to your other devices nearby, or receive them, over Bluetooth.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Scan QR codes of WireGuard configs, proxies and shared chains.</string>
+	<string>Scan QR codes of WireGuard configs, proxies, shared chains and devices to push settings to.</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

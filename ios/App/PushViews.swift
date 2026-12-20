@@ -1,12 +1,14 @@
 // Config push screens: the "Accept configs" switch (Backup & transfer, first run), the receiver's code dialog and
 // preview (global, for both transports), and Settings → Backup & transfer → Push to other devices.
 
+import CoreImage.CIFilterBuiltins
 import ResProxyCore
 import SwiftUI
 
 /// "Accept configs" with what it does and how long it stays on.
 struct AcceptConfigsRow: View {
     @EnvironmentObject var model: AppModel
+    @State private var showQr = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -21,16 +23,67 @@ struct AcceptConfigsRow: View {
                 }
                 Text(where_).font(.footnote).foregroundStyle(.secondary)
                 if let e = model.lanError { Text(e).font(.footnote).foregroundStyle(Brand.down) }
+                if let b = model.bleNote { Text(b).font(.footnote).foregroundStyle(.secondary) }
+                if model.pushQr != nil {
+                    // Borderless: in a Form row next to the toggle, a plain button doesn't get its own taps.
+                    Button { model.updatePushQr(); showQr = true } label: { Label("Show QR code", systemImage: "qrcode") }
+                        .font(.subheadline).buttonStyle(.borderless)
+                }
             }
             if let n = model.pushNote { Text(n).font(.footnote).foregroundStyle(Color.accentColor) }
         }
+        .sheet(isPresented: $showQr) { PushQrSheet().environmentObject(model).tint(Brand.green) }
     }
 
     private var where_: String {
         let tailnet = model.tailnet.running && model.tailnet.status?.running == true
-        return (tailnet ? "Listening on this network and the tailnet. " : "Listening on this network (the tailnet isn't running). ")
-            + "Keep ResProxy open: the local network only works while it's on screen. On the other device: Settings → Backup & transfer → Push to other devices."
+        let ble = model.bleReceiver.advertising ? ", nearby over Bluetooth" : ""
+        return (tailnet ? "Listening on this network\(ble) and the tailnet. " : "Listening on this network\(ble) (the tailnet isn't running). ")
+            + "Keep ResProxy open: Wi-Fi and Bluetooth only work while it's on screen. On the other device: Settings → Backup & transfer → Push to other devices, or scan this device's QR code."
     }
+}
+
+/// The pairing QR code (shared/FORMAT.md → QR pairing): the other device scans it and pushes without a code.
+struct PushQrSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                if let q = model.pushQr, let img = Self.image(q.link) {
+                    Image(uiImage: img).interpolation(.none).resizable().scaledToFit()
+                        .frame(maxWidth: 300).padding(8).background(Color.white).clipShape(RoundedRectangle(cornerRadius: 12))
+                    Text("Android: scan it with the camera app. iPhone: ResProxy → Settings → Backup & transfer → Push to other devices → Scan QR code. No code to type: scanning it is enough.")
+                        .font(.footnote).multilineTextAlignment(.center)
+                    Text(verbatim: [q.addrs.isEmpty ? nil : "Wi-Fi: " + q.addrs.joined(separator: ", "), q.ble ? "Bluetooth" : nil]
+                        .compactMap { $0 }.joined(separator: " · ").ifEmpty("No Wi-Fi address or Bluetooth here: connect to Wi-Fi or turn Bluetooth on."))
+                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                } else {
+                    Text("Turn on Accept configs to show a QR code.").foregroundStyle(.secondary)
+                }
+            }
+            .padding(24)
+            .navigationTitle("Push here")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+        .presentationDetents([.large])
+    }
+
+    static func image(_ s: String) -> UIImage? {
+        let f = CIFilter.qrCodeGenerator()
+        f.message = Data(s.utf8)
+        f.correctionLevel = "L"
+        guard let out = f.outputImage else { return nil }
+        let scaled = out.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        guard let cg = CIContext().createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}
+
+private extension String {
+    func ifEmpty(_ s: String) -> String { isEmpty ? s : self }
 }
 
 // MARK: - receiving
@@ -43,7 +96,7 @@ struct LanCodeSheet: View {
     var body: some View {
         VStack(spacing: 18) {
             Image(systemName: "lock.shield").font(.system(size: 44)).foregroundStyle(Brand.green)
-            Text("\(prompt.sender) wants to push settings").font(.headline).multilineTextAlignment(.center)
+            Text("\(prompt.sender) wants to push settings\(prompt.via == "Bluetooth" ? " over Bluetooth" : "")").font(.headline).multilineTextAlignment(.center)
             Text("Enter this code there:").font(.subheadline).foregroundStyle(.secondary)
             Text(verbatim: String(prompt.code.prefix(3)) + " " + String(prompt.code.suffix(3)))
                 .font(.system(size: 44, weight: .semibold, design: .monospaced)).textSelection(.enabled)
@@ -71,7 +124,7 @@ struct PushPreviewSheet: View {
             Form {
                 Section {
                     LabeledContent("From", value: push.from)
-                    LabeledContent("Via", value: push.via == .lan ? "Local network" : "Tailnet")
+                    LabeledContent("Via", value: push.via == .lan ? "Local network" : push.via == .bluetooth ? "Bluetooth" : "Tailnet")
                     if push.own == false {
                         Label("Not one of your devices: it's shared into your tailnet or tagged. Apply only if you expected it.",
                               systemImage: "exclamationmark.triangle.fill")
@@ -130,7 +183,9 @@ struct PushPreviewSheet: View {
 struct PushView: View {
     @EnvironmentObject var model: AppModel
     @StateObject private var browser = LanPushBrowser()
+    @StateObject private var ble = BlePushBrowser()
     @StateObject private var lan = LanPushSend()
+    @State private var scanning = false
     @State private var everything = true
     @State private var parts: Set<PushPart> = [.CHAINS, .RULES, .DNS]
     @State private var tailnetTargets: [PushTarget] = []
@@ -146,9 +201,11 @@ struct PushView: View {
         let tsNames = Set(tailnetTargets.flatMap { [$0.name.lowercased(), $0.device.lowercased()] }.filter { !$0.isEmpty })
         let own = model.lanReceiver.ownServiceName
         let ts = tailnetTargets.map { PushDestination(kind: .tailnet($0)) }
-        // A device on both: the tailnet one (no code needed).
+        // A device on several: the tailnet one (no code needed), then Wi-Fi, then Bluetooth.
         let lanList = browser.targets.filter { $0.name != own && !tsNames.contains($0.name.lowercased()) }.map { PushDestination(kind: .lan($0)) }
-        return ts + lanList
+        let seen = tsNames.union(lanList.map { $0.name.lowercased() })
+        let bleList = ble.targets.filter { !seen.contains($0.name.lowercased()) }.map { PushDestination(kind: .ble($0)) }
+        return ts + lanList + bleList
     }
 
     var body: some View {
@@ -180,7 +237,25 @@ struct PushView: View {
             } footer: {
                 if !everything { Text("Only the chosen parts change there; the rest stays. Passwords and keys travel only with their part.") }
             }
+            if let q = model.pushLink {
+                Section {
+                    Button { sendQr(q) } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(q.name.isEmpty ? "Scanned device" : q.name).foregroundColor(Color(.label))
+                                Text("QR code" + PushDestination.platform(q.platform) + " · no code needed").font(.footnote).foregroundColor(Color(.secondaryLabel))
+                            }
+                            Spacer()
+                            if sendingTo == "qr" { ProgressView() } else { Image(systemName: "paperplane").foregroundStyle(Color.accentColor) }
+                        }
+                    }
+                    .disabled(sendingTo != nil || (!everything && parts.isEmpty))
+                } header: { Text("From the QR code") } footer: {
+                    Text("A QR code works while Accept configs stays on there: turning it off and on shows a new one.")
+                }
+            }
             Section {
+                Button { scanning = true } label: { Label("Scan QR code", systemImage: "qrcode.viewfinder") }
                 if destinations.isEmpty {
                     HStack(spacing: 10) {
                         ProgressView()
@@ -206,8 +281,9 @@ struct PushView: View {
                 HStack { Text("Send to"); Spacer(); if searching { ProgressView().controlSize(.mini) } }
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Devices show up while “Accept configs” is on there (Settings → Backup & transfer), on this Wi-Fi or your tailnet.")
+                    Text("Devices show up while “Accept configs” is on there (Settings → Backup & transfer), on this Wi-Fi, nearby over Bluetooth or on your tailnet. Not showing up? Show its QR code there and scan it.")
                     if let e = browser.error { Text(e).foregroundStyle(Brand.down) }
+                    if let b = ble.problem, b != "Bluetooth is starting" { Text(b) }
                     if let n = tailnetNote { Text(n) }
                 }
             }
@@ -217,8 +293,16 @@ struct PushView: View {
             }
         }
         .navigationTitle("Push to other devices")
-        .onAppear { browser.start() }
-        .onDisappear { browser.stop(); lan.cancel() }
+        .onAppear { browser.start(); if !model.demo { ble.start() } }
+        .onDisappear { browser.stop(); ble.stop(); lan.cancel() }
+        .sheet(isPresented: $scanning) {
+            QRScanSheet { text in
+                scanning = false
+                if let q = PushQrLink(link: text) { model.pushLink = q } else {
+                    resultOk = false; result = "That QR code isn't a ResProxy push code. On the other device: Accept configs → Show QR code."
+                }
+            }
+        }
         .task { await pollTailnet() }
         .onChange(of: lan.phase) { ph in lanPhase(ph) }
         .sheet(isPresented: $showCode, onDismiss: { if lan.phase == .needCode { lan.cancel(); sendingTo = nil } }) { codeSheet }
@@ -259,12 +343,28 @@ struct PushView: View {
             }
         case .lan(let t):
             if model.demo { sendingTo = nil; codeText = ""; showCode = true; return }
-            lan.start(t, payload: data, from: model.deviceName)
+            lan.start(.lan(t), payload: data, from: model.deviceName, ble: ble)
+        case .ble(let t):
+            lan.start(.ble(t), payload: data, from: model.deviceName, ble: ble)
         }
     }
 
+    private func sendQr(_ q: PushQrLink) {
+        result = nil
+        let data: Data
+        do { data = try model.makePush(parts: parts, full: everything) } catch {
+            result = error.localizedDescription; resultOk = false; return
+        }
+        sendingTo = "qr"
+        if model.demo {
+            Task { try? await Task.sleep(nanoseconds: 800_000_000); sendingTo = nil; resultOk = true; result = "Sent — confirm on \(q.name)" }
+            return
+        }
+        lan.start(.qr(q), payload: data, from: model.deviceName, ble: ble)
+    }
+
     private func lanPhase(_ ph: LanPushSend.Phase) {
-        let name = lan.target?.name ?? "the other device"
+        let name = lan.targetName.isEmpty ? "the other device" : lan.targetName
         switch ph {
         case .needCode: codeText = ""; showCode = true
         case .sent: showCode = false; sendingTo = nil; resultOk = true; result = "Sent — confirm on \(name)"
@@ -285,7 +385,7 @@ struct PushView: View {
                             if d != t { codeText = d }
                         }
                 } footer: {
-                    Text("Type the 6-digit code shown on \(lan.target?.name ?? "the other device"). Nothing is sent until it matches.")
+                    Text("Type the 6-digit code shown on \(lan.targetName.isEmpty ? "the other device" : lan.targetName). Nothing is sent until it matches.")
                 }
                 Section {
                     Button { lan.enter(codeText) } label: {

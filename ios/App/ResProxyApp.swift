@@ -44,9 +44,22 @@ struct RootView: View {
             .tint(Brand.green)
             // resproxy://chain?d=… links and files (.conf, proxy lists) opened with the app.
             .onOpenURL { url in
+                // A pairing QR code scanned with the camera app (shared/FORMAT.md → QR pairing): the Push page sends to it.
+                if url.scheme?.lowercased() == "resproxy" && url.host?.lowercased() == "push" {
+                    if let q = PushQrLink(link: url.absoluteString) { model.pushLink = q; model.showPushPage = true }
+                    return
+                }
                 // resproxy://open (the widget) only opens the app.
                 if url.scheme?.lowercased() == "resproxy" && url.host?.lowercased() != "chain" { return }
                 model.incoming = AppModel.importText(url)
+            }
+            .sheet(isPresented: $model.showPushPage) {
+                NavigationStack {
+                    PushView()
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { model.showPushPage = false } } }
+                }
+                .environmentObject(model)
+                .tint(Brand.green)
             }
             .sheet(item: $model.incoming) { i in
                 NavigationStack {

@@ -8,13 +8,13 @@ import UIKit
 
 /// A push waiting for the user's look in the preview.
 struct IncomingPush: Identifiable {
-    enum Via { case lan, tailnet }
+    enum Via { case lan, bluetooth, tailnet }
     let id = UUID()
     let payload: PushPayload
     let via: Via
     /// The sender's tailnet name (tailnet), else the name it gave.
     let from: String
-    /// Tailnet: the sender is the user's own device (from the node, never the payload). LAN: nil.
+    /// Tailnet: the sender is the user's own device (from the node, never the payload). LAN / Bluetooth: nil.
     let own: Bool?
 }
 
@@ -23,27 +23,32 @@ struct LanCodePrompt: Identifiable, Equatable {
     var id: String { code }
     let code: String
     let sender: String
+    /// "LAN" or "Bluetooth".
+    var via = "LAN"
 }
 
-/// A device to push to, from the LAN browser or the tailnet.
+/// A device to push to, from the LAN browser, Bluetooth or the tailnet.
 struct PushDestination: Identifiable, Hashable {
-    enum Kind: Hashable { case lan(LanTarget), tailnet(PushTarget) }
+    enum Kind: Hashable { case lan(LanTarget), ble(BleTarget), tailnet(PushTarget) }
     let kind: Kind
     var id: String {
         switch kind {
         case .lan(let t): return "lan:" + t.name
+        case .ble(let t): return "ble:" + t.peripheral.identifier.uuidString
         case .tailnet(let t): return "ts:" + t.addr
         }
     }
     var name: String {
         switch kind {
         case .lan(let t): return t.name
+        case .ble(let t): return t.name
         case .tailnet(let t): return t.name.isEmpty ? (t.device.isEmpty ? t.addr : t.device) : t.name
         }
     }
     var detail: String {
         switch kind {
-        case .lan(let t): return "Local network" + Self.platform(t.platform)
+        case .lan(let t): return "Wi-Fi" + Self.platform(t.platform)
+        case .ble(let t): return "Bluetooth" + Self.platform(t.platform)
         case .tailnet(let t): return "Tailnet" + Self.platform(t.platform.isEmpty ? t.os : t.platform)
         }
     }
@@ -61,13 +66,14 @@ extension AppModel {
     var deviceName: String { store.pushDeviceName(fallback: UIDevice.current.name) }
 
     func setUpPush() {
-        lanReceiver.onCode = { [weak self] code, sender in self?.lanCode = LanCodePrompt(code: code, sender: sender) }
-        lanReceiver.onPayload = { [weak self] data, sender in
+        lanReceiver.onCode = { [weak self] code, sender, via in self?.lanCode = LanCodePrompt(code: code, sender: sender, via: via) }
+        lanReceiver.onPayload = { [weak self] data, sender, via in
             guard let self else { return }
             self.lanCode = nil
             do {
                 let p = try Push.decode(data)
-                self.incomingPushes.append(IncomingPush(payload: p, via: .lan, from: p.from.isEmpty ? sender : p.from, own: nil))
+                let from = p.from.isEmpty ? (sender.isEmpty ? "A device nearby" : sender) : p.from
+                self.incomingPushes.append(IncomingPush(payload: p, via: via == "Bluetooth" ? .bluetooth : .lan, from: from, own: nil))
             } catch {
                 self.pushNote = "Received settings that can't be read: \(error.localizedDescription)"
             }
@@ -78,10 +84,17 @@ extension AppModel {
             if let why { self.pushNote = "Nothing received: \(why)" }
         }
         lanReceiver.onError = { [weak self] e in self?.lanError = e }
+        lanReceiver.onPort = { [weak self] _ in self?.updatePushQr() }
+        bleReceiver.onChannel = { [weak self] c in self?.lanReceiver.accept(LineConnection(c, via: "Bluetooth")) }
+        bleReceiver.onState = { [weak self] why in
+            guard let self else { return }
+            self.bleNote = why
+            self.updatePushQr()
+        }
         lanReceiver.onTooMany = { [weak self] in
             guard let self else { return }
             self.setAccepting(false)
-            self.pushNote = "Turned off: several devices on this network started a push and stopped before sending. Turn it on again when you push."
+            self.pushNote = "Turned off: several devices started a push and stopped before sending. Turn it on again when you push."
         }
         scheduleAcceptEnd()
         updateLanReceiver()
@@ -126,16 +139,36 @@ extension AppModel {
         updateLanReceiver()
     }
 
-    /// The LAN listener runs while the window is open and the app is in front.
+    /// The LAN listener and the Bluetooth advert run while the window is open and the app is in front. The QR key
+    /// lasts the whole window (a code shown before going to the background still works after).
     func updateLanReceiver() {
-        if demo { return }
+        if demo {
+            pushQr = accepting ? PushQrLink(name: deviceName, platform: "ios", key: Data(repeating: 7, count: 32),
+                                            secret: Data(repeating: 9, count: 16), addrs: ["192.168.1.20:47332"], ble: true) : nil
+            return
+        }
+        if !accepting { qrWindow = nil }
         if accepting && foreground {
-            lanReceiver.start(name: deviceName)
+            let w = qrWindow ?? PushQrWindow()
+            qrWindow = w
+            lanReceiver.start(name: deviceName, qr: w)
+            bleReceiver.start(name: deviceName, id: w.bleId)
         } else {
             lanReceiver.stop()
+            bleReceiver.stop()
             lanCode = nil
             lanError = nil
+            bleNote = nil
         }
+        updatePushQr()
+    }
+
+    /// The QR code's link: the window's key, this device's Wi-Fi addresses with the listener's port, Bluetooth.
+    func updatePushQr() {
+        guard let w = qrWindow, accepting, foreground else { if !demo { pushQr = nil }; return }
+        let addrs = lanReceiver.port.map { p in PushNet.localAddresses().map { "\($0):\(p)" } } ?? []
+        pushQr = PushQrLink(name: deviceName, platform: "ios", key: w.publicKey, secret: w.secret, addrs: addrs,
+                            ble: bleReceiver.advertising)
     }
 
     func cancelLanSession() {

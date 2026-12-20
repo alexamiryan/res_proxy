@@ -91,6 +91,8 @@ struct ImportView: View {
         .sheet(isPresented: $scanning) {
             QRScanSheet { code in
                 scanning = false
+                // A pairing QR code (Accept configs → Show QR code): the Push page sends to it.
+                if let q = PushQrLink(link: code) { model.pushLink = q; model.showPushPage = true; return }
                 text = code; name = ""; done = nil; note = nil
             }
         }

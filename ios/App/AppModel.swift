@@ -69,6 +69,15 @@ final class AppModel: ObservableObject {
     /// The app is in the foreground (the LAN listener runs only then).
     var foreground = true
     let lanReceiver = LanPushReceiver()
+    let bleReceiver = BlePushReceiver()
+    /// The open window's QR key (memory only) and the QR code it shows; why Bluetooth isn't advertising.
+    var qrWindow: PushQrWindow?
+    @Published var pushQr: PushQrLink?
+    @Published var bleNote: String?
+    /// A pairing QR code scanned or opened as a resproxy://push link: the Push page sends to it.
+    @Published var pushLink: PushQrLink?
+    /// Open the Push page over everything (a resproxy://push link from outside the page).
+    @Published var showPushPage = false
     var acceptTimer: Task<Void, Never>?
     var takingPushes = false
 

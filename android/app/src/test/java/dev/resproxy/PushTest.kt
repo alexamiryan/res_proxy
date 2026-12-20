@@ -28,7 +28,30 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import dev.resproxy.data.PushQr
+import dev.resproxy.push.LanIncoming
+import dev.resproxy.push.PushClient
+import dev.resproxy.push.PushLink
+import dev.resproxy.push.PushReceiver
+import dev.resproxy.push.QrWindow
+import dev.resproxy.push.SocketLink
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.jsonArray
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import java.util.concurrent.atomic.AtomicReference
 
 class PushTest {
     private val dir = generateSequence(File("").absoluteFile) { it.parentFile }.map { File(it, "shared/test-vectors") }.first { it.isDirectory }
@@ -172,14 +195,18 @@ class PushTest {
 }
 
 class PushLanTest {
+    private val dir = generateSequence(File("").absoluteFile) { it.parentFile }.map { File(it, "shared/test-vectors") }.first { it.isDirectory }
+
     private fun runPush(typed: (String) -> String): Pair<String?, List<PushPayload>> = kotlinx.coroutines.runBlocking {
         val got = java.util.concurrent.CopyOnWriteArrayList<PushPayload>()
         val codes = java.util.concurrent.LinkedBlockingQueue<String>()
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
-        val server = dev.resproxy.push.PushLanServer(scope, { "Tablet" }, { it?.let { l -> codes.add(l.code) } }, { _, p -> got.add(p) })
+        val receiver = PushReceiver(scope, { "Tablet" }, { null }, { it?.let { l -> codes.add(l.code) } }, { _, _, p -> got.add(p) })
+        val server = dev.resproxy.push.PushLanListener(scope, receiver)
         val port = server.start()
         try {
-            val client = dev.resproxy.push.PushLanClient.open(java.net.InetAddress.getLoopbackAddress(), port, "Phone")
+            val link = SocketLink.connect(listOf(java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), port)))
+            val client = PushClient.open(link, "Phone")
             assertEquals("Tablet", client.receiverName)
             val shown = codes.poll(5, java.util.concurrent.TimeUnit.SECONDS)
             assertEquals(client.code, shown)
@@ -206,11 +233,13 @@ class PushLanTest {
     fun stopsAfterTooManyGuesses() = kotlinx.coroutines.runBlocking {
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
         val tooMany = java.util.concurrent.CountDownLatch(1)
-        val server = dev.resproxy.push.PushLanServer(scope, { "Tablet" }, {}, { _, _ -> }) { tooMany.countDown() }
+        val receiver = PushReceiver(scope, { "Tablet" }, { null }, {}, { _, _, _ -> }) { tooMany.countDown() }
+        val server = dev.resproxy.push.PushLanListener(scope, receiver)
         val port = server.start()
         try {
-            repeat(dev.resproxy.push.PushLanServer.MAX_FAILED) {
-                val client = dev.resproxy.push.PushLanClient.open(java.net.InetAddress.getLoopbackAddress(), port, "Guesser")
+            repeat(PushReceiver.MAX_FAILED) {
+                val link = SocketLink.connect(listOf(java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), port)))
+                val client = PushClient.open(link, "Guesser")
                 client.cancel()
                 Thread.sleep(100)
             }
@@ -227,5 +256,112 @@ class PushLanTest {
         assertTrue(err != null)
         Thread.sleep(200)
         assertTrue(got.isEmpty())
+    }
+
+    // MARK: QR pairing and sessions over any link (shared/FORMAT.md → QR pairing, Bluetooth transport)
+
+    @Test
+    fun qrVector() {
+        val o = Json.parseToJsonElement(File(dir, "push-qr.json").readText()).jsonObject
+        val v = o.filterValues { it is kotlinx.serialization.json.JsonPrimitive }.mapValues { it.value.jsonPrimitive.content }
+        val r = PushKeys(PushKeys.unb64(v.getValue("receiverPrivate")))
+        val s = PushKeys(PushKeys.unb64(v.getValue("senderPrivate")))
+        val secret = PushKeys.unb64(v.getValue("secret"))
+        val kr = PushKeys.qrKey(r.shared(s.public), secret, r.public, s.public)
+        val ks = PushKeys.qrKey(s.shared(r.public), secret, r.public, s.public)
+        assertEquals(v["key"], PushKeys.b64(kr))
+        assertArrayEquals(kr, ks)
+        val iv = PushKeys.unb64(v.getValue("iv"))
+        assertEquals(v["data"], PushKeys.b64(PushKeys.seal(ks, iv, v.getValue("plaintext").toByteArray())))
+        assertEquals(v["bleId"], PushKeys.bleId(r.public))
+
+        val q = PushQr.parse(v.getValue("link"))!!
+        assertEquals(v["linkName"], q.name)
+        assertEquals(v["linkPlatform"], q.platform)
+        assertArrayEquals(r.public, q.key)
+        assertArrayEquals(secret, q.secret)
+        assertEquals(o.getValue("linkAddrs").jsonArray.map { it.jsonPrimitive.content }, q.addrs)
+        assertEquals(v["linkBle"] == "true", q.ble)
+        assertEquals(v["bleId"], q.bleId)
+        // What this build writes reads back the same.
+        assertEquals(q, PushQr.parse(q.link()))
+    }
+
+    @Test
+    fun qrLinkRejectsWhatIsntOne() {
+        assertNull(PushQr.parse("resproxy://chain?d=abc"))
+        assertNull(PushQr.parse("resproxy://push?v=1&n=x"))
+        assertNull(PushQr.parse("resproxy://push?k=AAAA&s=AAAA"))
+        // Names only from literal addresses: a QR code never makes us look a name up.
+        assertEquals(1, SocketLink.parse(listOf("192.168.1.2:47332", "evil.example:80", "10.0.0.1:0", "nonsense")).size)
+    }
+
+    private class PipeLink(override val input: InputStream, override val output: OutputStream, override val via: String) : PushLink {
+        override val peer = "test"
+        override fun timeout(ms: Int) {}
+        override fun close() { runCatching { input.close() }; runCatching { output.close() } }
+    }
+
+    private fun pipes(via: String = "Bluetooth"): Pair<PushLink, PushLink> {
+        val aOut = PipedOutputStream(); val bIn = PipedInputStream(aOut, 1 shl 16)
+        val bOut = PipedOutputStream(); val aIn = PipedInputStream(bOut, 1 shl 16)
+        return PipeLink(aIn, aOut, via) to PipeLink(bIn, bOut, via)
+    }
+
+    private val payloadJson = PushPayload(from = "Pixel 8", parts = listOf("REPUTATION"), backup = BackupPayload(apiKeys = ApiKeys(scamalyticsKey = "k"))).encode()
+
+    private class Rig(qr: QrWindow?) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val shown = AtomicReference<LanIncoming?>(null)
+        val got = CompletableDeferred<Pair<String, PushPayload>>()
+        val receiver = PushReceiver(scope, { "iPhone" }, { qr }, { if (it != null) shown.set(it) }, { _, via, p -> got.complete(via to p) })
+    }
+
+    @Test
+    fun codeSessionOverAnyLink() = runBlocking {
+        val rig = Rig(null)
+        val (a, b) = pipes()
+        rig.receiver.accept(b)
+        val client = PushClient.open(a, "Pixel 8")
+        assertEquals("iPhone", client.receiverName)
+        withTimeout(5_000) { while (rig.shown.get() == null) delay(10) }
+        assertEquals(client.code, rig.shown.get()!!.code)
+        assertEquals("Bluetooth", rig.shown.get()!!.via)
+        assertNull(client.send(client.code, payloadJson))
+        val (via, p) = withTimeout(5_000) { rig.got.await() }
+        assertEquals("Bluetooth", via)
+        assertEquals("k", p.backup.apiKeys.scamalyticsKey)
+        rig.scope.cancel()
+    }
+
+    @Test
+    fun wrongCodeOverBluetoothSendsNothing() = runBlocking {
+        val rig = Rig(null)
+        val (a, b) = pipes()
+        rig.receiver.accept(b)
+        val client = PushClient.open(a, "Pixel 8")
+        val wrong = if (client.code == "000000") "111111" else "000000"
+        assertNotNull(client.send(wrong, payloadJson))
+        delay(200)
+        assertFalse(rig.got.isCompleted)
+        rig.scope.cancel()
+    }
+
+    @Test
+    fun qrSessionNeedsTheWindowsKey() = runBlocking {
+        val w = QrWindow()
+        val rig = Rig(w)
+        val q = PushQr("iPhone", "ios", w.keys.public, w.secret, emptyList(), ble = true)
+        val (a, b) = pipes()
+        rig.receiver.accept(b)
+        assertNull(PushClient.sendQr(a, q, payloadJson))
+        assertEquals("k", withTimeout(5_000) { rig.got.await() }.second.backup.apiKeys.scamalyticsKey)
+        // An old QR code (another window's secret) is refused.
+        val rig2 = Rig(QrWindow())
+        val (a2, b2) = pipes()
+        rig2.receiver.accept(b2)
+        assertNotNull(PushClient.sendQr(a2, q, payloadJson))
+        assertFalse(rig2.got.isCompleted)
+        rig.scope.cancel(); rig2.scope.cancel()
     }
 }

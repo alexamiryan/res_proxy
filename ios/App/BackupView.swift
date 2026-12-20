@@ -27,7 +27,7 @@ struct BackupView: View {
             }
             Section {
                 NavigationLink { PushView() } label: {
-                    SettingLabel(title: "Push to other devices", subtitle: "Send everything or chosen parts to ResProxy on your other phones, over this Wi-Fi or the tailnet",
+                    SettingLabel(title: "Push to other devices", subtitle: "Send everything or chosen parts to ResProxy on your other phones, over this Wi-Fi, Bluetooth or the tailnet",
                                  icon: "paperplane.fill")
                 }
                 AcceptConfigsRow()

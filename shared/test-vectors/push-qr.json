@@ -1,0 +1,20 @@
+{
+  "bleId": "aaa8fff7",
+  "data": "61nOLDcr94nsL8iqWCeO6qTZA3Tbdlz95y4dCGF63b/diUE3gYUyq7u6HdJjceWsnE44BC2o3AOHwRL5lb7swz1iPn6QAqYAfwBRIcKWoGeUVyXPV8ALqRH13sabow0mLsgSSG8cJf/D81rHRKTDdp3JeUowHa+mSHm6dLgVpiM++QbnyA6WqSObNGwCUwUhZzKf5fh/2CTMyWvmvSJf+EvTD3UgDY565CDnFcgc77FoHg==",
+  "iv": "AQIDBAUGBwgJCgsM",
+  "key": "pVMJNO6O4dd3T6io4SvBt8r9gLKPo0fa7QlpmETBrv0=",
+  "link": "resproxy://push?v=1\u0026n=Pixel%208%20%C2%B7%20user%2010\u0026p=android\u0026k=B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw\u0026s=oKGio6SlpqeoqaqrrK2urw\u0026a=192.168.1.23:47332,10.0.0.5:40001\u0026b=1",
+  "linkAddrs": [
+    "192.168.1.23:47332",
+    "10.0.0.5:40001"
+  ],
+  "linkBle": true,
+  "linkName": "Pixel 8 · user 10",
+  "linkPlatform": "android",
+  "plaintext": "{\"v\":1,\"createdAt\":1762300000000,\"from\":\"Pixel 8\",\"full\":false,\"parts\":[\"REPUTATION\"],\"backup\":{\"version\":1,\"apiKeys\":{\"scamalyticsKey\":\"k\"}},\"tailnetAuthKey\":\"\"}",
+  "receiverPrivate": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+  "receiverPublic": "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw=",
+  "secret": "oKGio6SlpqeoqaqrrK2urw==",
+  "senderPrivate": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8=",
+  "senderPublic": "ST6C/HRGSlkmiBdiPSBTxeuOLMSpiLT+4XnsawENUx0="
+}
