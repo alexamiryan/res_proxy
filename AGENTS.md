@@ -763,14 +763,14 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 - Remote: `git@github.com:alexamiryan/res_proxy.git`. Always commit and push to `main`, no branches for now.
 - Remote git operations (push, fetch) run in WSL, where the SSH key is unlocked; local git and builds stay on
   Windows. The Windows `gh` CLI is logged in and handles the GitHub API.
-- **Every push is a release:** run `scripts/release.sh` (Git Bash) instead of a bare push. It needs a clean
-  tree on `main`, runs all test suites, builds the debug APK, the extension zip and the helper for
-  windows/amd64, linux/amd64, darwin/arm64 and darwin/amd64, pushes via WSL and creates release
-  `v0.1.<commit count>` with all of them attached and the commit subjects as notes.
-- From the Mac (iOS work) `release.sh` can't run (it needs Windows, WSL and `gh`): run the suites there
-  (`bash gradlew testDebugUnitTest` (`gradlew` isn't executable in git) with a git-ignored `local.properties`:
-  `sdk.dir` = `~/Library/Android/sdk`, `go.dir` = `~/sdk/go`; `npm test`, `go test`, `swift test`), push with plain `git push`, and publish the release
-  later from Windows (`release.sh` skips the push when there is nothing new and creates the missing release).
+- **Every push is a release:** run `scripts/release.sh` instead of a bare push, on Windows (Git Bash) or the Mac.
+  It needs `main` with no uncommitted changes to tracked files and a logged-in `gh`, runs the Android, Chrome and
+  helper tests, builds the debug APK, the extension zip and the helper for windows/amd64, linux/amd64, darwin/arm64
+  and darwin/amd64, pushes (Windows: via WSL, where the SSH key is; elsewhere plain `git push`) and creates release
+  `v0.1.<commit count>` with all of them attached and the commit subjects since the last tag as notes. It skips the
+  push when there is nothing new and creates a missing release. It doesn't run `swift test` or the Go suites beyond
+  the helper: run those first after iOS / engine work. On the Mac `gh` is `~/sdk/gh` (on PATH via `~/.zprofile`) and
+  `android/local.properties` (git-ignored) has `sdk.dir` = `~/Library/Android/sdk`, `go.dir` = `~/sdk/go`.
 - `versionCode` is the commit count (`android/app/build.gradle.kts`), so each release installs over the previous
   one. The extension version is `0.1.<commit count>` too (stamped by `chrome/build.mjs`).
   The release ships the debug-signed APK (same key as the builds already on the phone; R8 release builds are
