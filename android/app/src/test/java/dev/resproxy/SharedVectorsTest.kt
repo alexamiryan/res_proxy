@@ -68,8 +68,9 @@ class SharedVectorsTest {
             val s = json.decodeFromJsonElement(dev.resproxy.data.AppSettings.serializer(), o["settings"]!!)
             val plan = s.rulePlan()
             val want = o["plan"]!!.jsonObject
+            // The plan carries entries as normalizeMatch leaves them (`*.wild.example` → `wild.example`).
             val wantRules = want["rules"]!!.jsonArray.map { r ->
-                r.jsonObject["match"]!!.jsonArray.map { it.jsonPrimitive.content } to r.jsonObject["target"]!!.jsonPrimitive.content
+                r.jsonObject["match"]!!.jsonArray.mapNotNull { dev.resproxy.data.normalizeMatch(it.jsonPrimitive.content) } to r.jsonObject["target"]!!.jsonPrimitive.content
             }
             assertEquals(name, wantRules, plan.rules.map { it.match to it.target })
             fun ids(k: String) = want[k]!!.jsonArray.map { it.jsonPrimitive.content }

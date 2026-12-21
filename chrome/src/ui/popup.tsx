@@ -1,6 +1,6 @@
 import { render } from 'preact'
 import { useState } from 'preact/hooks'
-import { PROVIDERS, PROVIDER_LABEL, PROXY_TYPE_LABEL, accountProxies, ipLocked, proxyTypeOf, selectedProxy, staticLabel } from '../core/models'
+import { PROVIDERS, PROVIDER_LABEL, PROXY_TYPE_LABEL, accountProxies, activeChainOf, chromeChainProblem, ipLocked, proxyTypeOf, selectedProxy, staticLabel, type AppSettings } from '../core/models'
 import { SOURCE_LABEL, type ReputationReport } from '../core/reputation'
 import { flagEmoji } from '../core/locations'
 import { isActive, type TunnelStatus, type UiState } from '../shared/protocol'
@@ -59,6 +59,12 @@ function Popup() {
         <>
           <Power st={st} onToggle={() => act(isActive(st.phase) ? 'disconnect' : 'connect')} />
           {(st.message || err) && <p class={`status-msg${st.phase === 'ERROR' || err || st.phase === 'PROXY_DOWN' ? ' bad' : ''}`}>{err || st.message}</p>}
+          {isActive(st.phase) && st.incognitoDirect && (
+            <p class="status-msg bad">Incognito windows don't go through ResProxy (they use your real IP).{' '}
+              <button class="link" onClick={() => void send({ type: 'openExtensionPage' })}>Allow in Incognito</button>, then reconnect.</p>
+          )}
+          {state.secretsError && <p class="status-msg bad">{state.secretsError}. <button class="link" onClick={() => openOptions('backup')}>Settings</button></p>}
+          <ChainPicker s={s} />
 
           <section class="card">
             <h2>{type === 'RESIDENTIAL' ? 'Proxy and location' : 'Proxy'}</h2>
@@ -89,6 +95,25 @@ function Popup() {
         </>
       )}
     </div>
+  )
+}
+
+/** Saved chains (from the phone apps); Chrome builds only [VPN?, proxy], the others are marked and refused. */
+function ChainPicker({ s }: { s: AppSettings }) {
+  const problem = chromeChainProblem(s)
+  if (s.chains.length < 2 && !problem) return null
+  const active = activeChainOf(s)
+  const supported = (id: string) => !chromeChainProblem({ ...s, activeChain: id })
+  return (
+    <section class="card">
+      <label class="field">
+        <span class="field-label">Chain</span>
+        <select value={active.id} onChange={(e) => void send({ type: 'updateSettings', patch: { activeChain: (e.target as HTMLSelectElement).value } })}>
+          {s.chains.map((c) => <option value={c.id}>{c.name || 'Chain'}{supported(c.id) ? '' : ' (phone only)'}</option>)}
+        </select>
+      </label>
+      {problem && <p class="hint warn">{problem}</p>}
+    </section>
   )
 }
 

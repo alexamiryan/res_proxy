@@ -92,7 +92,7 @@ struct ImportView: View {
             QRScanSheet { code in
                 scanning = false
                 // A pairing QR code (Accept configs → Show QR code): the Push page sends to it.
-                if let q = PushQrLink(link: code) { model.pushLink = q; model.showPushPage = true; return }
+                if let q = PushQrLink(link: code) { model.pushLink = q; model.pushLinkExternal = false; model.showPushPage = true; return }
                 text = code; name = ""; done = nil; note = nil
             }
         }
@@ -203,6 +203,16 @@ private struct ChainImport: View {
             // A link can come from anywhere: show everything it sets.
             LabeledContent("DNS") { Text(verbatim: dnsText).foregroundStyle(.secondary).lineLimit(3) }
             LabeledContent("If the IP fails") { Text(share.chain.warnOnly ? "Warn only" : "Block").foregroundStyle(.secondary) }
+            LabeledContent("Tailnet") {
+                Text(share.chain.usesTailnet ? "On" : share.chain.tailnet == nil ? "As now" : "Off").foregroundStyle(.secondary)
+            }
+            if let p = share.usedProfile {
+                // Where the link's own WireGuard profile sends this iPhone's traffic.
+                LabeledContent("VPN server") {
+                    Text(verbatim: (try? WireGuardConfig.parse(p.config).endpoint).flatMap { $0.isEmpty ? nil : $0 } ?? "Not readable")
+                        .foregroundStyle(.secondary)
+                }
+            }
             if share.chain.hops.contains(where: hopMissing) {
                 Text("Hops in red aren't set up on this iPhone yet: tap them on Home after adding the chain.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -210,7 +220,7 @@ private struct ChainImport: View {
             Button("Add and use") { model.importChain(share, use: true); done("Added the chain and made it the active one.") }
             Button("Add") { model.importChain(share, use: false); done("Added the chain. Switch to it on Home.") }
         } header: { Text("Chain") } footer: {
-            if share.vpnProfile != nil { Text("Includes its VPN profile (with the private key); it is added to your VPN profiles.") }
+            if share.usedProfile != nil { Text("Includes its VPN profile (with the private key); it is added to your VPN profiles.") }
         }
     }
 
@@ -232,7 +242,7 @@ private struct ChainImport: View {
         switch h.kind {
         case .EXIT: return h.exitNodeName.isEmpty ? "Exit node" : h.exitNodeName
         case .VPN:
-            if let p = share.vpnProfile { return p.name }
+            if let p = share.usedProfile { return p.name + " (from the link)" }
             switch VpnExit.parse(h.vpn) {
             case .mullvad(let code): return "Mullvad " + code
             case .imported(let id): return model.vpnProfiles.first { $0.id == id }?.name ?? "A VPN profile you don't have"
@@ -248,7 +258,7 @@ private struct ChainImport: View {
         switch h.kind {
         case .EXIT: return model.tailnetJoined == nil || !model.exitNodes.contains { $0.id == h.exitNode }
         case .VPN:
-            if share.vpnProfile != nil { return false }
+            if share.usedProfile != nil { return false }
             switch VpnExit.parse(h.vpn) {
             case .mullvad: return model.mullvad == nil
             case .imported(let id): return !model.vpnProfiles.contains { $0.id == id }

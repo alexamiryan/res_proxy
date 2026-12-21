@@ -123,11 +123,28 @@ class TailnetController(
     private var settleJob: Job? = null
     private var crashChecked = false
 
+    /**
+     * The names the node last had in this process (MagicDNS suffix, device short names), so the relays refuse them
+     * while it is down instead of sending them to the proxy or the LAN (A10).
+     */
+    @Volatile private var down: Tailnet.Down = Tailnet.Down.EMPTY
+    private var downKey: Pair<String, Set<String>>? = null
+
     /** For the relays: the tailnet route while the tailnet is on (fail-fast while it isn't running), else null. */
     fun route(): TailnetRoute? = when {
         !enabled -> null
         Tailnet.running -> Tailnet
-        else -> Tailnet.Down
+        else -> down
+    }
+
+    private fun rememberNames(st: dev.resproxy.net.TailnetStatus) {
+        val suffix = st.magicDnsSuffix.ifEmpty { st.dnsName.substringAfter('.', "") }
+        val names = st.peers.filter { !it.mullvad }.map { it.shortName }.filter { it.isNotEmpty() }.toSet()
+        if (suffix.isEmpty() && names.isEmpty()) return
+        val key = suffix to names
+        if (key == downKey) return
+        downKey = key
+        down = Tailnet.Down(suffix, names)
     }
 
     /** What the node is (re)started from: a change restarts it. */
@@ -336,6 +353,7 @@ class TailnetController(
         while (kotlinx.coroutines.currentCoroutineContext().isActive) {
             val st = if (Tailnet.running) runCatching { Tailnet.status() }.getOrNull() else null
             if (st != null) _ui.update { it.copy(status = st, running = true) }
+            if (st != null) rememberNames(st)
             if (st != null && st.inbox > 0) Tailnet.takeShares().forEach(::received)
             if (st != null && st.pushes > 0) push.takeTailnet()
             if (st != null && st.running) {

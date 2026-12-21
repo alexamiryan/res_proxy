@@ -75,9 +75,12 @@ object Providers {
 
     // region pasted lists
 
-    private val urlLine = Regex("""^(socks5h?|socks|https?)://([^:@\s]*):([^@\s]*)@([^:\s/@]+):(\d+)/?$""", RegexOption.IGNORE_CASE)
-    private val atLine = Regex("""^([^:@\s]+):(\S+)@([^:\s@]+):(\d+)$""")
-    private val colonLine = Regex("""^([^\s:@/]+):(\d+):([^\s:]+):(\S+)$""")
+    // A host: a bracketed IPv6 literal or a name / IPv4 address. Passwords may contain `@` (the last one splits).
+    private const val HOST = """(\[[0-9A-Fa-f:.]+\]|[^:\s/@\[\]]+)"""
+    private val urlLine = Regex("""^(socks5h?|socks|https?)://([^:@\s]*):(\S*)@$HOST:(\d+)/?$""", RegexOption.IGNORE_CASE)
+    private val atLine = Regex("""^([^:@\s]+):(\S+)@$HOST:(\d+)$""")
+    private val colonLine = Regex("""^$HOST:(\d+):([^\s:]+):(\S+)$""")
+    private val userFirstLine = Regex("""^([^\s:@/]+):([^\s:]+):$HOST:(\d+)$""")
 
     /** One proxy per line (see FORMAT.md); lines that aren't proxies are skipped, duplicates merged. */
     fun parseProxyList(text: String, provider: Provider, type: ProxyType): List<StaticProxy> {
@@ -111,7 +114,8 @@ object Providers {
             socks = g[1].lowercase().startsWith("socks")
             listOf(g[4], g[5], decode(g[2]), decode(g[3]))
         } ?: atLine.find(t)?.groupValues?.let { g -> listOf(g[3], g[4], g[1], g[2]) }
-            ?: colonLine.find(t)?.groupValues?.let { g -> listOf(g[1], g[2], g[3], g[4]) }
+            ?: colonLine.find(t)?.groupValues?.takeUnless { g -> looksUserFirst(g[1], g[3], g[4]) }?.let { g -> listOf(g[1], g[2], g[3], g[4]) }
+            ?: userFirstLine.find(t)?.groupValues?.takeIf { g -> looksLikeHost(g[3]) }?.let { g -> listOf(g[3], g[4], g[1], g[2]) }
             ?: return null
         val n = port.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
         var http = if (socks) 0 else n
@@ -120,10 +124,36 @@ object Providers {
         if (provider == Provider.IPROYAL && type == ProxyType.ISP) {
             if (n == 12323 || n == 12324) { http = 12323; socksPort = 12324 }
         }
-        return StaticProxy(type = type, host = host, httpPort = http, socksPort = socksPort, username = user, password = pass)
+        return StaticProxy(type = type, host = host.removeSurrounding("[", "]"), httpPort = http, socksPort = socksPort, username = user, password = pass)
     }
 
-    private fun decode(s: String) = runCatching { java.net.URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+    private fun looksLikeHost(s: String) = s.startsWith("[") || '.' in s || dev.resproxy.net.IpLiteral.isLiteral(s)
+
+    /** `alice:12345:1.2.3.4:8080` is `user:pass:host:port`: the first field isn't a host, the third is, the fourth is a port. */
+    private fun looksUserFirst(first: String, third: String, fourth: String) =
+        !looksLikeHost(first) && looksLikeHost(third) && fourth.toIntOrNull()?.let { it in 1..65535 } == true
+
+    /** Percent-decoding of a URL's user / password (`+` stays `+`); text that isn't valid percent-encoding is kept. */
+    internal fun decode(s: String): String {
+        if ('%' !in s) return s
+        val out = java.io.ByteArrayOutputStream()
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '%') {
+                if (i + 2 >= s.length) return s
+                val hex = s.substring(i + 1, i + 3)
+                if (!hex.all { it in '0'..'9' || it.lowercaseChar() in 'a'..'f' }) return s
+                val h = hex.toInt(16)
+                out.write(h); i += 3
+            } else {
+                out.write(c.toString().toByteArray()); i++
+            }
+        }
+        val b = out.toByteArray()
+        val d = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+        return runCatching { d.decode(java.nio.ByteBuffer.wrap(b)).toString() }.getOrDefault(s)
+    }
 
     /** Replaces the [type] proxies that came from the provider's API with [fresh]; hand-added ones are kept. */
     fun mergeRemote(current: List<StaticProxy>, type: ProxyType, fresh: List<StaticProxy>): List<StaticProxy> {
@@ -233,7 +263,16 @@ object Providers {
     }
 
     const val MPS_API = "https://mpsapi.com/api.html"
-    private const val IPROYAL_ROTATE = "apid.iproyal.com/v1/reseller/orders/4g/rotate-ip/"
+    /**
+     * Whether [url] is IPRoyal's own rotation API, the only place the API token is sent (G1): https, host exactly
+     * `apid.iproyal.com`, path under `/v1/reseller/orders/4g/rotate-ip/`. A substring check sent the token to
+     * `https://evil.tld/?x=apid.iproyal.com/v1/…`.
+     */
+    fun isIproyalRotateUrl(url: String): Boolean {
+        val u = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
+        return u.scheme.equals("https", true) && u.rawUserInfo == null && u.host.equals("apid.iproyal.com", true) &&
+            (u.port == -1 || u.port == 443) && u.rawPath.orEmpty().startsWith("/v1/reseller/orders/4g/rotate-ip/")
+    }
 
     fun fetchMobileproxyList(token: String): List<StaticProxy> =
         parseMobileproxyList(get("$MPS_API?command=get_my_proxy", mapOf("Authorization" to "Bearer ${token.trim()}"), "mobileproxy.space"))
@@ -285,7 +324,7 @@ object Providers {
         val u = if ("changeip.mobileproxy.space" in url && "format=" !in url) url + (if ('?' in url) "&" else "?") + "format=json" else url
         val b = Request.Builder().url(u).header("User-Agent", "Mozilla/5.0 ResProxy")
         // IPRoyal's API rotation (`/v1/reseller/orders/4g/rotate-ip/{key}`) is a POST with the main API token.
-        if (IPROYAL_ROTATE in u) {
+        if (isIproyalRotateUrl(u)) {
             if (ipRoyalToken.isBlank()) throw IOException("IPRoyal's rotation API needs the main API token (Settings → Providers → IPRoyal)")
             b.header("X-Access-Token", ipRoyalToken.trim()).post(ByteArray(0).toRequestBody(null))
         }

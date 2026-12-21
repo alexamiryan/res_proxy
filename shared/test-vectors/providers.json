@@ -130,6 +130,68 @@
           "rotateUrl": "https://changeip.mobileproxy.space/?proxy_key=k2"
         }
       ]
+    },
+    {
+      "name": "edge cases: undecodable % kept, %40 decoded, @ in password, IPv6 literals, user:pass:host:port",
+      "provider": "IPROYAL",
+      "type": "MOBILE",
+      "text": "http://u3:p%zz@10.0.0.3:8080\nhttp://u4:p%40x@10.0.0.4:8080\nu5:p@ss@10.0.0.5:8080\n[2001:db8::1]:8080:u6:p6\nsocks5://u7:p7@[2001:db8::2]:1080\nalice:12345:1.2.3.4:8080\n",
+      "proxies": [
+        {
+          "type": "MOBILE",
+          "host": "10.0.0.3",
+          "httpPort": 8080,
+          "socksPort": 0,
+          "username": "u3",
+          "password": "p%zz",
+          "rotateUrl": ""
+        },
+        {
+          "type": "MOBILE",
+          "host": "10.0.0.4",
+          "httpPort": 8080,
+          "socksPort": 0,
+          "username": "u4",
+          "password": "p@x",
+          "rotateUrl": ""
+        },
+        {
+          "type": "MOBILE",
+          "host": "10.0.0.5",
+          "httpPort": 8080,
+          "socksPort": 0,
+          "username": "u5",
+          "password": "p@ss",
+          "rotateUrl": ""
+        },
+        {
+          "type": "MOBILE",
+          "host": "2001:db8::1",
+          "httpPort": 8080,
+          "socksPort": 0,
+          "username": "u6",
+          "password": "p6",
+          "rotateUrl": ""
+        },
+        {
+          "type": "MOBILE",
+          "host": "2001:db8::2",
+          "httpPort": 0,
+          "socksPort": 1080,
+          "username": "u7",
+          "password": "p7",
+          "rotateUrl": ""
+        },
+        {
+          "type": "MOBILE",
+          "host": "1.2.3.4",
+          "httpPort": 8080,
+          "socksPort": 0,
+          "username": "alice",
+          "password": "12345",
+          "rotateUrl": ""
+        }
+      ]
     }
   ],
   "iproyalMe": {
@@ -245,7 +307,7 @@
         "password": "xyz789",
         "rotateUrl": "https://changeip.mobileproxy.space/?proxy_key=k123",
         "remoteId": "123",
-        "name": "Moscow, Russia \u00b7 MTS",
+        "name": "Moscow, Russia · MTS",
         "expiresAt": 1767214799000
       },
       {

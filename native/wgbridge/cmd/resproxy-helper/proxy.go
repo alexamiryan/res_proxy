@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -21,6 +22,10 @@ import (
 
 // state is everything the helper runs: local proxy and the chain (WireGuard, exit node, proxy; internal/chain).
 type state struct {
+	// life serialises what starts and stops the upstream (start, chain, stop, rule chains that share its VPN): two
+	// overlapping starts used to both build, and the loser's listener and chain (a second WireGuard device on the same
+	// key) were never closed.
+	life    sync.Mutex
 	mu      sync.Mutex
 	ln      net.Listener
 	token   string
@@ -30,12 +35,13 @@ type state struct {
 	gate    *gate            // iOS: closed until the exit IP passed the check; the Chrome helper keeps it open
 	tailnet tailnetRouter    // iOS: asked first for every SOCKS connection; nil = no tailnet
 	ts      tailnetConns
-	rules   ruleState // site rules (rules.go)
+	tsNames tailnetNames // tailnet names known while the node is down (tailnet.go)
+	rules   ruleState    // site rules (rules.go)
 	// dns: iOS light Direct tunnel with tailnet DNS: answers apps' DNS sent to localDNSAddr (localdns.go); nil = off.
 	dns atomic.Pointer[dnsHandler]
 	// Local DNS server (localdns.go): queries answered, failed (SERVFAIL), the last failure.
 	dnsN, dnsFail, dnsPublic atomic.Int64
-	dnsErr        atomic.Pointer[string]
+	dnsErr                   atomic.Pointer[string]
 
 	conns   sync.Map // net.Conn → struct{}
 	down    atomic.Int64
@@ -73,7 +79,12 @@ func (s *state) start(up endpoint, wgConf, token string) (int, error) {
 // credentials, so hev keeps running and its fake-IP DNS table stays valid; its connections through the old chain
 // are dropped, and new ones are refused until this returns.
 func (s *state) startChain(spec chain.Spec, token string) (int, error) {
-	s.stopUpstream()
+	if token == "" {
+		return 0, errors.New("the local proxy needs a token")
+	}
+	s.life.Lock()
+	defer s.life.Unlock()
+	s.stopUpstreamLocked()
 	s.mu.Lock()
 	exit := s.exit
 	s.mu.Unlock()
@@ -130,6 +141,17 @@ func (s *state) closeConns() {
 // stopUpstream stops the local proxy and WireGuard and drops every proxied connection. The SOCKS front keeps
 // listening but refuses connections until the next start (never through an old, possibly unchained upstream).
 func (s *state) stopUpstream() {
+	s.life.Lock()
+	defer s.life.Unlock()
+	s.stopUpstreamLocked()
+}
+
+// stopUpstreamLocked: stopUpstream with s.life held. A holding gate (iOS) closes: whatever runs next carries apps'
+// traffic only after the tunnel checked its exit IP and opened it again.
+func (s *state) stopUpstreamLocked() {
+	if s.gate.holds {
+		s.setGate(false)
+	}
 	s.mu.Lock()
 	ln, ch, ss := s.ln, s.ch, s.socks
 	s.ln, s.ch = nil, nil
@@ -148,6 +170,8 @@ func (s *state) stopUpstream() {
 
 // stopAll stops everything, the SOCKS front included.
 func (s *state) stopAll() {
+	s.life.Lock()
+	defer s.life.Unlock()
 	s.mu.Lock()
 	ss := s.socks
 	s.socks = nil
@@ -157,7 +181,7 @@ func (s *state) stopAll() {
 	}
 	s.ts.closeAll()
 	s.stopRules()
-	s.stopUpstream()
+	s.stopUpstreamLocked()
 }
 
 // route is the chain for one connection. Fails while the upstream is stopped or rebuilding (never an old or
@@ -238,8 +262,10 @@ func (s *state) status() map[string]any {
 	for id, rc := range s.rules.chains {
 		rcs[id] = map[string]any{"gateOpen": rc.gate.isOpen(), "chain": rc.ch.Kinds()}
 	}
+	skipped := s.rules.skipped
 	s.rules.mu.Unlock()
 	out["ruleChains"] = rcs
+	out["rulesSkipped"] = skipped
 	s.mu.Lock()
 	ch, ss := s.ch, s.socks
 	s.mu.Unlock()
@@ -295,8 +321,12 @@ func (s *state) authorized(r *http.Request) bool {
 		return false
 	}
 	s.mu.Lock()
-	want := "resproxy:" + s.token
+	token := s.token
 	s.mu.Unlock()
+	if token == "" {
+		return false
+	}
+	want := "resproxy:" + token
 	return subtle.ConstantTimeCompare(b, []byte(want)) == 1
 }
 
@@ -306,13 +336,17 @@ func (s *state) serveConn(c net.Conn) {
 		s.conns.Delete(c)
 		c.Close()
 	}()
-	br := bufio.NewReader(c)
+	// Request headers are bounded (they are read before the token is checked); bodies and tunnels aren't.
+	lr := &io.LimitedReader{R: c}
+	br := bufio.NewReader(lr)
 	for {
 		c.SetReadDeadline(time.Now().Add(2 * time.Minute))
+		lr.N = 64<<10 + int64(br.Buffered())
 		req, err := http.ReadRequest(br)
 		if err != nil {
 			return
 		}
+		lr.N = math.MaxInt64
 		c.SetReadDeadline(time.Time{})
 		if !s.authorized(req) {
 			io.Copy(io.Discard, req.Body)
@@ -361,7 +395,8 @@ func (s *state) tunnel(c net.Conn, br *bufio.Reader, target string) {
 	}
 	up, err := s.dialTarget(target)
 	if err != nil {
-		log.Printf("CONNECT %s: %v", target, err)
+		// Not the target or the error text (it names the site): helper.log stays on disk.
+		log.Printf("CONNECT failed (%s)", connectFailKind(err))
 		fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
 	}
@@ -372,6 +407,17 @@ func (s *state) tunnel(c net.Conn, br *bufio.Reader, target string) {
 	}
 	// Bytes the client sent right after the CONNECT (e.g. TLS ClientHello) may sit in br.
 	s.pipe(c, br, up)
+}
+
+func connectFailKind(err error) string {
+	var refused *refusedError
+	if errors.As(err, &refused) {
+		return "target"
+	}
+	if c := errorCode(err); c != "" {
+		return c
+	}
+	return "chain"
 }
 
 // forward handles a plain-HTTP request (absolute URI): one request per connection, Connection: close.

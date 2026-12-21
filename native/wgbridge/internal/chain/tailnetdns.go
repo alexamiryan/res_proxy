@@ -124,3 +124,12 @@ func (t *tailnetResolver) resolverFor(host string) *resolver {
 	t.mu.Unlock()
 	return r
 }
+
+// closeIdle drops the idle DoH connections of every server list's resolver (the chain's proxy session changed).
+func (t *tailnetResolver) closeIdle() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, r := range t.res {
+		r.closeIdle()
+	}
+}

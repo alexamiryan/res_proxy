@@ -6,6 +6,7 @@ import {
   staticLabel,
 } from './models'
 import { geonodeAuth } from './locations'
+import { isIPv6, isIp } from './net'
 
 // ---------- pasted proxy lists ----------
 
@@ -14,19 +15,65 @@ const IPROYAL_ISP_SOCKS = 12324
 
 interface Line { host: string; port: number; username: string; password: string; scheme: 'SOCKS5' | 'HTTP' | null }
 
-function parseLine(t: string): Line | null {
-  const url = /^(socks5h?|socks|https?):\/\/(?:([^:@\s]*):([^@\s]*)@)?([^:@\s/]+):(\d+)\/?$/i.exec(t)
-  if (url) {
-    return {
-      scheme: url[1].toLowerCase().startsWith('socks') ? 'SOCKS5' : 'HTTP',
-      username: decodeURIComponent(url[2] ?? ''), password: decodeURIComponent(url[3] ?? ''), host: url[4], port: +url[5],
-    }
+const PORT = /^\d{1,5}$/
+
+/** Percent-decodes a URL's user or password; a `%` that isn't an escape is kept as typed. */
+function dec(s: string): string {
+  try { return decodeURIComponent(s) } catch { return s }
+}
+
+/** `host:port` or `[v6]:port`. */
+function hostPort(s: string): { host: string; port: number } | null {
+  if (s.startsWith('[')) {
+    const m = /^\[([^\]]+)\]:(\d{1,5})$/.exec(s)
+    return m && isIPv6(m[1]) ? { host: m[1], port: +m[2] } : null
   }
-  const at = /^([^:@\s]+):([^@\s]+)@([^:@\s]+):(\d+)$/.exec(t)
-  if (at) return { scheme: null, username: at[1], password: at[2], host: at[3], port: +at[4] }
+  const c = s.split(':')
+  return c.length === 2 && c[0] && !/[@\s/]/.test(c[0]) && PORT.test(c[1]) ? { host: c[0], port: +c[1] } : null
+}
+
+/** A host as it appears in a pasted line: an IP, or a name with a dot. */
+const looksLikeHost = (s: string) => isIp(s) || (s.includes('.') && /^[a-z0-9.-]+$/i.test(s) && !/^[\d.]+$/.test(s))
+
+function parseLine(t: string): Line | null {
+  const url = /^(socks5h?|socks|https?):\/\/(\S+?)\/?$/i.exec(t)
+  if (url) {
+    let rest = url[2]
+    let username = '', password = ''
+    // The password may contain `@`: the host starts after the last one.
+    const at = rest.lastIndexOf('@')
+    if (at >= 0) {
+      const cred = rest.slice(0, at)
+      rest = rest.slice(at + 1)
+      const c = cred.indexOf(':')
+      if (c < 0) return null
+      username = dec(cred.slice(0, c)); password = dec(cred.slice(c + 1))
+    }
+    const hp = hostPort(rest)
+    return hp ? { scheme: url[1].toLowerCase().startsWith('socks') ? 'SOCKS5' : 'HTTP', username, password, ...hp } : null
+  }
+  const at = t.lastIndexOf('@')
+  if (at > 0) {
+    const cred = t.slice(0, at)
+    const c = cred.indexOf(':')
+    const hp = hostPort(t.slice(at + 1))
+    return c > 0 && hp ? { scheme: null, username: cred.slice(0, c), password: cred.slice(c + 1), ...hp } : null
+  }
+  if (t.startsWith('[')) {
+    // [v6]:port[:user:pass]
+    const m = /^\[([^\]]+)\]:(\d{1,5})(?::([^:]*):(.*))?$/.exec(t)
+    if (!m || !isIPv6(m[1])) return null
+    return { scheme: null, host: m[1], port: +m[2], username: m[3] ?? '', password: m[4] ?? '' }
+  }
   const c = t.split(':')
-  if (c.length >= 4 && c[0] && /^\d+$/.test(c[1])) return { scheme: null, host: c[0], port: +c[1], username: c[2], password: c.slice(3).join(':') }
-  if (c.length === 2 && c[0] && /^\d+$/.test(c[1])) return { scheme: null, host: c[0], port: +c[1], username: '', password: '' }
+  if (c.length >= 4 && c[0] && PORT.test(c[1])) {
+    // user:pass:host:port: the first field isn't a host, the third is, and the last is a port.
+    if (c.length === 4 && PORT.test(c[3]) && !looksLikeHost(c[0]) && looksLikeHost(c[2])) {
+      return { scheme: null, host: c[2], port: +c[3], username: c[0], password: c[1] }
+    }
+    return { scheme: null, host: c[0], port: +c[1], username: c[2], password: c.slice(3).join(':') }
+  }
+  if (c.length === 2 && c[0] && PORT.test(c[1])) return { scheme: null, host: c[0], port: +c[1], username: '', password: '' }
   return null
 }
 
@@ -226,8 +273,19 @@ export function parseGeonodeTrafficLeft(body: string): number {
 }
 
 /** Adds `format=json` to mobileproxy.space's change-IP link (it answers HTML otherwise). */
-/** IPRoyal's API rotation (`/v1/reseller/orders/4g/rotate-ip/{key}`): a POST with the main API token. */
-export const isIpRoyalRotate = (url: string) => url.includes('apid.iproyal.com/v1/reseller/orders/4g/rotate-ip/')
+/**
+ * IPRoyal's API rotation (`https://apid.iproyal.com/v1/reseller/orders/4g/rotate-ip/{key}`): a POST with the main API
+ * token. Only that exact host, over https, with that path: the token never goes anywhere else.
+ */
+export function isIpRoyalRotate(url: string): boolean {
+  try {
+    const u = new URL(url.trim())
+    return u.protocol === 'https:' && u.hostname === 'apid.iproyal.com' && (u.port === '' || u.port === '443')
+      && u.username === '' && u.password === '' && u.pathname.startsWith('/v1/reseller/orders/4g/rotate-ip/')
+  } catch {
+    return false
+  }
+}
 
 export function rotateRequestUrl(url: string): string {
   try {

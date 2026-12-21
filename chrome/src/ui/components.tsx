@@ -1,3 +1,4 @@
+import { isMasked } from '../core/mask'
 import type { ComponentChildren } from 'preact'
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 
@@ -70,7 +71,8 @@ export function TextField({ label, value, onSave, type = 'text', placeholder, mo
     value: v, placeholder, autoFocus, spellcheck: false, autoComplete: 'off',
     class: mono ? 'mono' : undefined,
     onInput: (e: Event) => input((e.target as HTMLInputElement).value),
-    onFocus: () => { focused.current = true },
+    // A masked secret (see core/mask.ts) is replaced, not edited: select it all on focus.
+    onFocus: (e: Event) => { focused.current = true; if (isMasked(v)) (e.target as HTMLInputElement).select() },
     onBlur: () => { focused.current = false; commit(v) },
   }
   return (
@@ -78,7 +80,7 @@ export function TextField({ label, value, onSave, type = 'text', placeholder, mo
       <span class="field-label">{label}</span>
       <span class="field-wrap">
         {multiline ? <textarea rows={8} {...common} /> : <input type={type === 'password' && !reveal ? 'password' : type === 'password' ? 'text' : type} {...common} />}
-        {type === 'password' && (
+        {type === 'password' && !isMasked(v) && (
           <button type="button" class="icon-btn" aria-label={reveal ? 'Hide' : 'Show'} onClick={() => setReveal(!reveal)}>{reveal ? '🙈' : '👁'}</button>
         )}
       </span>

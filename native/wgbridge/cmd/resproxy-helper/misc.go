@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -32,7 +33,15 @@ type fetchArgs struct {
 	Proxy bool `json:"proxy"`
 	// Chain: through that rule chain instead (rules.go), not gated.
 	Chain string `json:"chain"`
+	// Max: the most body bytes wanted (default fetchDefaultMax, never above fetchMaxMax); a longer body is an error
+	// with code "tooLarge". Replies must fit Chrome's 1 MiB message limit and the iOS extension's memory.
+	Max int64 `json:"max"`
 }
+
+const (
+	fetchDefaultMax = 256 << 10
+	fetchMaxMax     = 900 << 10
+)
 
 // chainClient sends requests through a given chain (a rule chain's checks).
 func chainClient(ch *chain.Chain) *http.Client {
@@ -100,9 +109,17 @@ func fetchWith(client *http.Client, a fetchArgs) (int, string, error) {
 		return 0, "", err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	limit := a.Max
+	if limit <= 0 {
+		limit = fetchDefaultMax
+	}
+	limit = min(limit, fetchMaxMax)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return 0, "", err
+	}
+	if int64(len(b)) > limit {
+		return 0, "", withCode("tooLarge", fmt.Errorf("the answer is larger than %d KB", limit>>10))
 	}
 	return resp.StatusCode, string(b), nil
 }

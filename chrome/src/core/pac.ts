@@ -10,6 +10,9 @@ export interface PacOptions {
   bypassLan: boolean
   splitMode: SplitMode
   sites: string[]
+  /** Hosts that always use the proxy, whatever the split and LAN settings: the extension's own probe, IP-echo and
+   *  reputation hosts (subdomains included), so the IP that is checked is the proxy's (never the real one). */
+  checkHosts?: string[]
 }
 
 /** `https://www.Example.com/path` → `www.example.com`; `*.example.com` → `example.com`. Returns '' when invalid. */
@@ -29,15 +32,17 @@ var PROXY = ${JSON.stringify(o.proxy)};
 var BYPASS_LAN = ${o.bypassLan};
 var MODE = ${JSON.stringify(mode)};
 var SITES = ${JSON.stringify(sites)};
+var CHECK_HOSTS = ${JSON.stringify([...new Set((o.checkHosts ?? []).map(normalizeSite).filter(Boolean))])};
 ${PAC_BODY}`
 }
 
 // Kept as plain ES5 text: Chrome evaluates PAC scripts in a restricted sandbox.
 const PAC_BODY = `
-var LOCAL_SUFFIXES = [".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".fritz.box"];
+var LOCAL_SUFFIXES = [".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain"];
 function endsWith(s, suf) { return s.length >= suf.length && s.substring(s.length - suf.length) === suf; }
 function isLan(host) {
-  if (host === "localhost" || endsWith(host, ".localhost")) return true;
+  // fritz.box is a router's own name; .box itself is a public TLD, so only the bare name.
+  if (host === "localhost" || endsWith(host, ".localhost") || host === "fritz.box") return true;
   var m = /^(\\d{1,3})\\.(\\d{1,3})\\.\\d{1,3}\\.\\d{1,3}$/.exec(host);
   if (m) {
     var a = +m[1], b = +m[2];
@@ -57,6 +62,7 @@ function listed(host) {
 }
 function FindProxyForURL(url, host) {
   host = String(host).toLowerCase().replace(/\\.$/, "");
+  for (var c = 0; c < CHECK_HOSTS.length; c++) if (host === CHECK_HOSTS[c] || endsWith(host, "." + CHECK_HOSTS[c])) return PROXY;
   if (isLan(host)) {
     // Loopback always goes direct (it never leaves the machine); other LAN targets only with the bypass on.
     if (BYPASS_LAN || host === "localhost" || /^127\\./.test(host) || host === "::1" || host === "[::1]") return "DIRECT";

@@ -32,6 +32,8 @@ data class IncomingPush(
     /** Tailnet: the sender is this user's own untagged device; null on the LAN (no identity there). */
     val own: Boolean?,
     val payload: PushPayload,
+    /** LAN: the sender's address; Bluetooth: "Bluetooth"; tailnet: "" ([from] is its tailnet name then). */
+    val peer: String = "",
 )
 
 /**
@@ -63,14 +65,14 @@ class PushHub(private val context: Context, private val scope: CoroutineScope, p
     /** The pairing QR code's contents while the window is open (shared/FORMAT.md → QR pairing). */
     val qr: StateFlow<PushQr?> = _qr.asStateFlow()
 
-    private val receiver = PushReceiver(scope, ::deviceName, { qrWindow }, { _lanCode.value = it }, { from, via, p -> received(from, via, null, p) }) {
+    private val receiver = PushReceiver(scope, ::deviceName, { qrWindow }, { _lanCode.value = it }, { from, via, peer, p -> received(from, via, null, p, peer) }) {
         scope.launch {
             close()
             _notice.value = "Turned off: several devices started a push and stopped before sending. " +
                 "Turn it on again when you push."
         }
     }
-    private val lan = PushLanListener(scope, receiver)
+    private val lan = PushLanListener(scope, receiver) { nsd.isLanAddress(it) }
     private val ble = PushBleReceiver(context, scope, receiver) { deviceName() to (qrWindow?.keys?.public?.let(dev.resproxy.data.PushKeys::bleId) ?: "") }
     /** Why Bluetooth isn't advertising while the window is open (null = it is, or not applicable). */
     val bluetoothNote: StateFlow<String?> = ble.state
@@ -140,6 +142,9 @@ class PushHub(private val context: Context, private val scope: CoroutineScope, p
         updateQr()
     }
 
+    /** The user typed the confirm code the sending device shows. */
+    fun confirmLan(code: String) = receiver.confirm(code)
+
     /** The user dismissed a code: the sender is told. */
     fun rejectLan() {
         receiver.cancelSession()
@@ -154,8 +159,8 @@ class PushHub(private val context: Context, private val scope: CoroutineScope, p
         }
     }
 
-    fun received(from: String, via: String, own: Boolean?, payload: PushPayload) {
-        val item = IncomingPush(++seq, from, via, own, payload)
+    fun received(from: String, via: String, own: Boolean?, payload: PushPayload, peer: String = "") {
+        val item = IncomingPush(++seq, from, via, own, payload, peer)
         _incoming.update { (it + item).takeLast(3) }
         DiagLog.log("push: $from sent ${if (payload.full) "everything" else payload.parts.joinToString(", ")} over the ${via.lowercase()}")
         notify(item)

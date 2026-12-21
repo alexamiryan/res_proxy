@@ -47,19 +47,22 @@ type Front struct {
 
 	mu      sync.Mutex
 	dialers map[string]Dialer                // "" = the default chain, else a rule chain's id
-	conns   map[string]map[net.Conn]struct{} // per dialer name
+	conns   map[string]map[net.Conn]net.Conn // per dialer name: app connection → its upstream
 	lastErr string
 	lastAt  time.Time
 	code    string
 }
 
-// Start listens on 127.0.0.1 (a random port).
+// Start listens on 127.0.0.1 (a random port). Empty credentials are refused: any app on the device can reach the port.
 func Start(user, pass string) (*Front, error) {
+	if user == "" || pass == "" {
+		return nil, errors.New("the front needs a username and a password")
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	f := &Front{ln: ln, user: user, pass: pass, dialers: map[string]Dialer{}, conns: map[string]map[net.Conn]struct{}{}}
+	f := &Front{ln: ln, user: user, pass: pass, dialers: map[string]Dialer{}, conns: map[string]map[net.Conn]net.Conn{}}
 	go f.serve()
 	return f, nil
 }
@@ -83,8 +86,9 @@ func (f *Front) SetNamed(name string, d Dialer) {
 	conns := f.conns[name]
 	delete(f.conns, name)
 	f.mu.Unlock()
-	for c := range conns {
+	for c, up := range conns {
 		c.Close()
+		up.Close()
 	}
 }
 
@@ -132,16 +136,16 @@ func (f *Front) serve() {
 	}
 }
 
-func (f *Front) track(name string, c net.Conn, d Dialer) bool {
+func (f *Front) track(name string, c, up net.Conn, d Dialer) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.dialers[name] != d {
 		return false // the chain changed meanwhile
 	}
 	if f.conns[name] == nil {
-		f.conns[name] = map[net.Conn]struct{}{}
+		f.conns[name] = map[net.Conn]net.Conn{}
 	}
-	f.conns[name][c] = struct{}{}
+	f.conns[name][c] = up
 	return true
 }
 
@@ -215,7 +219,7 @@ func (f *Front) handle(c net.Conn) {
 		return
 	}
 	defer up.Close()
-	if !f.track(name, c, d) {
+	if !f.track(name, c, up, d) {
 		reply(c, ReplyHop)
 		return
 	}
@@ -229,8 +233,16 @@ func (f *Front) handle(c net.Conn) {
 	go func() { io.Copy(up, br); closeWrite(up); done <- struct{}{} }()
 	go func() { io.Copy(c, up); closeWrite(c); done <- struct{}{} }()
 	<-done
+	// One side finished: give the other a moment to drain, then don't keep a half-open pair around (a server that
+	// ignores our FIN would otherwise hold the upstream and both goroutines for as long as it likes).
+	dl := time.Now().Add(drainTimeout)
+	c.SetDeadline(dl)
+	up.SetDeadline(dl)
 	<-done
 }
+
+// drainTimeout: how long the second direction may go on after the first ended.
+var drainTimeout = 30 * time.Second
 
 func closeWrite(c net.Conn) {
 	if cw, ok := c.(interface{ CloseWrite() error }); ok {
@@ -314,6 +326,10 @@ func (f *Front) handshake(c net.Conn, br *bufio.Reader) (string, string, int, bo
 			return "", "", 0, false
 		}
 		host = string(h)
+		if !chain.ValidTargetHost(host) {
+			reply(c, 4) // control characters would end up in an HTTP proxy's CONNECT line
+			return "", "", 0, false
+		}
 	default:
 		reply(c, 8)
 		return "", "", 0, false

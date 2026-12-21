@@ -9,6 +9,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"net"
 	"net/netip"
 	"strings"
@@ -40,13 +41,78 @@ func inTailnetRange(host string) bool {
 	return tsCGNAT.Contains(a) || tsULA.Contains(a)
 }
 
-// tailnetDown: the tailnet is on but its node isn't running (yet): tailnet addresses fail fast (reply 4) instead of
-// going to the proxy with a 100.x address.
-type tailnetDown struct{}
+// tailnetDown: the tailnet is on but its node isn't running (yet): tailnet targets fail fast (reply 4) instead of going
+// to the proxy (or, for a bare name, the LAN): addresses in the tailnet ranges, names under the last known MagicDNS
+// suffix and the devices' last known short names.
+type tailnetDown struct{ names *tailnetNames }
 
-func (tailnetDown) matches(host string) bool { return inTailnetRange(host) }
+func (d tailnetDown) matches(host string) bool { return inTailnetRange(host) || d.names.matches(host) }
 func (tailnetDown) dial(context.Context, string, int) (net.Conn, error) {
 	return nil, &refusedError{Msg: "tailnet is not connected"}
+}
+
+// tailnetNames: the MagicDNS suffix and devices' short names the tailnet had, from the node while it ran in this
+// process or from the app (command tailnetNames, from what it saved), for tailnetDown.
+type tailnetNames struct {
+	mu     sync.Mutex
+	suffix string
+	names  map[string]bool
+}
+
+func normName(h string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(h), "[]")), ".")
+}
+
+// set replaces what is known; an empty suffix with no names keeps the old ones (a node that has no netmap yet).
+func (t *tailnetNames) set(suffix string, names []string) {
+	suffix = normName(suffix)
+	m := map[string]bool{}
+	for _, n := range names {
+		if n = normName(n); n != "" && !strings.Contains(n, ".") {
+			m[n] = true
+		}
+	}
+	if suffix == "" && len(m) == 0 {
+		return
+	}
+	t.mu.Lock()
+	t.suffix, t.names = suffix, m
+	t.mu.Unlock()
+}
+
+func (t *tailnetNames) matches(host string) bool {
+	if t == nil {
+		return false
+	}
+	h := normName(host)
+	if h == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.names[h] {
+		return true
+	}
+	return t.suffix != "" && (h == t.suffix || strings.HasSuffix(h, "."+t.suffix))
+}
+
+// tailnetDown is the router while the node isn't running, with the names known now.
+func (s *state) tailnetDown() tailnetDown { return tailnetDown{&s.tsNames} }
+
+func init() {
+	// tailnetNames {suffix, names}: the app's saved MagicDNS suffix and device names (iOS: tailnet.json), so names are
+	// held back while the node starts in a new extension process.
+	extraCmds["tailnetNames"] = func(st *state, req request) (map[string]any, error) {
+		var a struct {
+			Suffix string   `json:"suffix"`
+			Names  []string `json:"names"`
+		}
+		if err := json.Unmarshal(req.Raw, &a); err != nil {
+			return nil, err
+		}
+		st.tsNames.set(a.Suffix, a.Names)
+		return nil, nil
+	}
 }
 
 // tailnetConns: connections relayed to the tailnet, kept apart from the proxy's (closeConns, gate, health, usage).

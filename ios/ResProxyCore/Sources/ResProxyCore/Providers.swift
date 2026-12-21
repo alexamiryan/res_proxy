@@ -152,9 +152,17 @@ public enum Providers {
 
     /// Integer value of a field that may be a number or a numeric string.
     static func int(_ o: O?, _ k: String) -> Int {
-        if let n = o?[k] as? NSNumber { return n.intValue }
+        if let n = o?[k] as? NSNumber { return Int(clamping: clamp(n.doubleValue)) }
         let s = str(o, k).trimmingCharacters(in: .whitespaces)
-        return Int(s) ?? Int(Double(s) ?? 0)
+        return Int(s) ?? Int(clamping: clamp(Double(s) ?? 0))
+    }
+
+    /// A number from the network as an Int64 that can't trap: `Int64(1e300)` would kill the tunnel. Clamped; NaN → 0.
+    public static func clamp(_ d: Double) -> Int64 {
+        if d.isNaN { return 0 }
+        if d >= 9.2e18 { return Int64.max }
+        if d <= -9.2e18 { return Int64.min }
+        return Int64(d)
     }
 
     static func double(_ v: Any?) -> Double? {
@@ -172,12 +180,12 @@ public enum Providers {
         f.timeZone = TimeZone(secondsFromGMT: utcOffsetSeconds)
         for fmt in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd"] {
             f.dateFormat = fmt
-            if let d = f.date(from: t) { return Int64((d.timeIntervalSince1970 * 1000).rounded()) }
+            if let d = f.date(from: t) { return clamp((d.timeIntervalSince1970 * 1000).rounded()) }
         }
         let iso = ISO8601DateFormatter()
-        if let d = iso.date(from: t) { return Int64((d.timeIntervalSince1970 * 1000).rounded()) }
+        if let d = iso.date(from: t) { return clamp((d.timeIntervalSince1970 * 1000).rounded()) }
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = iso.date(from: t) { return Int64((d.timeIntervalSince1970 * 1000).rounded()) }
+        if let d = iso.date(from: t) { return clamp((d.timeIntervalSince1970 * 1000).rounded()) }
         return 0
     }
 
@@ -280,7 +288,7 @@ public enum Providers {
         guard let o = try json(body) as? O, let gb = double(o["available_traffic"]), gb.isFinite else {
             throw UserError("IPRoyal didn't report the traffic left")
         }
-        return Int64((gb * 1e9).rounded())
+        return clamp((gb * 1e9).rounded())
     }
 
     /// `GET /v1/reseller/orders` → each order's type (product name with "mobile"/"4g" = mobile, else ISP), expiry (UTC)
@@ -367,7 +375,9 @@ public enum Providers {
     public static func rotateRequest(_ p: StaticProxy) -> HTTPRequest? {
         var url = p.rotateUrl.trimmingCharacters(in: .whitespaces)
         guard url.lowercased().hasPrefix("http://") || url.lowercased().hasPrefix("https://") else { return nil }
-        if url.lowercased().contains("changeip.mobileproxy.space") && !url.contains("format=") {
+        // The parsed host, not a substring (a pasted link chooses where it points; it only gets a GET, never a token).
+        guard let host = URLComponents(string: url)?.host?.lowercased(), !host.isEmpty else { return nil }
+        if host == "changeip.mobileproxy.space" && !url.contains("format=") {
             url += (url.contains("?") ? "&" : "?") + "format=json"
         }
         return HTTPRequest(url: url, headers: ["Accept": "application/json"])
@@ -380,7 +390,7 @@ public enum Providers {
         let o = try json(body) as? O
         let d = ((o?["data"] as? O)?["bandwidth"] as? O)?["data"] as? O
         guard let v = double(d?["default"]), v.isFinite else { throw UserError("Geonode didn't report the traffic left") }
-        return Int64(v.rounded())
+        return clamp(v.rounded())
     }
 
     // MARK: alerts
@@ -409,8 +419,8 @@ public enum Providers {
     public static func dueAlerts(settings s: AppSettings, accounts: [Account], balances: [String: Balance], now: Int64) -> [BalanceAlert] {
         guard s.balanceAlerts else { return [] }
         var out: [BalanceAlert] = []
-        let lowBytes = Int64(max(0, s.lowTrafficMb)) * 1_048_576
-        let horizon = now + Int64(max(0, s.lowDays)) * 86_400_000
+        let lowBytes = Int64(min(max(0, s.lowTrafficMb), 1 << 30)) * 1_048_576
+        let horizon = now + Int64(min(max(0, s.lowDays), 36_500)) * 86_400_000
         for a in accounts {
             let p = a.provider
             let b = balances[p.rawValue]

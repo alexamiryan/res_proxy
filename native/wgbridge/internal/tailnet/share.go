@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -122,8 +124,30 @@ func (n *Node) serveShare(c net.Conn) {
 	reply("ok")
 }
 
-// ownDevice returns the name of the device at addr if it belongs to this node's own user (not tagged, not shared in).
+// fromSelf: addr is one of this node's own tailnet addresses. A connection from there was made on this device (any
+// app can reach the node through the relay); WhoIs would call it an own device.
+func (n *Node) fromSelf(addr string) bool {
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := ap.Addr().Unmap()
+	n.mu.Lock()
+	mine := slices.Contains(n.self, ip)
+	n.mu.Unlock()
+	if !mine && n.srv != nil {
+		v4, v6 := n.srv.TailscaleIPs()
+		mine = ip == v4 || ip == v6
+	}
+	return mine
+}
+
+// ownDevice returns the name of the device at addr if it belongs to this node's own user (not tagged, not shared in,
+// not this node itself).
 func (n *Node) ownDevice(addr string) (string, error) {
+	if n.fromSelf(addr) {
+		return "", errors.New("this device can't send to itself")
+	}
 	lc, err := n.srv.LocalClient()
 	if err != nil {
 		return "", errors.New("not ready")
@@ -137,6 +161,9 @@ func (n *Node) ownDevice(addr string) (string, error) {
 	st, err := lc.StatusWithoutPeers(ctx)
 	if err != nil || st.Self == nil {
 		return "", errors.New("not ready")
+	}
+	if who.Node.StableID == st.Self.ID {
+		return "", errors.New("this device can't send to itself")
 	}
 	if who.Node.IsTagged() || who.Node.Sharer != 0 || who.UserProfile.ID != st.Self.UserID {
 		return "", errors.New("only your own devices can send chains here")

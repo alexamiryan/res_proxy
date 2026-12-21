@@ -197,6 +197,55 @@ public struct Rule: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 }
 
+extension Rule {
+    /// A typed or stored `match` entry as the relay gets it (shared/FORMAT.md → Rules, vector `rules.json` → normalize):
+    /// a pasted URL becomes its host, `*.` / a port / a path go, an IP / CIDR stays; nil when nothing valid is left.
+    public static func normalizeMatch(_ raw: String) -> String? {
+        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if t.isEmpty { return nil }
+        if let r = t.range(of: "://"), t[..<r.lowerBound].range(of: "^[a-z][a-z0-9+.-]*$", options: .regularExpression) != nil {
+            t = String(t[r.upperBound...])
+        }
+        if t.hasPrefix("[") {
+            // [v6], [v6]:port, [v6]/path
+            guard let end = t.firstIndex(of: "]") else { return nil }
+            let inner = String(t[t.index(after: t.startIndex)..<end])
+            return Tailnet.IPv6(inner) != nil && !inner.contains("%") ? inner : nil
+        }
+        if let slash = t.firstIndex(of: "/") {
+            let addr = String(t[..<slash]), bits = String(t[t.index(after: slash)...])
+            let v4 = Tailnet.IPv4(addr) != nil, v6 = !addr.contains("%") && Tailnet.IPv6(addr) != nil
+            if (v4 || v6) && !bits.isEmpty && bits.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                // ip/prefix: a CIDR when the length fits, else nothing (never the bare IP: that would match less).
+                guard bits.count <= 3, let n = Int(bits), n <= (v4 ? 32 : 128) else { return nil }
+                return "\(addr)/\(n)"
+            }
+        }
+        if let cut = t.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) { t = String(t[..<cut]) }
+        if let at = t.lastIndex(of: "@") { t = String(t[t.index(after: at)...]) }
+        if !t.contains("%"), Tailnet.IPv6(t) != nil { return t }
+        if let colon = t.lastIndex(of: ":"), t.filter({ $0 == ":" }).count == 1 { t = String(t[..<colon]) }
+        if t.hasPrefix("*.") { t.removeFirst(2) } else if t.hasPrefix(".") { t.removeFirst() }
+        if t.hasSuffix(".") { t.removeLast() }
+        if t.isEmpty { return nil }
+        if Tailnet.IPv4(t) != nil { return t }
+        let labels = t.split(separator: ".", omittingEmptySubsequences: false)
+        let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789-_")
+        for l in labels {
+            guard (1...63).contains(l.count), l.allSatisfy({ allowed.contains($0) }), l.first != "-", l.last != "-" else { return nil }
+        }
+        // 999.1.1.1 and the like: numbers that aren't an address.
+        if t.allSatisfy({ $0 == "." || ($0.isASCII && $0.isNumber) }) { return nil }
+        return t
+    }
+
+    /// `normalizeMatch` over a list: valid entries once each, in order.
+    public static func normalized(_ list: [String]) -> [String] {
+        var seen = Set<String>()
+        return list.compactMap(normalizeMatch).filter { seen.insert($0).inserted }
+    }
+}
+
 public enum BadIpAction: String, Codable, CaseIterable, Sendable { case BLOCK, WARN }
 
 extension AppSettings {
@@ -369,7 +418,10 @@ public extension AppSettings {
         let active = chain
         var vpnInUse = active.hop(.VPN)?.vpn
         var exitInUse = active.hop(.EXIT)?.exitNode
-        for r in rules where r.enabled && !r.match.isEmpty {
+        for r in rules where r.enabled {
+            // Entries the relay couldn't parse are dropped here too (a rule saved before the editor normalized).
+            let match = Rule.normalized(r.match)
+            if match.isEmpty { continue }
             var target = r.target
             if target != Rule.DIRECT && target != Rule.BLOCK {
                 if target == active.id {
@@ -398,7 +450,7 @@ public extension AppSettings {
                     continue // the chain was deleted: the rule is skipped
                 }
             }
-            plan.rules.append(.init(match: r.match, target: target))
+            plan.rules.append(.init(match: match, target: target))
         }
         return plan
     }

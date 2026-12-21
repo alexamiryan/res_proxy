@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/netutil"
 )
 
 // PushPort is where a node takes config pushes while [Node.AcceptPushes] is open.
@@ -27,8 +29,9 @@ const PushPort = 47332
 var probeOffline = false
 
 const (
-	pushMaxSize = 1 << 20
-	pushMaxKept = 3
+	pushMaxSize  = 1 << 20
+	pushMaxKept  = 3
+	pushMaxConns = 4
 )
 
 // PushHello is what a receiver tells every connection (and a probing sender lists).
@@ -92,8 +95,9 @@ func (n *Node) AcceptPushes(until time.Time, name, platform string) error {
 		if err != nil {
 			return err
 		}
-		b.ln = ln
-		go n.servePushes(ln)
+		// A few senders at a time: each may hold up to 1 MB for 30 s.
+		b.ln = netutil.LimitListener(ln, pushMaxConns)
+		go n.servePushes(b.ln)
 	}
 	b.timer = time.AfterFunc(time.Until(until), func() {
 		b.mu.Lock()
@@ -149,8 +153,27 @@ func (n *Node) servePushes(ln net.Listener) {
 	}
 }
 
+// windowOpen: the accept window is open by the wall clock. The timer that closes the listener runs on Go's monotonic
+// clock, which stands still while the device sleeps: a 10-minute window could stay open for hours.
+func (n *Node) windowOpen() bool {
+	b := &n.pushes
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.until.IsZero() && time.Now().Round(0).Before(b.until.Round(0)) {
+		return true
+	}
+	if b.ln != nil {
+		b.ln.Close()
+		b.ln = nil
+	}
+	return false
+}
+
 func (n *Node) servePush(c net.Conn) {
 	defer c.Close()
+	if n.fromSelf(c.RemoteAddr().String()) || !n.windowOpen() {
+		return // a push from this device itself (any app can reach the node), or the window ended while asleep
+	}
 	c.SetDeadline(time.Now().Add(30 * time.Second))
 	n.pushes.mu.Lock()
 	hello := n.pushes.hello
@@ -180,14 +203,37 @@ func (n *Node) servePush(c net.Conn) {
 		return
 	}
 	from, own := n.whoPushes(c.RemoteAddr().String())
+	if !n.queuePush(Push{From: from, Own: own, Data: text, At: time.Now().UnixMilli()}) {
+		reply("error: too many configs are waiting on this device")
+		return
+	}
+	reply("ok")
+}
+
+// queuePush keeps at most pushMaxKept pushes. A full queue makes room by dropping the oldest push from a device that
+// isn't the user's own; an own push is never dropped for another device's (false = not queued).
+func (n *Node) queuePush(p Push) bool {
 	b := &n.pushes
 	b.mu.Lock()
-	b.items = append(b.items, Push{From: from, Own: own, Data: text, At: time.Now().UnixMilli()})
-	if len(b.items) > pushMaxKept {
-		b.items = b.items[len(b.items)-pushMaxKept:]
+	defer b.mu.Unlock()
+	if len(b.items) >= pushMaxKept {
+		drop := -1
+		for i, x := range b.items {
+			if !x.Own {
+				drop = i
+				break
+			}
+		}
+		if drop < 0 {
+			if !p.Own {
+				return false
+			}
+			drop = 0 // all own: the oldest own one makes room for a newer own one
+		}
+		b.items = append(b.items[:drop], b.items[drop+1:]...)
 	}
-	b.mu.Unlock()
-	reply("ok")
+	b.items = append(b.items, p)
+	return true
 }
 
 // whoPushes names the device at addr and says whether it is this node user's own untagged device.
@@ -260,12 +306,13 @@ func (n *Node) probePush(ctx context.Context, ip string) (PushHello, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	// Not through Dial: most devices aren't accepting, and those refused dials must not count as the node's dial
-	// failures (the apps restart a node whose dials keep failing). Peers' tailnet IPs only.
+	// failures (the apps restart a node whose dials keep failing). Peers' tailnet IPs only, through the netstack only
+	// (an address tsnet no longer routes would be dialled with an OS socket, and whatever answered there listed).
 	addr, err := netip.ParseAddr(ip)
 	if err != nil || !InTailnetRange(addr) {
 		return PushHello{}, errors.New("not a tailnet address")
 	}
-	c, err := n.srv.Dial(ctx, "tcp", netip.AddrPortFrom(addr, PushPort).String())
+	c, err := n.netstackDial(ctx, netip.AddrPortFrom(addr, PushPort))
 	if err != nil {
 		return PushHello{}, err
 	}

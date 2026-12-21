@@ -325,8 +325,7 @@ object Tailnet : TailnetRoute {
     /** Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48. Only IP literals; names need the node. */
     fun inRange(host: String): Boolean {
         val h = host.removeSurrounding("[", "]")
-        if (!LanTargets.isIpLiteral(h)) return false
-        val a = runCatching { InetAddress.getByName(h) }.getOrNull() ?: return false
+        val a = IpLiteral.address(h) ?: return false
         val b = a.address
         return when (a) {
             is Inet4Address -> (b[0].toInt() and 0xff) == 100 && (b[1].toInt() and 0xc0) == 64
@@ -336,10 +335,29 @@ object Tailnet : TailnetRoute {
         }
     }
 
-    /** While the tailnet is on but not (yet) running: tailnet addresses fail fast instead of going to the proxy. */
-    object Down : TailnetRoute {
-        override fun matches(host: String) = inRange(host)
+    /**
+     * While the tailnet is on but not (yet) running: tailnet targets fail fast (reply 4) instead of going to the proxy
+     * or the LAN: addresses in the tailnet ranges, and the names the node last had (A10): `*.<MagicDNS suffix>` and
+     * bare device names, case-insensitive, a trailing dot ignored.
+     */
+    class Down(suffix: String = "", names: Collection<String> = emptyList()) : TailnetRoute {
+        private val suffix = suffix.trim().trimEnd('.').lowercase()
+        private val names = names.map { it.trim().trimEnd('.').lowercase() }.filter { it.isNotEmpty() }.toSet()
+
+        override fun matches(host: String): Boolean {
+            if (inRange(host)) return true
+            val h = host.trim().removeSurrounding("[", "]").trimEnd('.').lowercase()
+            if (h.isEmpty()) return false
+            if (suffix.isNotEmpty() && (h == suffix || h.endsWith(".$suffix"))) return true
+            return h in names
+        }
+
         override fun open(host: String, port: Int): Socket = throw SocksRefusedException("Tailnet is not connected", 4)
+
+        companion object {
+            /** Before the node ever ran in this process: tailnet addresses only. */
+            val EMPTY = Down()
+        }
     }
 
     fun setControlEnabled(enabled: Boolean) {

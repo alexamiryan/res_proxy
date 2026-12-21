@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"time"
 
 	"resproxy/wgbridge/internal/chain"
@@ -48,6 +49,10 @@ func runSpeedTest(dial func(ctx context.Context, addr string) (net.Conn, error),
 	if a.Seconds <= 0 {
 		a.Seconds = 8
 	}
+	// A base that doesn't parse would give nil requests below (a panic ends the whole iOS tunnel).
+	if u, err := url.Parse(a.Base); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return speedResult{Error: "bad speed test server address"}
+	}
 	client := &http.Client{Transport: &http.Transport{
 		Proxy:               nil,
 		DialContext:         func(ctx context.Context, _, addr string) (net.Conn, error) { return dial(ctx, addr) },
@@ -63,7 +68,12 @@ func runSpeedTest(dial func(ctx context.Context, addr string) (net.Conn, error),
 	best := time.Duration(0)
 	for i := 0; i < 3; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, a.Base+"/__down?bytes=0", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.Base+"/__down?bytes=0", nil)
+		if err != nil {
+			cancel()
+			res.Error = "latency: " + err.Error()
+			return res
+		}
 		start := time.Now()
 		resp, err := client.Do(req)
 		if err != nil {
@@ -82,7 +92,12 @@ func runSpeedTest(dial func(ctx context.Context, addr string) (net.Conn, error),
 
 	// Download.
 	ctx, cancel := context.WithTimeout(context.Background(), per+10*time.Second)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/__down?bytes=%d", a.Base, a.MaxDown), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/__down?bytes=%d", a.Base, a.MaxDown), nil)
+	if err != nil {
+		cancel()
+		res.Error = "download: " + err.Error()
+		return res
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		cancel()
@@ -106,7 +121,11 @@ func runSpeedTest(dial func(ctx context.Context, addr string) (net.Conn, error),
 	ctx, cancel = context.WithTimeout(context.Background(), per+10*time.Second)
 	defer cancel()
 	body := &timedReader{max: a.MaxUp, until: time.Now().Add(per)}
-	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, a.Base+"/__up", body)
+	req, err = http.NewRequestWithContext(ctx, http.MethodPost, a.Base+"/__up", body)
+	if err != nil {
+		res.Error = "upload: " + err.Error()
+		return res
+	}
 	req.ContentLength = -1
 	req.Header.Set("Content-Type", "application/octet-stream")
 	start = time.Now()

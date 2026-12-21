@@ -33,6 +33,8 @@ export interface TunnelStatus {
   upBps?: number
   sessionDown: number
   sessionUp: number
+  /** The extension isn't allowed in incognito: incognito windows go direct (Chrome applies none of our settings). */
+  incognitoDirect?: boolean
 }
 
 export const idleStatus = (): TunnelStatus => ({
@@ -45,11 +47,18 @@ export interface HelperInfo { installed: boolean; version?: string; platform?: s
 
 export interface LatencyResult { exit: string; ms: number | null }
 
+/**
+ * What pages see. Secrets are masked (core/mask.ts): passwords, API tokens / keys, change-IP links and WireGuard
+ * private / preshared keys arrive as a placeholder ('' when not set). Saving a placeholder unchanged keeps the stored
+ * value; pages never get the values themselves.
+ */
 export interface UiState {
   settings: AppSettings
   accounts: Partial<Record<Provider, Account>>
   apiKeys: ApiKeys
   vpnProfiles: VpnProfile[]
+  /** Stored accounts exist but can't be decrypted; the lists above are empty then. */
+  secretsError?: string
   /** Without the device private key. */
   mullvad: { number: string; expiry: string; deviceName: string; deviceId: string; signedOut: boolean } | null
   prefs: LocalPrefs
@@ -101,6 +110,10 @@ export type Request =
   | { type: 'exportBackup'; passphrase: string; shareMullvadDevice?: boolean }
   | { type: 'openBackup'; text: string; passphrase: string }
   | { type: 'importBackup'; text: string; passphrase: string }
+  /** Forgets accounts, keys and VPN profiles that can't be decrypted any more (UiState.secretsError). */
+  | { type: 'resetSecrets' }
+  /** Opens the extension's page in chrome://extensions (incognito access). */
+  | { type: 'openExtensionPage' }
 
 export type Response<T = unknown> = { ok: true; value: T } | { ok: false; error: string }
 

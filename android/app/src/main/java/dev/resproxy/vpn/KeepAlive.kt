@@ -39,15 +39,24 @@ object KeepAlive {
         want && !plumbingUp && !busy && now >= nextAttemptAt
 
     /**
-     * Starts the tunnel if the user wants it on and it isn't running in this process (the service lives in the app
-     * process, so a fresh process means it's gone). Returns true if a start was requested.
+     * Whether a tunnel that isn't running should be started. On stays on (invariant 5): a killed process is restarted
+     * whenever the user had it on; "Reconnect automatically" decides only after a reboot or an app update (J5: with it
+     * off, a killed tunnel used to stay down and traffic went direct without a word).
      */
-    suspend fun ensureRunning(ctx: Context, why: String): Boolean {
+    fun shouldStart(wasConnected: Boolean, autoConnect: Boolean, bootOrUpdate: Boolean): Boolean =
+        wasConnected && (autoConnect || !bootOrUpdate)
+
+    /**
+     * Starts the tunnel if the user wants it on and it isn't running in this process (the service lives in the app
+     * process, so a fresh process means it's gone). Returns true if a start was requested. [bootOrUpdate]: called by
+     * the boot / package-replaced receiver.
+     */
+    suspend fun ensureRunning(ctx: Context, why: String, bootOrUpdate: Boolean = false): Boolean {
         val container = (ctx.applicationContext as App).container
         container.ready.await()
         val s = container.settings.current()
         // A running service keeps itself up (its supervisor reconnects); starting it again would only reconnect twice.
-        if (!s.wasConnected || !s.autoConnect || TunnelState.status.value.isActive || ProxyVpnService.alive) return false
+        if (!shouldStart(s.wasConnected, s.autoConnect, bootOrUpdate) || TunnelState.status.value.isActive || ProxyVpnService.alive) return false
         // Boot / update receiver, the watchdog and the app often fire together: start once.
         val now = System.currentTimeMillis()
         synchronized(this) {

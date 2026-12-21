@@ -72,44 +72,130 @@ type ruleState struct {
 	mu     sync.Mutex
 	rules  []compiledRule
 	chains map[string]*ruleChain
+	// skipped: entries (and target-less rules) of the last rules command that couldn't be used ("rulesSkipped").
+	skipped int
 	// Bytes of DIRECT and rule-chain traffic (in hev's totals, but not the default chain's usage).
 	up, down atomic.Int64
 	direct   sync.Map // DIRECT connections (kept apart, never dropped by the default chain)
 }
 
+// compileRules turns the app's rules into the matcher's. Entries it can't use (see normalizeMatch) and rules without a
+// target are skipped and counted, never the whole table: one bad entry used to switch every rule off.
 func compileRules(in []struct {
 	Match  []string `json:"match"`
 	Target string   `json:"target"`
-}) ([]compiledRule, error) {
-	var out []compiledRule
+}) (out []compiledRule, skipped int) {
 	for _, r := range in {
 		if r.Target == "" {
-			return nil, errors.New("rule without a target")
+			skipped++
+			continue
 		}
 		cr := compiledRule{target: r.Target}
-		for _, m := range r.Match {
-			m = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(m)), ".")
-			m = strings.TrimPrefix(m, "*.")
-			switch {
-			case m == "":
+		for _, raw := range r.Match {
+			if strings.TrimSpace(raw) == "" {
 				continue
-			case strings.Contains(m, "/"):
-				p, err := netip.ParsePrefix(m)
-				if err != nil {
-					return nil, fmt.Errorf("rule: %q is not a CIDR", m)
-				}
-				cr.prefixes = append(cr.prefixes, p.Masked())
-			default:
-				if a, err := netip.ParseAddr(strings.Trim(m, "[]")); err == nil {
-					cr.prefixes = append(cr.prefixes, netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen()))
-				} else {
-					cr.domains = append(cr.domains, m)
-				}
+			}
+			m, ok := normalizeMatch(raw)
+			if !ok {
+				skipped++
+				continue
+			}
+			if strings.Contains(m, "/") {
+				p, _ := netip.ParsePrefix(m)
+				cr.prefixes = append(cr.prefixes, netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-unmapBits(p.Addr())).Masked())
+			} else if a, err := netip.ParseAddr(m); err == nil {
+				cr.prefixes = append(cr.prefixes, netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen()))
+			} else {
+				cr.domains = append(cr.domains, m)
 			}
 		}
 		out = append(out, cr)
 	}
-	return out, nil
+	return out, skipped
+}
+
+// unmapBits: an IPv4-mapped IPv6 prefix (::ffff:10.0.0.0/104) counts 96 bits fewer once unmapped.
+func unmapBits(a netip.Addr) int {
+	if a.Is4In6() {
+		return 96
+	}
+	return 0
+}
+
+// normalizeMatch is shared/FORMAT.md → Rules (vector rules.json → normalize): a typed entry → the stored one, ok=false
+// = drop it. The apps normalise in the editor and the plan; the relay does it again so it never trusts them.
+func normalizeMatch(in string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(in))
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+	}
+	// [v6] or [v6]:port
+	if strings.HasPrefix(s, "[") {
+		if j := strings.Index(s, "]"); j > 0 {
+			if a, err := netip.ParseAddr(s[1:j]); err == nil && a.Is6() {
+				return a.String(), true
+			}
+		}
+		return "", false
+	}
+	// ip/prefix: a CIDR when the prefix length is valid, dropped when it isn't.
+	if i := strings.Index(s, "/"); i >= 0 {
+		head, tail := s[:i], s[i+1:]
+		if a, err := netip.ParseAddr(head); err == nil && tail != "" && strings.Trim(tail, "0123456789") == "" {
+			p, err := netip.ParsePrefix(head + "/" + tail)
+			if err != nil {
+				return "", false
+			}
+			return netip.PrefixFrom(a, p.Bits()).String(), true
+		}
+	}
+	if i := strings.IndexAny(s, "/?#"); i >= 0 {
+		s = s[:i]
+	}
+	if i := strings.LastIndex(s, "@"); i >= 0 {
+		s = s[i+1:]
+	}
+	if a, err := netip.ParseAddr(s); err == nil && a.Is6() {
+		return a.String(), true // a bare IPv6 address: its colons aren't a port
+	}
+	if i := strings.LastIndex(s, ":"); i >= 0 && strings.Count(s, ":") == 1 {
+		s = s[:i]
+	}
+	s = strings.TrimPrefix(s, "*.")
+	s = strings.TrimPrefix(s, ".")
+	s = strings.TrimSuffix(s, ".")
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.String(), true
+	}
+	if !validRuleName(s) {
+		return "", false
+	}
+	return s, true
+}
+
+// validRuleName: ASCII labels (a-z 0-9 - _), 1–63 characters, not starting or ending with "-", and not all digits
+// (999.1.1.1 isn't an address and isn't a name).
+func validRuleName(s string) bool {
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	numeric := true
+	for _, l := range strings.Split(s, ".") {
+		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(l); i++ {
+			c := l[i]
+			switch {
+			case c >= '0' && c <= '9':
+			case c >= 'a' && c <= 'z', c == '-', c == '_':
+				numeric = false
+			default:
+				return false
+			}
+		}
+	}
+	return !numeric
 }
 
 // matchRule returns the first matching rule's target, or "" (no rule, or a DEFAULT rule: the default chain).
@@ -212,6 +298,9 @@ func (s *state) startRuleChain(id string, spec chain.Spec, shareVpn bool) error 
 	if id == "" || id == ruleDirect || id == ruleBlock || id == ruleDefault {
 		return errors.New("bad chain id")
 	}
+	// Under the lifecycle lock: a shared VPN must be the default chain's running one, not one being replaced.
+	s.life.Lock()
+	defer s.life.Unlock()
 	s.stopRuleChain(id)
 	s.mu.Lock()
 	env := chain.Env{Exit: s.exit}
@@ -256,6 +345,7 @@ func (s *state) stopRules() {
 		ids = append(ids, id)
 	}
 	s.rules.rules = nil
+	s.rules.skipped = 0
 	s.rules.mu.Unlock()
 	for _, id := range ids {
 		s.stopRuleChain(id)
@@ -287,24 +377,25 @@ func (s *state) ruleCommand(req request) (map[string]any, error, bool) {
 		if err := json.Unmarshal(req.Raw, &a); err != nil {
 			return nil, err, true
 		}
-		rs, err := compileRules(a.Rules)
-		if err != nil {
-			return nil, err, true
-		}
+		rs, skipped := compileRules(a.Rules)
 		s.rules.mu.Lock()
 		s.rules.rules = rs
+		s.rules.skipped = skipped
 		s.rules.mu.Unlock()
-		return nil, nil, true
+		return map[string]any{"skipped": skipped}, nil, true
 	case "ruleChain":
 		var a struct {
 			ID       string `json:"chain"` // not "id": that is the request's own
 			ShareVPN bool   `json:"shareVpn"`
-			chain.Spec
 		}
 		if err := json.Unmarshal(req.Raw, &a); err != nil {
 			return nil, err, true
 		}
-		return nil, s.startRuleChain(a.ID, a.Spec, a.ShareVPN), true
+		spec, err := chain.ParseSpec(req.Raw)
+		if err != nil {
+			return nil, err, true
+		}
+		return nil, s.startRuleChain(a.ID, spec, a.ShareVPN), true
 	case "ruleChainStop":
 		var a struct {
 			ID string `json:"chain"`

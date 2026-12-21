@@ -87,17 +87,19 @@ func startLog(args []string) {
 		return
 	}
 	dir = filepath.Join(dir, "ResProxy")
-	if os.MkdirAll(dir, 0o755) != nil {
+	if os.MkdirAll(dir, 0o700) != nil {
 		return
 	}
+	os.Chmod(dir, 0o700) // folders made by older builds were 0755
 	path := filepath.Join(dir, "helper.log")
 	if fi, err := os.Stat(path); err == nil && fi.Size() > 256<<10 {
 		os.Rename(path, path+".old")
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return
 	}
+	f.Chmod(0o600)
 	log.SetOutput(io.MultiWriter(os.Stderr, f))
 	log.SetFlags(log.LstdFlags)
 	log.Printf("started %s by %v (pid %d)", Version, args, os.Getpid())
@@ -118,9 +120,26 @@ type server struct {
 	state *state
 }
 
+// lifecycleCmds start, stop or reconfigure what carries traffic. They run one at a time in the order they arrived (a
+// "stop" sent before a "start" must not run after it); everything else (status, fetch, …) runs concurrently.
+var lifecycleCmds = map[string]bool{"start": true, "chain": true, "upstream": true, "stop": true, "socks": true,
+	"gate": true, "closeConns": true, "rules": true, "ruleChain": true, "ruleChainStop": true, "ruleGate": true}
+
 func serve(in io.Reader, out io.Writer) {
 	s := &server{out: out, state: newState()}
-	defer s.state.stopAll()
+	life := make(chan request, 64)
+	lifeDone := make(chan struct{})
+	go func() {
+		defer close(lifeDone)
+		for req := range life {
+			s.handle(req)
+		}
+	}()
+	defer func() {
+		close(life)
+		<-lifeDone
+		s.state.stopAll()
+	}()
 	r := bufio.NewReader(in)
 	for {
 		var n uint32
@@ -140,14 +159,25 @@ func serve(in io.Reader, out io.Writer) {
 			continue
 		}
 		req.Raw = buf
-		go s.handle(req)
+		if lifecycleCmds[req.Cmd] {
+			life <- req
+		} else {
+			go s.handle(req)
+		}
 	}
 }
+
+// maxMessage is Chrome's limit for a message from the host: a bigger one makes Chrome drop the port (and the helper
+// exits with it, taking the local proxy along).
+const maxMessage = 1 << 20
 
 func (s *server) reply(v map[string]any) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return
+	}
+	if len(b) > maxMessage {
+		b, _ = json.Marshal(map[string]any{"id": v["id"], "ok": false, "error": "reply too large", "code": "tooLarge"})
 	}
 	s.outMu.Lock()
 	defer s.outMu.Unlock()
@@ -198,15 +228,19 @@ func (s *server) dispatch(req request) (map[string]any, error) {
 		}
 		return map[string]any{"port": port}, nil
 	case "chain":
-		// The iOS tunnel's start: any chain (shared/FORMAT.md → Chains), hops in order, proxy last.
+		// The iOS tunnel's start: any chain (shared/FORMAT.md → Chains), hops in order, proxy last. "hops" must be
+		// there ([] = direct): a request that lost it must not become a direct chain.
 		var a struct {
-			chain.Spec
 			Token string `json:"token"`
 		}
 		if err := json.Unmarshal(req.Raw, &a); err != nil {
 			return nil, err
 		}
-		port, err := st.startChain(a.Spec, a.Token)
+		spec, err := chain.ParseSpec(req.Raw)
+		if err != nil {
+			return nil, err
+		}
+		port, err := st.startChain(spec, a.Token)
 		if err != nil {
 			return nil, err
 		}
@@ -263,6 +297,9 @@ func (s *server) dispatch(req request) (map[string]any, error) {
 		}
 		status, body, err := fetchWith(client, a)
 		if err != nil {
+			if errorCode(err) != "" {
+				return nil, err // tooLarge
+			}
 			return nil, withCode("net", err)
 		}
 		return map[string]any{"status": status, "body": body}, nil

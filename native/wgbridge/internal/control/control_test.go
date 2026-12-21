@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -245,5 +246,50 @@ func TestLocations(t *testing.T) {
 	b.SetLocations(`{"provider":"IPROYAL","countries":[]}`)
 	if w := get("/v1/locations"); w.Code != 503 {
 		t.Fatal(w.Code)
+	}
+}
+
+// One rule for a pin's role on TLS, requests and dispatch: the first entry with the pin decides (audit I6).
+func TestRoleOfFirstEntryDecides(t *testing.T) {
+	p := Policy{Clients: []Client{{SHA256: "a", Role: "read"}, {SHA256: "a", Role: "control"}, {SHA256: "b", Role: "admin"},
+		{SHA256: "b", Role: "control"}, {SHA256: "c", Role: "control"}}}
+	for pin, want := range map[string]string{"a": "read", "b": "", "c": "control", "d": ""} {
+		if got := p.roleOf(pin); got != want {
+			t.Errorf("roleOf(%s) = %q, want %q", pin, got, want)
+		}
+	}
+}
+
+// One client can't fill the receipt table and lock the other clients out for ten minutes (audit I6).
+func TestReceiptsAreCappedPerClient(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clients.json")
+	one, two := certificate(t), certificate(t)
+	pin := func(c tls.Certificate) string { s := sha256.Sum256(c.Certificate[0]); return hex.EncodeToString(s[:]) }
+	raw, _ := json.Marshal(Policy{Clients: []Client{{SHA256: pin(one), Role: "control"}, {SHA256: pin(two), Role: "control"}}})
+	os.WriteFile(path, raw, 0600)
+	b := New(path)
+	b.Update(`{"phase":"CONNECTED"}`, "", "")
+	post := func(c tls.Certificate, key string) int {
+		parsed, _ := x509.ParseCertificate(c.Certificate[0])
+		r := httptest.NewRequest("POST", "/v1/recheck", strings.NewReader(`{}`))
+		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{parsed}}
+		r.Header.Set("Idempotency-Key", key)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, r)
+		return w.Code
+	}
+	busy := false
+	for i := 0; i < maxOpsPerClient+5; i++ {
+		if post(one, fmt.Sprintf("client-one-%012d", i)) == 429 {
+			busy = true
+		}
+		b.Next() // drain the queue as the app does
+	}
+	if !busy {
+		t.Fatal("one client was never told busy")
+	}
+	if code := post(two, "client-two-000000000001"); code != 202 {
+		t.Fatalf("the other client got %d", code)
 	}
 }

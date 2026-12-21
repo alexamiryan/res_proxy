@@ -29,8 +29,10 @@ type resolver struct {
 	dialAuto func(ctx context.Context, target string) (net.Conn, error)
 	doh      *http.Client
 
-	mu    sync.Mutex
-	cache map[string]cached
+	mu     sync.Mutex
+	cache  map[string]cached
+	flight map[string]*flight
+	sem    chan struct{}
 }
 
 type cached struct {
@@ -39,7 +41,8 @@ type cached struct {
 }
 
 func newResolver(servers []string, dialIP, dialAuto func(ctx context.Context, target string) (net.Conn, error)) (*resolver, error) {
-	r := &resolver{dialIP: dialIP, dialAuto: dialAuto, cache: map[string]cached{}}
+	r := &resolver{dialIP: dialIP, dialAuto: dialAuto, cache: map[string]cached{}, flight: map[string]*flight{},
+		sem: make(chan struct{}, maxLookups)}
 	for _, s := range servers {
 		s = strings.TrimSpace(s)
 		switch {
@@ -97,17 +100,60 @@ func (r *resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error
 		r.mu.Unlock()
 		return c.addrs, nil
 	}
+	// One lookup per name at a time: apps open many connections to a name at once, and every one of them used to send
+	// its own queries on connections of their own through the chain (the burst that killed the iOS extension).
+	if f := r.flight[host]; f != nil {
+		r.mu.Unlock()
+		select {
+		case <-f.done:
+			return f.addrs, f.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f := &flight{done: make(chan struct{})}
+	if r.flight == nil {
+		r.flight = map[string]*flight{}
+	}
+	r.flight[host] = f
 	r.mu.Unlock()
+	f.addrs, f.err = r.lookupNow(ctx, host)
+	r.mu.Lock()
+	delete(r.flight, host)
+	r.mu.Unlock()
+	close(f.done)
+	return f.addrs, f.err
+}
+
+// flight is a lookup in progress; others asking for the same name wait for it.
+type flight struct {
+	done  chan struct{}
+	addrs []netip.Addr
+	err   error
+}
+
+// maxLookups bounds the different names looked up at once per resolver (each holds a connection through the chain).
+const maxLookups = 8
+
+func (r *resolver) lookupNow(ctx context.Context, host string) ([]netip.Addr, error) {
+	select {
+	case r.sem <- struct{}{}:
+		defer func() { <-r.sem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	var last error
+	answered := false // a server answered "no such name" or "no records": the name's problem, whatever others did
 	for _, s := range r.servers {
 		var addrs []netip.Addr
 		var ttl uint32
+		var serr error
 		for _, t := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
 			a, tt, err := r.query(ctx, s, host, t)
 			if err != nil {
 				// A failed A query (a timeout right after a network switch) must not leave only the AAAA answer:
 				// that was cached and dialled on networks without IPv6 ("no route to host").
-				last = err
+				serr = err
 				break
 			}
 			if len(addrs) == 0 || tt < ttl {
@@ -128,14 +174,29 @@ func (r *resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error
 			r.mu.Unlock()
 			return addrs, nil
 		}
-		if last == nil {
-			last = errNoSuchHost
+		if serr == nil || errors.Is(serr, errNoSuchHost) {
+			return nil, errNoSuchHost
 		}
-		if errors.Is(last, errNoSuchHost) {
-			return nil, last
+		if errors.Is(serr, errAnswered) {
+			answered = true
+		}
+		last = serr
+		if ctx.Err() != nil {
+			break
 		}
 	}
+	if answered && !errors.Is(last, errAnswered) {
+		// An earlier server answered (an error code) and a later one couldn't be reached: still the name's problem.
+		return nil, fmt.Errorf("%w (another server: %v)", errAnswered, last)
+	}
 	return nil, last
+}
+
+// closeIdle drops the DoH servers' idle connections (the chain's proxy session changed).
+func (r *resolver) closeIdle() {
+	if r.doh != nil {
+		r.doh.CloseIdleConnections()
+	}
 }
 
 var errNoSuchHost = fmt.Errorf("%w: no such host", errAnswered)
@@ -151,8 +212,15 @@ func lookupError(host string, err error) error {
 	if errors.Is(err, errAnswered) || errors.As(err, &re) {
 		return &RefusedError{Msg: fmt.Sprintf("can't resolve %s: %v", host, err)}
 	}
-	return fmt.Errorf("can't resolve %s, the DNS server isn't reachable through the chain: %w", host, err)
+	return &hopError{fmt.Errorf("can't resolve %s, the DNS server isn't reachable through the chain: %w", host, err)}
 }
+
+// hopError: a failure of the chain itself, even if the error inside looks like a target's answer (a DNS server that
+// refused the connection).
+type hopError struct{ err error }
+
+func (e *hopError) Error() string { return e.err.Error() }
+func (e *hopError) Unwrap() error { return e.err }
 
 func (r *resolver) query(ctx context.Context, server, host string, t dnsmessage.Type) ([]netip.Addr, uint32, error) {
 	name, err := dnsmessage.NewName(host + ".")

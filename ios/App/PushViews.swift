@@ -93,7 +93,45 @@ struct LanCodeSheet: View {
     @EnvironmentObject var model: AppModel
     let prompt: LanCodePrompt
 
+    @State private var typed = ""
+
     var body: some View {
+        if prompt.confirm { confirmStage } else { codeStage }
+    }
+
+    /// Step 2: the data arrived; the user types the code the sending device shows now. A device that isn't the one the
+    /// user is holding can't show it, so nothing it sent is delivered.
+    private var confirmStage: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "checkmark.shield").font(.system(size: 40)).foregroundStyle(Brand.green)
+            Text("Enter the code shown on \(prompt.sender)").font(.headline).multilineTextAlignment(.center)
+            Text(verbatim: prompt.via == "Bluetooth" ? "Over Bluetooth" : "Over Wi-Fi" + (prompt.peer.isEmpty ? "" : " from \(prompt.peer)"))
+                .font(.footnote).foregroundStyle(.secondary)
+            TextField("123 456", text: $typed)
+                .keyboardType(.numberPad).font(.title2.monospacedDigit()).multilineTextAlignment(.center)
+                .textFieldStyle(.roundedBorder).frame(maxWidth: 200)
+                .onChange(of: typed) { t in
+                    let d = String(t.filter(\.isNumber).prefix(6))
+                    if d != t { typed = d }
+                }
+            if prompt.wrong {
+                Text("That's not it. \(prompt.triesLeft) \(prompt.triesLeft == 1 ? "try" : "tries") left.").font(.footnote).foregroundStyle(Brand.down)
+            } else {
+                Text("No code on the device you're pushing from? Cancel: then another device sent this.")
+                    .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            HStack {
+                Button("Cancel", role: .cancel) { model.cancelLanSession() }.buttonStyle(.bordered)
+                Button("Continue") { model.submitPushConfirm(typed); typed = "" }
+                    .buttonStyle(.borderedProminent).disabled(typed.count != 6)
+            }
+        }
+        .padding(24)
+        .presentationDetents([.medium])
+        .interactiveDismissDisabled()
+    }
+
+    private var codeStage: some View {
         VStack(spacing: 18) {
             Image(systemName: "lock.shield").font(.system(size: 44)).foregroundStyle(Brand.green)
             Text("\(prompt.sender) wants to push settings\(prompt.via == "Bluetooth" ? " over Bluetooth" : "")").font(.headline).multilineTextAlignment(.center)
@@ -123,8 +161,12 @@ struct PushPreviewSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    LabeledContent("From", value: push.from)
+                    // LAN / Bluetooth: the name is whatever the sender typed; only the tailnet's comes from the node.
+                    LabeledContent(push.via == .tailnet ? "From" : "From (not verified)", value: push.from)
                     LabeledContent("Via", value: push.via == .lan ? "Local network" : push.via == .bluetooth ? "Bluetooth" : "Tailnet")
+                    if !push.peer.isEmpty {
+                        LabeledContent("Address") { Text(verbatim: push.peer) }
+                    }
                     if push.own == false {
                         Label("Not one of your devices: it's shared into your tailnet or tagged. Apply only if you expected it.",
                               systemImage: "exclamationmark.triangle.fill")
@@ -147,7 +189,7 @@ struct PushPreviewSheet: View {
                 }
                 let shown = warnings.filter { !$0.hasPrefix("Replaces everything") }
                 if !shown.isEmpty {
-                    Section("Check after applying") {
+                    Section("Check before applying") {
                         ForEach(shown, id: \.self) { w in
                             Label(w, systemImage: "exclamationmark.circle").font(.footnote).foregroundStyle(Brand.pending)
                         }
@@ -196,6 +238,8 @@ struct PushView: View {
     @State private var resultOk = false
     @State private var codeText = ""
     @State private var showCode = false
+    /// A link from outside the app (camera, another app): asked before anything is sent to it.
+    @State private var confirmQr: PushQrLink?
 
     private var destinations: [PushDestination] {
         let tsNames = Set(tailnetTargets.flatMap { [$0.name.lowercased(), $0.device.lowercased()] }.filter { !$0.isEmpty })
@@ -239,19 +283,23 @@ struct PushView: View {
             }
             if let q = model.pushLink {
                 Section {
-                    Button { sendQr(q) } label: {
+                    Button { if model.pushLinkExternal { confirmQr = q } else { sendQr(q) } } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(q.name.isEmpty ? "Scanned device" : q.name).foregroundColor(Color(.label))
-                                Text("QR code" + PushDestination.platform(q.platform) + " · no code needed").font(.footnote).foregroundColor(Color(.secondaryLabel))
+                                Text(verbatim: "QR code" + PushDestination.platform(q.platform) + " · " + Self.reach(q)).font(.footnote).foregroundColor(Color(.secondaryLabel))
                             }
                             Spacer()
                             if sendingTo == "qr" { ProgressView() } else { Image(systemName: "paperplane").foregroundStyle(Color.accentColor) }
                         }
                     }
                     .disabled(sendingTo != nil || (!everything && parts.isEmpty))
-                } header: { Text("From the QR code") } footer: {
-                    Text("A QR code works while Accept configs stays on there: turning it off and on shows a new one.")
+                } header: { Text(model.pushLinkExternal ? "From a link" : "From the QR code") } footer: {
+                    if model.pushLinkExternal {
+                        Text("This came from a link opened outside ResProxy. Choose what to send; you'll be asked before anything goes.")
+                    } else {
+                        Text("A QR code works while Accept configs stays on there: turning it off and on shows a new one.")
+                    }
                 }
             }
             Section {
@@ -293,22 +341,55 @@ struct PushView: View {
             }
         }
         .navigationTitle("Push to other devices")
-        .onAppear { browser.start(); if !model.demo { ble.start() } }
-        .onDisappear { browser.stop(); ble.stop(); lan.cancel() }
+        .onAppear {
+            browser.start(); if !model.demo { ble.start() }
+            // A link from outside: nothing preselected, so nothing goes by a single tap.
+            if model.pushLink != nil && model.pushLinkExternal { everything = false; parts = [] }
+        }
+        .onDisappear {
+            browser.stop(); ble.stop(); lan.cancel()
+            // Leaving the page forgets the link (it isn't offered again later).
+            model.pushLink = nil; model.pushLinkExternal = false
+        }
+        .alert("Send settings?", isPresented: Binding(get: { confirmQr != nil }, set: { if !$0 { confirmQr = nil } }), presenting: confirmQr) { q in
+            Button("Send") { sendQr(q) }
+            Button("Cancel", role: .cancel) {}
+        } message: { q in
+            Text(verbatim: "Send \(partsText) to \(q.name.isEmpty ? "an unnamed device" : q.name) at \(Self.reach(q))? Only if you scanned this code on your own device's screen.")
+        }
         .sheet(isPresented: $scanning) {
             QRScanSheet { text in
                 scanning = false
-                if let q = PushQrLink(link: text) { model.pushLink = q } else {
+                if let q = PushQrLink(link: text) { model.pushLink = q; model.pushLinkExternal = false } else {
                     resultOk = false; result = "That QR code isn't a ResProxy push code. On the other device: Accept configs → Show QR code."
                 }
             }
         }
         .task { await pollTailnet() }
         .onChange(of: lan.phase) { ph in lanPhase(ph) }
-        .sheet(isPresented: $showCode, onDismiss: { if lan.phase == .needCode { lan.cancel(); sendingTo = nil } }) { codeSheet }
+        .onChange(of: model.pushLink) { q in
+            // A new link from outside while the page is open: unselect again.
+            if q != nil && model.pushLinkExternal { everything = false; parts = [] }
+        }
+        .sheet(isPresented: $showCode, onDismiss: {
+            if lan.phase == .needCode { lan.cancel(); sendingTo = nil }
+            if case .confirming = lan.phase { lan.cancel(); sendingTo = nil }
+        }) { codeSheet }
     }
 
     private func toggle(_ p: PushPart) { if parts.contains(p) { parts.remove(p) } else { parts.insert(p) } }
+
+    /// "Everything" or the chosen parts' names, for the confirmation.
+    private var partsText: String {
+        everything ? "everything (replaces all settings there)" : PushPart.allCases.filter(parts.contains).map(\.label).joined(separator: ", ")
+    }
+
+    /// Where a link's session would go: its LAN addresses and / or Bluetooth.
+    static func reach(_ q: PushQrLink) -> String {
+        var r = q.addrs.joined(separator: ", ")
+        if q.ble { r += r.isEmpty ? "Bluetooth" : " or Bluetooth" }
+        return r.isEmpty ? "no address" : r
+    }
 
     /// Tailnet devices with an open window, every 20 s while the page is open.
     private func pollTailnet() async {
@@ -356,6 +437,8 @@ struct PushView: View {
             result = error.localizedDescription; resultOk = false; return
         }
         sendingTo = "qr"
+        // A link from outside is used for one send at most.
+        if model.pushLinkExternal { model.pushLink = nil; model.pushLinkExternal = false }
         if model.demo {
             Task { try? await Task.sleep(nanoseconds: 800_000_000); sendingTo = nil; resultOk = true; result = "Sent — confirm on \(q.name)" }
             return
@@ -367,6 +450,7 @@ struct PushView: View {
         let name = lan.targetName.isEmpty ? "the other device" : lan.targetName
         switch ph {
         case .needCode: codeText = ""; showCode = true
+        case .confirming: codeText = ""; showCode = true
         case .sent: showCode = false; sendingTo = nil; resultOk = true; result = "Sent — confirm on \(name)"
         case .failed(let why): showCode = false; sendingTo = nil; resultOk = false; result = "Not sent to \(name): \(why)"
         case .idle: sendingTo = nil
@@ -374,7 +458,26 @@ struct PushView: View {
         }
     }
 
-    private var codeSheet: some View {
+    @ViewBuilder private var codeSheet: some View {
+        if case .confirming(let cc) = lan.phase { confirmSheet(cc) } else { enterSheet }
+    }
+
+    /// The data went out; the receiver's user types this code there before anything is delivered.
+    private func confirmSheet(_ code: String) -> some View {
+        VStack(spacing: 18) {
+            Image(systemName: "checkmark.shield").font(.system(size: 44)).foregroundStyle(Brand.green)
+            Text("Enter this code on \(lan.targetName.isEmpty ? "the other device" : lan.targetName)").font(.headline).multilineTextAlignment(.center)
+            Text(verbatim: String(code.prefix(3)) + " " + String(code.suffix(3)))
+                .font(.system(size: 44, weight: .semibold, design: .monospaced)).textSelection(.enabled)
+            Text("It proves the settings came from this device. Nothing changes there until it matches and you apply it there.")
+                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Button("Cancel", role: .cancel) { lan.cancel(); showCode = false }.buttonStyle(.bordered)
+        }
+        .padding(24)
+        .presentationDetents([.medium])
+    }
+
+    private var enterSheet: some View {
         NavigationStack {
             Form {
                 Section {

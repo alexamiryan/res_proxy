@@ -29,6 +29,7 @@ if not user.isdigit():
 # and the written policy is read back.
 POLICY = 'files/tailnet/control-clients.json'
 NO_POLICY = 'NO_POLICY_FILE'
+POLICY_END = 'POLICY_READ_END'
 
 def run(script):
     command = shlex.join(['run-as', 'dev.resproxy', '--user', user, 'sh', '-c', script])
@@ -38,13 +39,21 @@ def run(script):
     return out
 
 def read_policy():
-    out = run(f'cat {POLICY} 2>/dev/null || echo {NO_POLICY}').strip()
+    # Only a file that really isn't there is "no policy". Any other failure (permissions, run-as, a cut-off read) must
+    # stop here: writing then would replace every existing pairing with the new one alone.
+    out = run(f'if [ ! -e {POLICY} ]; then echo {NO_POLICY}; elif cat {POLICY}; then echo; echo {POLICY_END}; fi').strip()
     if out == NO_POLICY:
         return {'clients': []}
+    if not out.endswith(POLICY_END):
+        raise SystemExit('Cannot read the policy on the phone (nothing was changed)')
     try:
-        return json.loads(out)
+        policy = json.loads(out[:-len(POLICY_END)])
     except json.JSONDecodeError:
-        raise SystemExit('Cannot read the policy on the phone')
+        raise SystemExit('The policy on the phone is not valid JSON (nothing was changed)')
+    clients = policy.get('clients') if isinstance(policy, dict) else None
+    if not isinstance(clients, list) or not all(isinstance(c, dict) and isinstance(c.get('sha256'), str) for c in clients):
+        raise SystemExit('The policy on the phone has no valid "clients" list (nothing was changed)')
+    return policy
 
 if a.action == 'export-server':
     raw = run('cat files/tailnet/control-server.pem 2>/dev/null').encode()
@@ -61,7 +70,7 @@ else:
         fingerprint = a.fingerprint
         if len(fingerprint) != 64 or any(c not in '0123456789abcdef' for c in fingerprint):
             raise SystemExit('Expected lowercase certificate DER SHA-256 fingerprint')
-    clients = [c for c in policy['clients'] if c['sha256'] != fingerprint]
+    clients = [c for c in policy['clients'] if c.get('sha256') != fingerprint]
     if a.action == 'pair':
         clients.append({'sha256': fingerprint, 'role': a.role})
     if clients:

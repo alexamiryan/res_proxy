@@ -55,17 +55,29 @@ public final class SharedStore: @unchecked Sendable {
         return readJSON("settings.json", AppSettings.self) ?? AppSettings()
     }
 
-    /// Read-modify-write; tells the tunnel unless `notify` is false.
+    /// Read-modify-write; tells the tunnel unless `notify` is false. App, tunnel and widget write the same file: the
+    /// read-modify-write holds a file lock in the App Group as well as the in-process one (briefly, nothing awaits in
+    /// it). A settings file that exists but can't be read isn't overwritten with defaults plus the change (audit K7).
     @discardableResult
     public func updateSettings(notify: Bool = true, _ f: (inout AppSettings) -> Void) -> AppSettings {
         lock.lock()
-        var s = readJSON("settings.json", AppSettings.self) ?? AppSettings()
+        let fd = open(file("settings.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if fd >= 0 { flock(fd, LOCK_EX) }
+        let url = file("settings.json")
+        let raw = try? Data(contentsOf: url)
+        let read = raw.flatMap { try? JSONDecoder().decode(AppSettings.self, from: $0) }
+        // Can't be read at all (data protection before the first unlock, I/O): never replaced. Readable but not
+        // decodable is damaged: defaults plus the change, as before.
+        let unreadable = raw == nil && FileManager.default.fileExists(atPath: url.path)
+        var s = read ?? AppSettings()
         let before = s
         f(&s)
         s.reconcile(before: before)
-        if s != before { writeJSON("settings.json", s) }
+        let changed = s != before && !unreadable
+        if changed { writeJSON("settings.json", s) }
+        if fd >= 0 { flock(fd, LOCK_UN); close(fd) }
         lock.unlock()
-        if s != before && notify { Notify.post(Notify.settingsChanged) }
+        if changed && notify { Notify.post(Notify.settingsChanged) }
         return s
     }
 

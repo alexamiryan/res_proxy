@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -39,6 +40,9 @@ type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // DialUpstream opens a TCP tunnel to target (host:port) through the proxy. onRtt gets handshake round trips.
 func DialUpstream(ctx context.Context, dial DialFunc, ep Endpoint, target string, onRtt func(time.Duration)) (net.Conn, error) {
+	if host, _, err := net.SplitHostPort(target); err != nil || !ValidTargetHost(host) {
+		return nil, &RefusedError{Msg: "not a valid host name"}
+	}
 	c, err := dial(ctx, "tcp", ep.Addr())
 	if err != nil {
 		return nil, fmt.Errorf("can't reach the proxy %s: %w", ep.Addr(), err)
@@ -181,11 +185,14 @@ func httpConnect(c net.Conn, ep Endpoint, target string, onRtt func(time.Duratio
 	if _, err := io.WriteString(c, req); err != nil {
 		return nil, err
 	}
-	br := bufio.NewReader(c)
+	// The reply's header is bounded (a proxy that never ends it can't grow our memory); the tunnel after it isn't.
+	lr := &io.LimitedReader{R: c, N: maxHeaderBytes}
+	br := bufio.NewReader(lr)
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
 		return nil, fmt.Errorf("proxy closed the connection: %w", err)
 	}
+	lr.N = math.MaxInt64
 	if onRtt != nil {
 		onRtt(time.Since(start))
 	}
@@ -201,6 +208,9 @@ func httpConnect(c net.Conn, ep Endpoint, target string, onRtt func(time.Duratio
 		return nil, fmt.Errorf("proxy answered %s", resp.Status)
 	}
 }
+
+// maxHeaderBytes bounds HTTP headers read from a proxy or a probe.
+const maxHeaderBytes = 64 << 10
 
 // probe: GET /generate_204 through the proxy. Returns the round trip in ms.
 func Probe(dial DialFunc, ep Endpoint) (int, error) {

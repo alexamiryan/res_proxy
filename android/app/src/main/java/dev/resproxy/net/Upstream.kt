@@ -135,10 +135,10 @@ object Socks5Client {
         return InetSocketAddress(addr, bport)
     }
 
-    private fun encodeAddress(host: String): ByteArray = when {
-        isIpv4Literal(host) -> byteArrayOf(1) + InetAddress.getByName(host).address
-        host.contains(':') -> byteArrayOf(4) + InetAddress.getByName(host.trim('[', ']')).address
-        else -> host.toByteArray().let { byteArrayOf(3, it.size.toByte()) + it }
+    private fun encodeAddress(host: String): ByteArray = when (val ip = IpLiteral.parse(host)) {
+        null -> host.toByteArray().also { if (it.isEmpty() || it.size > 255) throw IOException("Bad host name") }
+            .let { byteArrayOf(3, it.size.toByte()) + it }
+        else -> byteArrayOf(if (ip.size == 4) 1 else 4) + ip
     }
 
     private fun socksError(code: Int) = when (code) {
@@ -201,7 +201,7 @@ internal fun readHead(inp: InputStream, max: Int = 64 * 1024): String? {
     }
 }
 
-internal fun isIpv4Literal(host: String) = Regex("""^\d{1,3}(\.\d{1,3}){3}$""").matches(host)
+internal fun isIpv4Literal(host: String) = IpLiteral.parseV4(host) != null
 
 internal fun DataInputStream.skipFully(n: Int) { readFully(ByteArray(n)) }
 

@@ -142,6 +142,15 @@ object PushMerge {
         return x.normalizeChains()
     }
 
+    private fun hopSummary(c: Chain): String = c.hops.joinToString(" → ") { h ->
+        when (h.hopKind) {
+            HopKind.EXIT -> "exit node ${h.exitNodeName.ifEmpty { h.exitNode }}"
+            HopKind.VPN -> "VPN ${h.vpn}"
+            HopKind.PROXY -> "proxy ${h.provider.label}"
+            null -> "?"
+        }
+    }.ifEmpty { "direct" }
+
     /** One line per part for the preview, from what the push carries. */
     fun summary(push: PushPayload): List<Pair<PushPart, String>> {
         val b = push.backup
@@ -173,12 +182,50 @@ object PushMerge {
         }
     }
 
-    /** Things the user should know before applying (chains naming VPN profiles this device won't have). */
-    fun warnings(push: PushPayload, profiles: List<VpnProfile>, hasMullvad: Boolean): List<String> {
-        if (PushPart.CHAINS !in push.partSet) return emptyList()
+    /**
+     * Things the user should know before applying: chains naming VPN profiles this device won't have, and everything
+     * that sends traffic or logins somewhere new (shared/FORMAT.md → Config push → Preview, A8): gateway overrides,
+     * chains replacing the active chain or changing its hops, DIRECT rules, DNS addresses / mode, the tailnet server.
+     * [cur] = this device's settings now (null: only the VPN checks).
+     */
+    fun warnings(push: PushPayload, profiles: List<VpnProfile>, hasMullvad: Boolean, cur: AppSettings? = null): List<String> {
+        val parts = push.partSet
+        val s = push.backup.settings
+        val out = mutableListOf<String>()
+        if (cur != null) {
+            if (PushPart.CONNECTION in parts) {
+                s.connection.gateways.filter { (_, g) -> g.host.isNotBlank() || g.port != 0 }.forEach { (prov, g) ->
+                    out += "${prov.label} logins will be sent to ${g.host.ifBlank { "the usual host" }}${if (g.port != 0) ":${g.port}" else ""} (gateway override)"
+                }
+            }
+            if (push.full) {
+                if (s.chains.isNotEmpty()) out += "Replaces your chains; the active one becomes “${s.chains.firstOrNull { it.id == s.activeChain }?.name ?: "?"}”"
+            } else if (PushPart.CHAINS in parts) {
+                val mine = cur.chains.firstOrNull { it.id == cur.activeChain }
+                val pushed = s.chains.firstOrNull { it.id == cur.activeChain }
+                if (mine != null && pushed != null && (pushed.hops != mine.hops || pushed.dns != mine.dns)) {
+                    out += "Changes your active chain “${mine.name}”: ${hopSummary(pushed)}"
+                }
+            }
+            if (PushPart.RULES in parts || push.full) {
+                val direct = s.rules.filter { it.enabled && it.target == Rule.DIRECT && it.match.isNotEmpty() }
+                if (direct.isNotEmpty()) out += "Sends these sites direct, with this phone's own IP: " +
+                    direct.flatMap { it.match }.take(5).joinToString(", ") + if (direct.sumOf { it.match.size } > 5) " …" else ""
+            }
+            if (PushPart.DNS in parts || push.full) {
+                val addrs = s.dnsServers.map { it.address }.filter { it.isNotBlank() }
+                if (addrs.isNotEmpty()) out += "DNS servers: " + addrs.take(5).joinToString(", ")
+                if (s.dns != cur.dns) out += "Default DNS becomes ${s.dns.mode.lowercase()}" +
+                    if (s.dns.servers.isNotEmpty()) " (${s.dns.servers.map { id -> s.dnsServers.firstOrNull { it.id == id }?.address ?: id }.joinToString(", ")})" else ""
+            }
+            if ((PushPart.TAILNET in parts || push.full) && s.tailnet.controlUrl != cur.tailnet.controlUrl) {
+                out += "Tailnet coordination server becomes ${s.tailnet.controlUrl.ifBlank { "Tailscale's" }}"
+            }
+        }
+        if (PushPart.CHAINS !in parts) return out.distinct()
         val have = profiles.map { it.id }.toSet() + push.backup.vpnProfiles.map { it.id }
         val mullvad = hasMullvad || push.backup.mullvadNumber.isNotEmpty()
-        return push.backup.settings.chains.mapNotNull { c ->
+        return out + push.backup.settings.chains.mapNotNull { c ->
             val v = c.hop(HopKind.VPN)?.vpn ?: return@mapNotNull null
             val missing = when {
                 v.startsWith("wg:") -> v.removePrefix("wg:") !in have
@@ -201,10 +248,18 @@ class PushKeys(val private: ByteArray = ByteArray(32).also { SecureRandom().next
 
         fun commit(senderPublic: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(senderPublic)
 
-        fun code(receiverPublic: ByteArray, senderPublic: ByteArray): String {
-            val h = MessageDigest.getInstance("SHA-256").digest("resproxy-push-code".toByteArray() + receiverPublic + senderPublic)
+        fun code(receiverPublic: ByteArray, senderPublic: ByteArray): String = sixDigits("resproxy-push-code", receiverPublic, senderPublic)
+
+        /**
+         * The confirm code the sender shows and the receiver's user types before a payload is accepted (A8): it proves
+         * the payload came from the device whose screen the user is looking at.
+         */
+        fun confirm(receiverPublic: ByteArray, senderPublic: ByteArray): String = sixDigits("resproxy-push-confirm", receiverPublic, senderPublic)
+
+        private fun sixDigits(label: String, receiverPublic: ByteArray, senderPublic: ByteArray): String {
+            val h = MessageDigest.getInstance("SHA-256").digest(label.toByteArray() + receiverPublic + senderPublic)
             val n = ByteBuffer.wrap(h, 0, 4).int.toLong() and 0xffffffffL
-            return "%06d".format(n % 1_000_000)
+            return "%06d".format(java.util.Locale.ROOT, n % 1_000_000)
         }
 
         /** HKDF-SHA256(ikm = shared, salt = Rpub ‖ Spub, info, 32 bytes). */
@@ -273,9 +328,25 @@ data class PushQr(val name: String, val platform: String, val key: ByteArray, va
             val secret = q["s"]?.let { runCatching { unb64u(it) }.getOrNull() }?.takeIf { it.size == 16 } ?: return null
             return PushQr(
                 name = q["n"].orEmpty().take(64), platform = q["p"].orEmpty(), key = key, secret = secret,
-                addrs = q["a"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }.take(8),
+                addrs = q["a"].orEmpty().split(',').map { it.trim() }.filter(::lanAddress).take(8),
                 ble = q["b"] == "1",
             )
+        }
+
+        /**
+         * A pairing link's `a=` entry the sender may connect to: a private or link-local IPv4 `host:port` (10/8,
+         * 172.16/12, 192.168/16, 169.254/16), port 1–65535. Anything else (public, CGNAT, loopback, IPv6, names) is
+         * dropped, so a link from a web page can't send the config to a server on the internet (A1).
+         */
+        fun lanAddress(a: String): Boolean {
+            val i = a.lastIndexOf(':')
+            if (i <= 0) return false
+            val port = a.substring(i + 1).takeIf { it.isNotEmpty() && it.length <= 5 && it.all(Char::isDigit) }?.toInt() ?: return false
+            if (port !in 1..65535) return false
+            val b = dev.resproxy.net.IpLiteral.parseV4(a.substring(0, i)) ?: return false
+            val x = b[0].toInt() and 0xff
+            val y = b[1].toInt() and 0xff
+            return x == 10 || (x == 172 && y in 16..31) || (x == 192 && y == 168) || (x == 169 && y == 254)
         }
 
         private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")

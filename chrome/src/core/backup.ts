@@ -58,6 +58,9 @@ async function key(passphrase: string, salt: Uint8Array, iterations: number): Pr
   )
 }
 
+/** Highest PBKDF2 iteration count a backup may ask for (shared/FORMAT.md; every platform refuses more). */
+export const MAX_ITERATIONS = 1_000_000
+
 export async function seal(payload: BackupPayload, passphrase: string): Promise<string> {
   const salt = crypto.getRandomValues(new Uint8Array(16))
   const iv = crypto.getRandomValues(new Uint8Array(12))
@@ -79,6 +82,8 @@ export async function open(text: string, passphrase: string): Promise<BackupPayl
     throw new Error('Damaged backup')
   }
   if (env.kdf !== 'pbkdf2-sha256' || !env.iter || !env.salt || !env.iv || !env.data) throw new Error('Unsupported backup format')
+  // A crafted iteration count would hang the import in PBKDF2: refuse it before deriving anything.
+  if (!Number.isInteger(env.iter) || env.iter < 1 || env.iter > MAX_ITERATIONS) throw new Error("This backup uses settings this app doesn't support")
   let plain: ArrayBuffer
   try {
     const k = await key(passphrase, unb64(env.salt), env.iter)

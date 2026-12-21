@@ -3,6 +3,7 @@
 // vpn/TailnetController.kt. This file is the platform-neutral part: status model, routing and DNS rules, storage.
 
 import Foundation
+import Security
 
 /// The node's status as the Go bridge reports it (`tailnetStatus`).
 public struct TailnetStatus: Codable, Equatable, Sendable {
@@ -210,6 +211,23 @@ public enum Tailnet {
         return out
     }
 
+    /// What the relay refuses while the node is down (bridge `tailnetNames`): the MagicDNS suffix and every known
+    /// device's short name, lowercased, so `nas` / `nas.tail1234.ts.net` never go to the proxy or the LAN meanwhile.
+    public static func downNames(_ st: TailnetStatus?) -> (suffix: String, names: [String]) {
+        guard let st else { return ("", []) }
+        let suffix = st.magicDnsSuffix.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        var names: [String] = []
+        for p in st.peers {
+            for n in [p.shortName, p.hostname] {
+                let x = n.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                if !x.isEmpty && !x.contains(".") && !names.contains(x) { names.append(x) }
+            }
+        }
+        let own = st.shortName.lowercased()
+        if !own.isEmpty && !names.contains(own) { names.append(own) }
+        return (suffix, names.sorted())
+    }
+
     /// Sign-in expiry in days (nil: never / unknown); negative when expired.
     public static func expiryDays(_ st: TailnetStatus, now: Int64 = nowMs()) -> Int? {
         guard st.keyExpiry > 0 else { return nil }
@@ -248,13 +266,14 @@ public struct Cidr: Equatable, CustomStringConvertible, Sendable {
     public let bits: Int
 
     public init?(_ s: String) {
-        let parts = s.split(separator: "/", maxSplits: 1).map(String.init)
+        let parts = s.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        guard let first = parts.first, !first.isEmpty else { return nil }
         let addr: [UInt8]
-        if let v4 = Tailnet.IPv4(parts[0]) { addr = [v4.0, v4.1, v4.2, v4.3] }
-        else if let v6 = Tailnet.IPv6(parts[0]) { addr = v6 }
+        if let v4 = Tailnet.IPv4(first) { addr = [v4.0, v4.1, v4.2, v4.3] }
+        else if let v6 = Tailnet.IPv6(first) { addr = v6 }
         else { return nil }
         let max = addr.count * 8
-        let bits = parts.count == 2 ? Int(parts[1]) : max
+        let bits = parts.count == 2 ? (parts[1].allSatisfy { $0.isASCII && $0.isNumber } ? Int(parts[1]) : nil) : max
         guard let bits, bits >= 0, bits <= max else { return nil }
         self.init(bytes: addr, bits: bits)
     }
@@ -315,8 +334,10 @@ extension Tailnet {
     /// local traffic with it (an Apple Watch's link through the iPhone, AirPlay, printers: UDP that the relay drops).
     /// Those addresses then go straight to the local network; away from home the route works as before.
     public static func routesOffLocal(_ routes: [String], local: [String]) -> [String] {
-        let holes = local.compactMap(Cidr.init)
-        return routes.compactMap(Cidr.init).flatMap { $0.subtracting(holes) }.map(\.description)
+        let nets = local.compactMap(Cidr.init)
+        // Only local networks inside the route are carved out: a local network wider than the route (a hotspot on
+        // 10.0.0.0/8, a route 10.1.0.0/16) keeps the route, else its addresses would go to that network instead.
+        return routes.compactMap(Cidr.init).flatMap { r in r.subtracting(nets.filter { r.contains($0) }) }.map(\.description)
     }
 }
 
@@ -332,8 +353,18 @@ extension SharedStore {
     }
 
     /// AES-256 key (hex) of the node state file; created on first use. Per install, never in backups.
-    public func tailnetStateKey() -> String {
-        if let k = secret("tailnetStateKey", String.self), k.count == 64 { return k }
+    /// Throws when the Keychain can't be read right now (e.g. before the first unlock): a new key then would orphan the
+    /// node state encrypted with the old one (audit K7). Only a key that really isn't there is created.
+    public func tailnetStateKey() throws -> String {
+        var q = query("tailnetStateKey")
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        let st = SecItemCopyMatching(q as CFDictionary, &out)
+        if st == errSecSuccess, let d = out as? Data, let k = try? JSONDecoder().decode(String.self, from: d), k.count == 64 { return k }
+        guard st == errSecItemNotFound || st == errSecSuccess else {
+            throw UserError("The tailnet's key isn't readable yet (Keychain error \(st)); unlock the iPhone")
+        }
         var b = [UInt8](repeating: 0, count: 32)
         _ = SecRandomCopyBytes(kSecRandomDefault, b.count, &b)
         let k = b.map { String(format: "%02x", $0) }.joined()

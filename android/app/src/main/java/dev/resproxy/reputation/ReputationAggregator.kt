@@ -42,10 +42,9 @@ object ReputationAggregator {
         val vpnCount = ok.count { it.vpn == true }
         if (vpnCount >= 2) sus("Flagged as VPN by $vpnCount sources")
 
-        val verdict = when {
-            ok.isEmpty() -> Verdict.UNKNOWN
-            else -> reasons.maxByOrNull { it.verdict.severity }?.verdict ?: Verdict.CLEAN
-        }
+        // CLEAN needs a risk source's answer: ip-api.com and the DNSBLs alone can make an IP worse, never clean (D2).
+        val verdict = reasons.maxByOrNull { it.verdict.severity }?.verdict
+            ?: if (ok.any { it.source in RISK_SOURCES }) Verdict.CLEAN else Verdict.UNKNOWN
         return ReputationReport(
             ip = ip,
             verdict = verdict,
@@ -56,6 +55,8 @@ object ReputationAggregator {
             checkedAt = now,
         )
     }
+
+    val RISK_SOURCES = setOf(SourceId.IPAPI_IS, SourceId.PROXYCHECK, SourceId.ABUSEIPDB, SourceId.IPQS, SourceId.SCAMALYTICS)
 
     private val geoPriority = listOf(SourceId.IPAPI_IS, SourceId.IP_API, SourceId.PROXYCHECK, SourceId.IPQS, SourceId.ABUSEIPDB)
 

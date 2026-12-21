@@ -117,15 +117,15 @@ private func bool(_ o: J?, _ k: String) -> Bool? {
 
 private func int(_ o: J?, _ k: String) -> Int? {
     guard let v = o?[k] else { return nil }
-    if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
-        let d = n.doubleValue
-        return d.isFinite ? Int(d) : nil
-    }
-    if let s = v as? String, !s.trimmingCharacters(in: .whitespaces).isEmpty, let d = Double(s.trimmingCharacters(in: .whitespaces)), d.isFinite {
-        return Int(d)
+    if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return toInt(n.doubleValue) }
+    if let s = v as? String, !s.trimmingCharacters(in: .whitespaces).isEmpty, let d = Double(s.trimmingCharacters(in: .whitespaces)) {
+        return toInt(d)
     }
     return nil
 }
+
+/// A number from the network as an Int: nil when it isn't finite or doesn't fit (`Int(1e300)` traps, in the tunnel).
+private func toInt(_ d: Double) -> Int? { d.isFinite ? Int(exactly: d.rounded(.towardZero)) : nil }
 
 public enum Parsers {
     public static func ipapiIs(_ body: String) throws -> SourceResult {
@@ -228,34 +228,48 @@ public enum Dnsbl {
         return o.count == 4 ? o.reversed().joined(separator: ".") + "." + zone : nil
     }
 
-    /// answers: A records for the reversed-octet name; empty = not listed (NXDOMAIN).
-    public static func interpret(_ source: SourceId, _ answers: [String]) -> SourceResult {
+    /// One DNSBL's lookups (shared/FORMAT.md → Reputation verdict): `answers` = A records for the reversed-octet name,
+    /// `control` = those for the zone's test entry 127.0.0.2 (`2.0.0.127.<zone>`); nil or empty = no answer (NXDOMAIN or a
+    /// failed lookup: they look the same). The control entry is listed by every DNSBL, so when it doesn't answer with a
+    /// 127/8 address the resolver can't be trusted and "no answer" doesn't mean "not listed".
+    public static func interpret(_ source: SourceId, _ answers: [String]?, control: [String]?) -> SourceResult {
+        func loopback(_ a: String) -> Bool { Tailnet.IPv4(a).map { $0.0 == 127 } ?? false }
+        func refused(_ a: String) -> Bool { a.hasPrefix("127.255.255.") }
+        let ctl = control ?? []
+        if ctl.allSatisfy(refused) && !ctl.isEmpty { return .failed(source, "Query refused by blacklist (resolver blocked)") }
+        guard ctl.contains(where: { loopback($0) && !refused($0) }) else {
+            return .failed(source, ctl.isEmpty ? "No answer for the blacklist's test entry (DNS not working)" : "The resolver's answers can't be trusted")
+        }
+        let got = answers ?? []
         var r = SourceResult(source: source, ok: true)
-        if answers.isEmpty { r.listed = false; return r }
-        // 127.255.255.x: Spamhaus refusing the query (e.g. via a public resolver) — not a listing.
-        if answers.allSatisfy({ $0.hasPrefix("127.255.255.") }) { return .failed(source, "Query refused by blacklist (resolver blocked)") }
+        if got.isEmpty { r.listed = false; return r }
+        if got.contains(where: { !loopback($0) }) { return .failed(source, "Unexpected answer \(got.joined(separator: ", "))") }
+        if got.contains(where: refused) { return .failed(source, "Query refused by blacklist (resolver blocked)") }
         if source == .DNSBL_SPAMHAUS {
-            let codes = answers.compactMap { a in a.split(separator: ".").last.flatMap { Int($0) } }
-            let abuse = codes.filter { $0 >= 2 && $0 <= 9 }
+            let codes = got.compactMap { a in a.split(separator: ".").last.flatMap { Int($0) } }
             let pbl = codes.contains { $0 == 10 || $0 == 11 }
-            if abuse.isEmpty {
+            let listing = codes.filter { $0 != 10 && $0 != 11 }
+            if listing.isEmpty {
                 r.listed = false
                 r.note = pbl ? "In PBL (end-user/residential range) — expected for residential IPs" : nil
                 return r
             }
             var lists: [String] = []
-            for c in abuse {
-                let l = (c == 2 || c == 3 || c == 9) ? "SBL" : "XBL"
+            for c in listing {
+                let l = (c == 2 || c == 3 || c == 9) ? "SBL" : (c >= 4 && c <= 7) ? "XBL" : "127.0.0.\(c)"
                 if !lists.contains(l) { lists.append(l) }
             }
             r.listed = true
             r.note = "Listed in \(lists.joined(separator: "/"))"
             return r
         }
-        r.listed = answers.contains { $0.hasPrefix("127.") }
-        r.note = answers.joined(separator: ", ")
+        r.listed = true
+        r.note = got.joined(separator: ", ")
         return r
     }
+
+    /// The zone's test entry, `2.0.0.127.<zone>`.
+    public static func controlName(zone: String) -> String { "2.0.0.127." + zone }
 }
 
 // MARK: - verdict
@@ -296,7 +310,9 @@ public enum Reputation {
         let vpnCount = ok.filter { $0.vpn == true }.count
         if vpnCount >= 2 { sus("Flagged as VPN by \(vpnCount) sources") }
 
-        let verdict: Verdict = ok.isEmpty ? .UNKNOWN : reasons.reduce(Verdict.CLEAN) { $1.verdict.severity > $0.severity ? $1.verdict : $0 }
+        // CLEAN needs a risk source that answered: ip-api.com and the DNSBLs alone can make an IP worse, never clean.
+        let worst = reasons.reduce(Verdict.CLEAN) { $1.verdict.severity > $0.severity ? $1.verdict : $0 }
+        let verdict: Verdict = ok.isEmpty || (worst == .CLEAN && !ok.contains { riskSources.contains($0.source) }) ? .UNKNOWN : worst
         var seen = Set<String>()
         let distinct = reasons.filter { seen.insert($0.verdict.rawValue + $0.text).inserted }
         // Stable sort by severity, worst first.
@@ -306,6 +322,9 @@ public enum Reputation {
         return ReputationReport(ip: ip, verdict: verdict, reasons: sorted, results: results, geo: geo(ok),
                                 proxyFlags: ok.filter { $0.proxy == true }.count, checkedAt: now)
     }
+
+    /// Sources that can vouch for an IP (shared/FORMAT.md → Reputation verdict).
+    public static let riskSources: Set<SourceId> = [.IPAPI_IS, .PROXYCHECK, .ABUSEIPDB, .IPQS, .SCAMALYTICS]
 
     static let geoPriority: [SourceId] = [.IPAPI_IS, .IP_API, .PROXYCHECK, .IPQS, .ABUSEIPDB]
 
@@ -377,12 +396,11 @@ public enum Reputation {
     public static let ipEcho = ["https://api.ipify.org?format=json", "https://ifconfig.me/ip", "https://icanhazip.com"]
     public static let reportCacheMs: Int64 = 3_600_000
 
-    /// Body of an IP echo service → the IP, or "" when it isn't one.
+    /// Body of an IP echo service → the IP, or "" when it isn't exactly one IPv4 or IPv6 address.
     public static func parseEcho(_ body: String) -> String {
         let t = body.trimmingCharacters(in: .whitespacesAndNewlines)
         var ip = t
-        if t.hasPrefix("{") { ip = (try? obj(t)).flatMap { str($0, "ip") } ?? "" }
-        let ok = !ip.isEmpty && ip.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "0123456789abcdefABCDEF.:").contains($0) }
-        return ok ? ip : ""
+        if t.hasPrefix("{") { ip = (try? obj(t)).flatMap { str($0, "ip") }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+        return Tailnet.IPv4(ip) != nil || (!ip.contains("%") && Tailnet.IPv6(ip) != nil) ? ip : ""
     }
 }

@@ -4,7 +4,7 @@
 import { Tunnel } from './tunnel'
 import {
   type Account, type AppSettings, type Provider, type ProxyType, PROVIDER_INFO, PROVIDER_LABEL, PROXY_TYPE_LABEL, emptyAccount, emptyLocation,
-  normStaticProxy, restoreSession, vpnExitImported,
+  emptyApiKeys, normStaticProxy, restoreSession, vpnExitImported,
 } from '../core/models'
 import { mergePasted, parseProxyList } from '../core/providers'
 import { BALANCE_ALARM, checkAlerts, importProxies, loadBalances, refreshBalances } from './balances'
@@ -12,7 +12,8 @@ import { normalizeMullvad as normMv } from '../core/vpn'
 import { open as openBackup, seal } from '../core/backup'
 import { type LocationCatalog, CATALOG_MAX_AGE_MS, authError, builtInCatalog, canFetch, catalogRequest, parseCatalog } from '../core/locations'
 import type { BackupPreview, HelperInfo, Request, Response, UiState } from '../shared/protocol'
-import { loadPrefs, loadSecrets, loadSettings, savePrefs, updateSecrets, updateSettings } from './store'
+import { type Secrets, SecretsUnreadableError, loadPrefs, loadSecrets, loadSettings, savePrefs, updateSecrets, updateSettings } from './store'
+import { maskAccount, maskApiKeys, maskVpnProfile, unmaskAccountFields, unmaskApiKeys, unmaskProxy, unmaskWgConfig } from '../core/mask'
 import { probeHelper } from './helper'
 import { log } from './log'
 
@@ -31,13 +32,15 @@ void refreshHelper()
 
 // ---------- lifecycle ----------
 
-chrome.runtime.onStartup.addListener(() => { void tunnel.resume(true) })
+// A browser start and an extension reload / update both clear chrome.storage.session; their events say which it was.
+chrome.runtime.onStartup.addListener(() => { void tunnel.resume('startup') })
 chrome.runtime.onInstalled.addListener((d) => {
   void chrome.alarms.create('health', { periodInMinutes: 0.5 })
   void chrome.alarms.create(BALANCE_ALARM, { periodInMinutes: 60, delayInMinutes: 1 })
   if (d.reason === 'install') void chrome.runtime.openOptionsPage()
-  // After an update the worker restarts: a running connection carries on (or reconnects through the helper).
-  void tunnel.resume(false)
+  // After an update or reload the worker starts over with empty session storage: a connection that was on comes
+  // back (connect() closes the gate and sets the dead PAC first).
+  void tunnel.resume('installed')
 })
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === 'health') { void tunnel.alarm(); void reloadIfRebuilt() }
@@ -62,8 +65,12 @@ async function reloadIfRebuilt() {
   }
 }
 void chrome.alarms.get('health').then((a) => { if (!a) void chrome.alarms.create('health', { periodInMinutes: 0.5 }) })
-// A plain worker restart (suspended and woken): carry on.
-void tunnel.resume(false)
+// A plain worker restart (suspended and woken): carry on. With empty session storage it does nothing: then this is a
+// browser start or an extension reload, and onStartup / onInstalled decide.
+void tunnel.resume('wake')
+
+// Another extension taking Chrome's proxy settings leaves tabs outside ResProxy: say so, and re-apply when it lets go.
+chrome.proxy.settings.onChange.addListener((d) => { void tunnel.proxySettingsChanged(d.levelOfControl).catch((e) => log.warn('proxy settings', e)) })
 
 // ---------- proxy auth + traffic observation ----------
 
@@ -91,7 +98,7 @@ function safeHost(url: string) { try { return new URL(url).hostname } catch { re
 let settingsTimer: ReturnType<typeof setTimeout> | null = null
 let keysTimer: ReturnType<typeof setTimeout> | null = null
 let lastKeys = ''
-void loadSecrets().then((s) => { lastKeys = JSON.stringify(s.apiKeys) })
+void loadSecrets().then((s) => { lastKeys = JSON.stringify(s.apiKeys) }, () => undefined)
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return
@@ -107,7 +114,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.secretsRev) {
     if (keysTimer) clearTimeout(keysTimer)
     keysTimer = setTimeout(async () => {
-      const k = JSON.stringify((await loadSecrets()).apiKeys)
+      const k = JSON.stringify((await loadSecrets().catch(() => null))?.apiKeys ?? null)
       if (k !== lastKeys) { lastKeys = k; tunnel.apiKeysChanged() }
     }, 1000)
   }
@@ -166,7 +173,7 @@ async function importBackup(text: string, passphrase: string) {
   const mullvadNumber = normMv(b.mullvadNumber)
   const shared = mullvadNumber ? b.mullvadDevice : null
   // Adopting a shared device: this install's own one (if different) is removed to free its slot.
-  const own = (await loadSecrets()).mullvad
+  const own = (await loadSecrets().catch(() => null))?.mullvad ?? null
   if (shared && own?.number === mullvadNumber && own.device && own.device.id !== shared.id) {
     await tunnel.removeMullvadDevice(own.device.id, mullvadNumber).catch((e) => log.warn('remove old Mullvad device', e))
   }
@@ -178,7 +185,7 @@ async function importBackup(text: string, passphrase: string) {
     mullvad: !mullvadNumber ? null
       : shared ? { number: mullvadNumber, expiry: x.mullvad?.number === mullvadNumber ? x.mullvad.expiry : '', device: shared }
         : x.mullvad?.number === mullvadNumber ? x.mullvad : { number: mullvadNumber, expiry: '', device: null },
-  }))
+  }), true)
   await updateSettings((cur) => {
     const exit = legacy && !b.settings.vpnExit ? vpnExitImported(legacy.id) : b.settings.vpnExit
     // Keep whether this browser is connected right now.
@@ -196,15 +203,24 @@ async function importBackup(text: string, passphrase: string) {
 async function uiState(): Promise<UiState> {
   // A failed check isn't final (installed later, or the first start was slow): re-check when the UI opens.
   if (!helperInfo.installed && tunnel.status.via !== 'helper' && Date.now() - helperCheckedAt > 10_000) await refreshHelper()
+  let secretsError: string | undefined
+  const readSecrets = loadSecrets().catch((e): Secrets => {
+    if (!(e instanceof SecretsUnreadableError)) throw e
+    secretsError = e.message
+    return { accounts: {}, apiKeys: emptyApiKeys(), vpnProfiles: [], mullvad: null }
+  })
   const [settings, secrets, prefs, { usage }, balances] = await Promise.all([
-    loadSettings(), loadSecrets(), loadPrefs(), chrome.storage.local.get('usage'), loadBalances(),
+    loadSettings(), readSecrets, loadPrefs(), chrome.storage.local.get('usage'), loadBalances(),
   ])
   const m = secrets.mullvad
+  // Pages get placeholders for every secret (see UiState).
+  const accounts: UiState['accounts'] = {}
+  for (const [k, a] of Object.entries(secrets.accounts)) if (a) accounts[k as Provider] = maskAccount(a)
   return {
-    settings, prefs,
-    accounts: secrets.accounts,
-    apiKeys: secrets.apiKeys,
-    vpnProfiles: secrets.vpnProfiles,
+    settings, prefs, secretsError,
+    accounts,
+    apiKeys: maskApiKeys(secrets.apiKeys),
+    vpnProfiles: secrets.vpnProfiles.map(maskVpnProfile),
     mullvad: m ? { number: m.number, expiry: m.expiry, deviceName: m.device?.name ?? '', deviceId: m.device?.id ?? '', signedOut: !!m.signedOut } : null,
     usage: (usage ?? {}) as UiState['usage'],
     balances,
@@ -253,7 +269,7 @@ async function addProxies(provider: Provider, type: ProxyType, text: string): Pr
 async function handle(req: Request): Promise<unknown> {
   switch (req.type) {
     case 'state': return uiState()
-    case 'connect': await tunnel.connect(); return null
+    case 'connect': await tunnel.connect(true); return null
     case 'disconnect': await tunnel.disconnect(); return null
     case 'rotate': await tunnel.rotate(); return null
     case 'recheck': tunnel.recheck(); return null
@@ -263,10 +279,12 @@ async function handle(req: Request): Promise<unknown> {
       return null
     case 'updateSettings': await updateSettings((s) => ({ ...s, ...req.patch })); return null
     case 'selectProvider': await selectProvider(req.provider); return null
-    case 'saveAccount': await updateSecrets((x) => ({ ...x, accounts: { ...x.accounts, [req.account.provider]: req.account } })); return null
+    case 'saveAccount':
+      await updateSecrets((x) => ({ ...x, accounts: { ...x.accounts, [req.account.provider]: unmaskAccountFields(req.account, x.accounts[req.account.provider]) } }))
+      return null
     case 'patchAccount': {
       const { proxies: _p, provider: _v, ...fields } = req.patch as Partial<Account>
-      await updateAccount(req.provider, (a) => ({ ...a, ...fields }))
+      await updateAccount(req.provider, (a) => ({ ...a, ...unmaskAccountFields(fields, a) }))
       return null
     }
     case 'selectProxy': await selectProxy(req.provider, req.proxyType, req.proxyId); return null
@@ -277,7 +295,8 @@ async function handle(req: Request): Promise<unknown> {
       if (!p.httpPort && !p.socksPort) throw new Error('Enter an HTTP or SOCKS5 port')
       await updateAccount(req.provider, (a) => {
         const i = a.proxies.findIndex((x) => x.id === p.id)
-        return { ...a, proxies: i < 0 ? [...a.proxies, p] : a.proxies.map((x, j) => (j === i ? p : x)) }
+        const q = unmaskProxy(p, a.proxies[i])
+        return { ...a, proxies: i < 0 ? [...a.proxies, q] : a.proxies.map((x, j) => (j === i ? q : x)) }
       })
       return null
     }
@@ -291,9 +310,13 @@ async function handle(req: Request): Promise<unknown> {
     case 'deleteAccount':
       await updateSecrets((x) => { const a = { ...x.accounts }; delete a[req.provider]; return { ...x, accounts: a } })
       return null
-    case 'saveApiKeys': await updateSecrets((x) => ({ ...x, apiKeys: req.keys })); return null
+    case 'saveApiKeys': await updateSecrets((x) => ({ ...x, apiKeys: unmaskApiKeys(req.keys, x.apiKeys) })); return null
     case 'saveVpnProfile':
-      await updateSecrets((x) => ({ ...x, vpnProfiles: [...x.vpnProfiles.filter((p) => p.id !== req.profile.id), req.profile] }))
+      await updateSecrets((x) => {
+        const old = x.vpnProfiles.find((p) => p.id === req.profile.id)
+        const profile = { ...req.profile, config: unmaskWgConfig(req.profile.config, old?.config) }
+        return { ...x, vpnProfiles: [...x.vpnProfiles.filter((p) => p.id !== req.profile.id), profile] }
+      })
       return null
     case 'deleteVpnProfile':
       await updateSecrets((x) => ({ ...x, vpnProfiles: x.vpnProfiles.filter((p) => p.id !== req.id) }))
@@ -326,6 +349,10 @@ async function handle(req: Request): Promise<unknown> {
       return preview
     }
     case 'importBackup': await importBackup(req.text, req.passphrase); return null
+    case 'resetSecrets':
+      await updateSecrets(() => ({ accounts: {}, apiKeys: emptyApiKeys(), vpnProfiles: [], mullvad: null }), true)
+      return null
+    case 'openExtensionPage': await chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` }); return null
   }
 }
 

@@ -54,6 +54,8 @@ function secretKey(): Promise<CryptoKey> {
     await idb((s) => s.put(k, 'secrets'), 'readwrite')
     return k
   })()
+  // A failed IndexedDB open isn't final: try again next time instead of failing until the worker restarts.
+  keyPromise.catch(() => { keyPromise = null })
   return keyPromise
 }
 
@@ -92,11 +94,19 @@ export function updateSettings(fn: (s: AppSettings) => AppSettings): Promise<App
 
 // ---------- secrets ----------
 
+/** The stored secrets exist but can't be decrypted (IndexedDB key unavailable or lost, damaged blob). */
+export class SecretsUnreadableError extends Error {
+  constructor(cause: unknown) {
+    super(`Saved accounts can't be read right now (${(cause as Error)?.message || String(cause)})`)
+  }
+}
+
+/** Throws SecretsUnreadableError when a stored blob can't be decrypted; nothing stored yet = empty secrets. */
 export async function loadSecrets(): Promise<Secrets> {
   const { secrets } = await chrome.storage.local.get('secrets')
   let raw: Record<string, unknown> = {}
   if (typeof secrets === 'string') {
-    try { raw = JSON.parse(await decrypt(secrets)) } catch { raw = {} }
+    try { raw = JSON.parse(await decrypt(secrets)) } catch (e) { throw new SecretsUnreadableError(e) }
   }
   const accounts: Secrets['accounts'] = {}
   if (raw.accounts && typeof raw.accounts === 'object') {
@@ -116,9 +126,22 @@ export async function loadSecrets(): Promise<Secrets> {
 
 let secretsQueue: Promise<unknown> = Promise.resolve()
 
-export function updateSecrets(fn: (s: Secrets) => Secrets): Promise<Secrets> {
+const emptySecrets = (): Secrets => ({ accounts: {}, apiKeys: emptyApiKeys(), vpnProfiles: [], mullvad: null })
+
+/**
+ * Serialized read-modify-write. Unreadable stored secrets are never overwritten by an edit (that would destroy them
+ * for good after a passing failure), except with [replaceUnreadable] (a backup import or an explicit reset).
+ */
+export function updateSecrets(fn: (s: Secrets) => Secrets, replaceUnreadable = false): Promise<Secrets> {
   const run = secretsQueue.then(async () => {
-    const next = fn(await loadSecrets())
+    let cur: Secrets
+    try {
+      cur = await loadSecrets()
+    } catch (e) {
+      if (!replaceUnreadable || !(e instanceof SecretsUnreadableError)) throw e
+      cur = emptySecrets()
+    }
+    const next = fn(cur)
     // Bump a plain counter too: storage.onChanged then tells listeners *that* secrets changed without exposing them.
     await chrome.storage.local.set({ secrets: await encrypt(JSON.stringify(next)), secretsRev: Date.now() })
     return next

@@ -63,16 +63,20 @@ class SocketLink(private val socket: Socket) : PushLink {
             val i = hp.lastIndexOf(':')
             if (i <= 0) return@mapNotNull null
             val port = hp.substring(i + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return@mapNotNull null
-            val host = hp.substring(0, i).trim('[', ']')
-            // Only literal addresses: a QR code must not make us look names up.
-            if (!host.all { it.isDigit() || it == '.' || it == ':' || it in 'a'..'f' || it in 'A'..'F' }) return@mapNotNull null
-            runCatching { InetSocketAddress(InetAddress.getByName(host), port) }.getOrNull()
+            // Only literal addresses, parsed without DNS: a QR code must not make us look names up.
+            val addr = dev.resproxy.net.IpLiteral.address(hp.substring(0, i)) ?: return@mapNotNull null
+            InetSocketAddress(addr, port)
         }
     }
 }
 
 /** Accepts LAN connections for the [PushReceiver] while the window is open. */
-class PushLanListener(private val scope: CoroutineScope, private val receiver: PushReceiver) {
+class PushLanListener(
+    private val scope: CoroutineScope,
+    private val receiver: PushReceiver,
+    /** Whether a connection that arrived on this local address may go on: Wi-Fi / Ethernet only (A8). */
+    private val allowLocal: (InetAddress) -> Boolean = { true },
+) {
     private var server: ServerSocket? = null
     private var job: Job? = null
 
@@ -86,6 +90,12 @@ class PushLanListener(private val scope: CoroutineScope, private val receiver: P
         job = scope.launch(Dispatchers.IO) {
             while (true) {
                 val c = runCatching { s.accept() }.getOrNull() ?: break
+                val local = c.localAddress
+                if (local == null || !allowLocal(local)) {
+                    DiagLog.log("push: refused a connection that didn't arrive over Wi-Fi / Ethernet")
+                    runCatching { c.close() }
+                    continue
+                }
                 receiver.accept(SocketLink(c))
             }
         }
@@ -226,6 +236,22 @@ class PushNsd(private val context: Context) {
     }
 
     /** This device's IPv4 addresses on Wi-Fi / Ethernet (not the VPN's), for the QR code. */
+    /** Whether [a] is one of this device's Wi-Fi / Ethernet addresses (IPv4 or IPv6; not the VPN, not cellular). */
+    fun isLanAddress(a: InetAddress): Boolean = runCatching {
+        val want = a.address.let { b ->
+            // An IPv4 connection on a dual-stack socket may show as ::ffff:a.b.c.d.
+            if (b.size == 16 && (0..9).all { b[it].toInt() == 0 } && b[10].toInt() == -1 && b[11].toInt() == -1) b.copyOfRange(12, 16) else b
+        }
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        @Suppress("DEPRECATION")
+        cm.allNetworks.any { n ->
+            val caps = cm.getNetworkCapabilities(n) ?: return@any false
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) &&
+                cm.getLinkProperties(n)?.linkAddresses.orEmpty().any { it.address.address.contentEquals(want) }
+        }
+    }.getOrDefault(false)
+
     fun localAddresses(): List<String> = runCatching {
         val cm = context.getSystemService(ConnectivityManager::class.java)
         @Suppress("DEPRECATION")

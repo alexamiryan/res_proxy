@@ -32,6 +32,7 @@ import dev.resproxy.data.chain
 import dev.resproxy.data.dnsAddresses
 import dev.resproxy.data.rulePlan
 import dev.resproxy.data.Profile
+import dev.resproxy.data.Provider
 import dev.resproxy.data.ProxyType
 import dev.resproxy.data.StaticProxy
 import dev.resproxy.provider.Providers
@@ -40,6 +41,7 @@ import dev.resproxy.data.TunnelMode
 import dev.resproxy.data.Verdict
 import dev.resproxy.data.VpnExit
 import dev.resproxy.net.LocalHttpProxy
+import dev.resproxy.net.LocalLogin
 import dev.resproxy.net.LocalSocksServer
 import dev.resproxy.net.ProxyAuthException
 import dev.resproxy.net.ProxyProbe
@@ -402,7 +404,8 @@ class ProxyVpnService : VpnService() {
                 // Endpoint only: the hourly balance refresh updates names and expiry dates.
                 s.selectedProxy(acc)?.let { listOf(it.id, it.host, it.httpPort, it.socksPort, it.username, it.password) },
             ).toString(),
-            check = s.chain.warnOnly.toString(),
+            // Block / Warn only, and what decides a verdict: a change re-checks the current IP (J4).
+            check = listOf(s.chain.warnOnly, s.recheckOnConnect, s.rotateThreshold).toString(),
         )
     }
 
@@ -446,7 +449,8 @@ class ProxyVpnService : VpnService() {
                     now.check != built.check -> {
                         // Block / Warn only changed: the current IP's verdict decides again.
                         builtWith = now
-                        log("bad-IP action changed, re-checking")
+                        warnOnly = s.chain.warnOnly
+                        log("IP check settings changed, re-checking")
                         launchCheck(force = false)
                     }
                 }
@@ -544,6 +548,7 @@ class ProxyVpnService : VpnService() {
             }
             profile = p
             builtWith = keys()
+            rules.prime(s)
             TunnelState.update {
                 TunnelStatus(phase = Phase.CONNECTING, profileId = p.id, profileName = displayName(p, s.location.label), sessionId = p.sessionId)
             }
@@ -561,6 +566,11 @@ class ProxyVpnService : VpnService() {
                     runCatching { first?.close() }
                 }
                 builtWith = keys()
+            } else {
+                // Proxy only: the system proxy (no upstream yet: it refuses) and the TUN before any upstream I/O, as in
+                // full mode. Built after the upstream, a failed first connect left apps direct with no TUN at all (A3).
+                systemProxy = LocalHttpProxy(null, gate, container.tailnet::route, tailnetUp, tailnetDown, rules::route).also { it.start() }
+                tun = buildTun(p, false) ?: return fail("VPN permission not granted")
             }
             workers = listOf(scope.launch { statsLoop(if (p.proxy) p.id else "") }, scope.launch { healthLoop() })
             registerNetworkCallback()
@@ -568,7 +578,6 @@ class ProxyVpnService : VpnService() {
             try {
                 startChain()
                 startUpstream(p)
-                if (!full) tun = buildTun(p, false) ?: run { stopKeepingTun(); return fail("VPN permission not granted") }
                 if (full) startHev()
             } catch (e: IllegalArgumentException) {
                 stopKeepingTun()
@@ -596,7 +605,7 @@ class ProxyVpnService : VpnService() {
         tun = buildTailnetTun() ?: return fail("VPN permission not granted")
         socksBridge = LocalSocksServer(
             null, relayHealth, gate = null, tailnet = container.tailnet::route, tailnetUp = tailnetUp, tailnetDown = tailnetDown,
-            localDns = tailnetDns::answer,
+            localDns = tailnetDns::answer, login = LocalLogin(),
         ).also { it.start() }
         startHev()
         workers = listOf(scope.launch { tailnetOnlyLoop() })
@@ -787,6 +796,8 @@ class ProxyVpnService : VpnService() {
     private suspend fun reloadChain(): Boolean {
         ChainEngine.stop()
         chainConfig = null
+        // The new chain decides (a chain without a VPN hop never set it back, J3).
+        chainBroken = false
         val s = container.settings.current()
         val c = s.chain
         chainDns = s.dnsAddresses(c)
@@ -878,7 +889,10 @@ class ProxyVpnService : VpnService() {
     private suspend fun rotateMobile(st: StaticProxy): Boolean {
         blockTraffic()
         TunnelState.update { it.copy(phase = Phase.ROTATING, exitIp = null, report = null, message = "Asking the modem for a new IP…") }
-        val result = runCatching { withContext(Dispatchers.IO) { Providers.rotate(st.rotateUrl, container.accounts.get(container.settings.current().provider)?.apiToken2.orEmpty()) } }
+        // The IPRoyal API token goes only with a proxy of the IPRoyal account (and only to IPRoyal's API, see rotate()).
+        val provider = container.settings.current().provider
+        val token = if (provider == Provider.IPROYAL) container.accounts.get(provider)?.apiToken2.orEmpty() else ""
+        val result = runCatching { withContext(Dispatchers.IO) { Providers.rotate(st.rotateUrl, token) } }
         result.onSuccess { log("mobile IP change requested: ${it.ifEmpty { "ok" }}") }
         result.onFailure { log("mobile IP change failed: ${it.message}") }
         // The modem reconnects to the carrier: give it time before checking the new IP.
@@ -926,21 +940,18 @@ class ProxyVpnService : VpnService() {
     private fun restartUpstream(p: Profile, restartEngine: Boolean = false): Boolean {
         if (restartEngine) stopHev()
         httpProxy?.stop(); httpProxy = null
-        systemProxy?.stop(); systemProxy = null
-        // Refuse new app connections until the new upstream is up (never via an old, possibly unchained one).
+        // Refuse new app connections until the new upstream is up (never via an old, possibly unchained one). Both
+        // relays keep their ports: the TUN (and proxy-only's system proxy setting) stays as it is.
+        systemProxy?.let { it.upstream = null; it.closeConnections() }
         socksBridge?.let { it.upstream = null; it.closeConnections() }
         if (p.tunnelMode != TunnelMode.FULL) { socksBridge?.stop(); socksBridge = null }
+        if (p.tunnelMode == TunnelMode.FULL) { systemProxy?.stop(); systemProxy = null }
         upstream = null
         return try {
             startChain()
             startUpstream(p)
             if (p.tunnelMode == TunnelMode.FULL && !hevRunning) startHev()
-            if (p.tunnelMode == TunnelMode.PROXY_ONLY) {
-                // The system proxy port is fixed at establish() time; rebuild the TUN to point at the new one.
-                val old = tun
-                tun = buildTun(p, bypassLan = false)
-                old?.close()
-            }
+            if (p.tunnelMode == TunnelMode.PROXY_ONLY && systemProxy == null) error("Proxy-only relay missing")
             true
         } catch (e: Exception) {
             log("upstream restart failed", e)
@@ -1071,7 +1082,7 @@ class ProxyVpnService : VpnService() {
         // UDP can't go through the engine: only straight to a SOCKS5 proxy that is the whole chain.
         val up = Upstream(ChainEngine.endpoint, udpEndpoint = if (vpn == null && exit.isEmpty()) direct else null)
         upstream = up
-        httpProxy = LocalHttpProxy(up).also { it.start() }
+        httpProxy = LocalHttpProxy(up, token = LocalLogin.randomToken(16)).also { it.start() }
         // hev always goes through our relay: fresh DNS per connection and visibility into whether app traffic works.
         if (p.tunnelMode == TunnelMode.FULL) {
             val bridge = socksBridge
@@ -1079,10 +1090,12 @@ class ProxyVpnService : VpnService() {
             else socksBridge = LocalSocksServer(
                 up, relayHealth, gate, lanDirect = { bypassLan },
                 tailnet = container.tailnet::route, tailnetUp = tailnetUp, tailnetDown = tailnetDown,
-                rules = rules::route,
+                rules = rules::route, login = LocalLogin(),
             ).also { it.start() }
         } else {
-            systemProxy = LocalHttpProxy(up, gate, container.tailnet::route, tailnetUp, tailnetDown, rules::route).also { it.start() }
+            val sp = systemProxy
+            if (sp != null) sp.upstream = up
+            else systemProxy = LocalHttpProxy(up, gate, container.tailnet::route, tailnetUp, tailnetDown, rules::route).also { it.start() }
         }
         // Chains that share this chain's VPN tunnel lost it: the rules rebuild them (and apply any change).
         scope.launch { runCatching { rules.apply(activeRebuilt = true) }.onFailure { log("rules", it) } }
@@ -1091,7 +1104,7 @@ class ProxyVpnService : VpnService() {
     private fun startHev() {
         val fd = tun ?: return
         val bridge = socksBridge ?: error("Relay not started")
-        configFile.writeText(HevConfig.build("127.0.0.1", bridge.port, null, null))
+        configFile.writeText(HevConfig.build("127.0.0.1", bridge.port, bridge.login?.user, bridge.login?.pass))
         if (!TunnelNative.TProxyStartService(configFile.absolutePath, fd.fd)) error("Tunnel engine failed to start")
         hevRunning = true
     }
@@ -1133,8 +1146,15 @@ class ProxyVpnService : VpnService() {
 
     private fun lockdown() = Build.VERSION.SDK_INT >= 29 && isLockdownEnabled
 
+    /**
+     * Bumped by every [blockTraffic]: a check that started before (another session, a rebuild) mustn't open the gate
+     * for the new, unchecked exit when its answer comes in (A7).
+     */
+    @Volatile private var gateGen = 0L
+
     /** Closes the gate and drops apps' open connections: the exit IP is new or not (yet) known to be clean. */
     private fun blockTraffic() {
+        gateGen++
         gate.close()
         cleanIp = null
         waitingForUser = false
@@ -1143,11 +1163,17 @@ class ProxyVpnService : VpnService() {
         TunnelState.update { it.copy(trafficBlocked = true, ipWarning = null) }
     }
 
-    private fun allowTraffic(ip: String?) {
+    /** Opens the gate for [ip]; false (nothing done) when [gen] is from before the last [blockTraffic]. */
+    private fun allowTraffic(ip: String?, gen: Long = gateGen): Boolean {
+        if (gen != gateGen) {
+            log("check result for ${ip ?: "the old exit"} is stale (the exit changed meanwhile): traffic stays blocked")
+            return false
+        }
         cleanIp = ip
         waitingForUser = false
         gate.open()
         TunnelState.update { it.copy(trafficBlocked = false) }
+        return true
     }
 
     private fun applySplit(b: Builder, p: Profile) {
@@ -1231,6 +1257,9 @@ class ProxyVpnService : VpnService() {
                 container.verifyMullvadDevice()
             }
             chainBroken = false
+            // The rebuilt chain's exit isn't checked yet (another VPN server, a new proxy connection): the gate closes
+            // until the check that follows passes (A7; it opens at once for a chain without a proxy).
+            blockTraffic()
             if (!reloadChain()) return
             builtWith = keys()
             val wasDown = TunnelState.status.value.phase == Phase.PROXY_DOWN
@@ -1502,6 +1531,8 @@ class ProxyVpnService : VpnService() {
             while (isActive) {
                 val up = upstream ?: return@launch
                 val port = httpProxy?.port ?: return@launch
+                // A blockTraffic() by anyone else after this point makes this round's result stale (A7).
+                var gen = gateGen
                 TunnelState.update { it.copy(checking = true, rotationAttempt = attempt) }
                 val latency = try {
                     ProxyProbe.run(up)
@@ -1516,22 +1547,23 @@ class ProxyVpnService : VpnService() {
                 val s = container.settings.current()
                 if (!s.recheckOnConnect && !force) {
                     // Checks are turned off: nothing to wait for.
-                    allowTraffic(null)
+                    if (!allowTraffic(null, gen)) return@launch
                     log("IP checks are off: traffic allowed")
                     TunnelState.update { it.copy(checking = false) }
                     return@launch
                 }
                 // Without a proxy nothing here can change the exit IP: traffic doesn't wait for the check, which only
                 // warns (the chain works: the probe went through it).
-                val noProxy = s.chain.hop(HopKind.PROXY) == null
+                // What was built decides, not the live settings (a Re-check within the settings debounce, J4).
+                val noProxy = profile?.proxy == false
                 if (noProxy && !gate.isOpen) {
-                    allowTraffic(null)
-                    log("no proxy in the chain: traffic allowed, checking the IP in the background")
+                    if (allowTraffic(null, gen)) log("no proxy in the chain: traffic allowed, checking the IP in the background")
                 }
                 val report = try {
                     val exit = container.reputation.exitIp(port)
                     // New IP, or it changed under us (provider ended the session).
                     if (exit.ip != cleanIp && !noProxy) blockTraffic()
+                    gen = gateGen
                     TunnelState.update { it.copy(exitIp = exit.ip) }
                     container.reputation.check(exit.ip, force, fallbackProxyPort = port)
                 } catch (e: Exception) {
@@ -1546,10 +1578,10 @@ class ProxyVpnService : VpnService() {
                     return@launch
                 }
                 TunnelState.update { it.copy(report = report, checking = false) }
-                val warn = container.settings.current().chain.warnOnly
+                val warn = warnOnly
                 if (warn && (report.verdict == Verdict.UNKNOWN || report.verdict.severity >= s.rotateThreshold.severity)) {
                     // Warn only (or nothing here can change this exit's IP): traffic goes, with a warning.
-                    allowTraffic(report.ip)
+                    if (!allowTraffic(report.ip, gen)) return@launch
                     val w = if (report.verdict == Verdict.UNKNOWN) "No reputation source answered" else "IP is ${verdictWord(report.verdict)}"
                     log("exit IP ${report.ip}: $w, warn only: traffic allowed")
                     TunnelState.update { it.copy(message = null, ipWarning = w) }
@@ -1562,7 +1594,7 @@ class ProxyVpnService : VpnService() {
 
                 val p = profile ?: return@launch
                 if (report.verdict.severity < s.rotateThreshold.severity) {
-                    allowTraffic(report.ip)
+                    if (!allowTraffic(report.ip, gen)) return@launch
                     log("exit IP ${report.ip} is ${verdictWord(report.verdict)}: traffic allowed")
                     TunnelState.update { it.copy(message = null, ipWarning = null) }
                     if (attempt > 0) notifyRotation("Found ${verdictWord(report.verdict)} IP ${report.ip} after $attempt rotation(s)")
@@ -1639,7 +1671,7 @@ class ProxyVpnService : VpnService() {
                 .setSilent(true)
                 .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
                 .addAction(0, "Resume", servicePending(ACTION_UNPAUSE, 5))
-                .addAction(0, "Disconnect", servicePending(ACTION_DISCONNECT, 2))
+                .addAction(unlockedAction("Disconnect", servicePending(ACTION_DISCONNECT, 2)))
                 .build()
         }
         if (s.light) {
@@ -1652,7 +1684,7 @@ class ProxyVpnService : VpnService() {
                 .setOnlyAlertOnce(true)
                 .setSilent(true)
                 .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
-                .addAction(0, "Disconnect", servicePending(ACTION_DISCONNECT, 2))
+                .addAction(unlockedAction("Disconnect", servicePending(ACTION_DISCONNECT, 2)))
                 .build()
         }
         if (s.phase == Phase.TAILNET_ONLY) {
@@ -1665,7 +1697,7 @@ class ProxyVpnService : VpnService() {
                 .setSilent(true)
                 .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
                 .addAction(0, "Connect proxy", servicePending(ACTION_CONNECT, 3))
-                .addAction(0, "Turn off tailnet", servicePending(ACTION_TAILNET_OFF, 4))
+                .addAction(unlockedAction("Turn off tailnet", servicePending(ACTION_TAILNET_OFF, 4)))
                 .build()
         }
         val title = when (s.phase) {
@@ -1695,12 +1727,16 @@ class ProxyVpnService : VpnService() {
                     addAction(0, "New IP…", PendingIntent.getActivity(this@ProxyVpnService, 3,
                         Intent(this@ProxyVpnService, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
                 } else {
-                    addAction(0, "New IP", servicePending(ACTION_ROTATE, 1))
+                    addAction(unlockedAction("New IP", servicePending(ACTION_ROTATE, 1)))
                 }
             }
-            .addAction(0, "Disconnect", servicePending(ACTION_DISCONNECT, 2))
+            .addAction(unlockedAction("Disconnect", servicePending(ACTION_DISCONNECT, 2)))
             .build()
     }
+
+    /** An action that needs the phone unlocked (J2: Disconnect from the lock screen turned the protection off). */
+    private fun unlockedAction(title: String, pi: PendingIntent) =
+        NotificationCompat.Action.Builder(0, title, pi).setAuthenticationRequired(true).build()
 
     private fun servicePending(action: String, code: Int) = PendingIntent.getService(
         this, code, Intent(this, ProxyVpnService::class.java).setAction(action), PendingIntent.FLAG_IMMUTABLE

@@ -177,16 +177,36 @@ public enum Presets {
             guard let m = re.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) else { return nil }
             return (0..<m.numberOfRanges).map { i in Range(m.range(at: i), in: t).map { String(t[$0]) } ?? "" }
         }
-        if let g = groups("^(socks5h?|socks|https?)://([^:@\\s]*):([^@\\s]*)@([^:\\s/]+):(\\d+)/?$", .caseInsensitive) {
-            return ProxyLine(host: g[4], port: Int(g[5]), username: g[2].removingPercentEncoding ?? g[2],
+        func unbracket(_ h: String) -> String { h.hasPrefix("[") && h.hasSuffix("]") ? String(h.dropFirst().dropLast()) : h }
+        // Host: a name or IPv4 (no colon), or a bracketed IPv6 literal. The password may contain "@" (the last one ends it).
+        let host = "(\\[[0-9A-Fa-f:.]+\\]|[^:@\\s/\\[\\]]+)"
+        if let g = groups("^(socks5h?|socks|https?)://([^:@\\s]*):(\\S*)@\(host):(\\d+)/?$", .caseInsensitive) {
+            // Percent-escapes are decoded where they are valid; a lone "%" stays as typed.
+            return ProxyLine(host: unbracket(g[4]), port: Int(g[5]), username: g[2].removingPercentEncoding ?? g[2],
                              password: g[3].removingPercentEncoding ?? g[3], protocol: g[1].lowercased().hasPrefix("socks") ? .SOCKS5 : .HTTP)
         }
-        if let g = groups("^([^:@\\s]+):([^@\\s]+)@([^:\\s]+):(\\d+)$") {
-            return ProxyLine(host: g[3], port: Int(g[4]), username: g[1], password: g[2], protocol: nil)
+        if let g = groups("^([^:@\\s]+):(\\S+)@\(host):(\\d+)$") {
+            return ProxyLine(host: unbracket(g[3]), port: Int(g[4]), username: g[1], password: g[2], protocol: nil)
+        }
+        // [v6]:port:user:pass
+        if let g = groups("^\\[([0-9A-Fa-f:.]+)\\]:(\\d+):([^:]*):(.*)$") {
+            return ProxyLine(host: g[1], port: Int(g[2]), username: g[3], password: g[4], protocol: nil)
         }
         let colon = t.components(separatedBy: ":")
-        if colon.count == 4, !colon[1].isEmpty, colon[1].allSatisfy(\.isNumber) {
-            return ProxyLine(host: colon[0], port: Int(colon[1]), username: colon[2], password: colon[3], protocol: nil)
+        func digits(_ x: String) -> Bool { !x.isEmpty && x.allSatisfy { $0.isASCII && $0.isNumber } }
+        /// An IPv4 address or a dotted name: what a host looks like (a username rarely does).
+        func hostLike(_ x: String) -> Bool {
+            Tailnet.IPv4(x) != nil || (x.contains(".") && x.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") })
+        }
+        if colon.count == 4, digits(colon[1]), digits(colon[3]), hostLike(colon[2]), !hostLike(colon[0]) {
+            // user:pass:host:port (the password happens to be all digits)
+            return ProxyLine(host: colon[2], port: Int(colon[3]), username: colon[0], password: colon[1], protocol: nil)
+        }
+        if colon.count >= 4, !colon[0].isEmpty, digits(colon[1]) {
+            return ProxyLine(host: colon[0], port: Int(colon[1]), username: colon[2], password: colon[3...].joined(separator: ":"), protocol: nil)
+        }
+        if colon.count == 4, digits(colon[3]), hostLike(colon[2]) {
+            return ProxyLine(host: colon[2], port: Int(colon[3]), username: colon[0], password: colon[1], protocol: nil)
         }
         return nil
     }

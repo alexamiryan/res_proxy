@@ -13,6 +13,6 @@
     "privacy", "notifications", "nativeMessaging", "browsingData"
   ],
   "host_permissions": ["<all_urls>"],
-  "web_accessible_resources": [{ "resources": ["blocked.html"], "matches": ["<all_urls>"] }],
+  "web_accessible_resources": [{ "resources": ["blocked.html"], "matches": ["<all_urls>"], "use_dynamic_url": true }],
   "incognito": "spanning"
 }

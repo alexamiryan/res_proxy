@@ -83,7 +83,7 @@ public enum BackupError: LocalizedError, Equatable {
         switch self {
         case .notABackup: return "Not a ResProxy backup"
         case .damaged: return "Damaged backup"
-        case .unsupported: return "Unsupported backup format"
+        case .unsupported: return "This backup uses settings this app doesn't support"
         case .wrongPassphrase: return "Wrong passphrase or damaged backup"
         }
     }
@@ -92,6 +92,8 @@ public enum BackupError: LocalizedError, Equatable {
 public enum Backup {
     public static let prefix = "resproxy-backup-v1:"
     static let iterations = 210_000
+    /// A crafted file could ask for billions of PBKDF2 rounds and hang the import: refused before deriving.
+    static let maxIterations = 1_000_000
 
     public static func looksLikeBackup(_ text: String) -> Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(prefix)
@@ -137,7 +139,7 @@ public enum Backup {
         guard t.hasPrefix(prefix) else { throw BackupError.notABackup }
         let body = String(t.dropFirst(prefix.count).filter { !$0.isWhitespace })
         guard let raw = Data(base64Encoded: body), let env = try? JSONDecoder().decode(Envelope.self, from: raw) else { throw BackupError.damaged }
-        guard env.kdf == "pbkdf2-sha256", let iter = env.iter, iter > 0, let s = env.salt, let i = env.iv, let d = env.data,
+        guard env.kdf == "pbkdf2-sha256", let iter = env.iter, iter >= 1, iter <= maxIterations, let s = env.salt, let i = env.iv, let d = env.data,
               let salt = Data(base64Encoded: s), let iv = Data(base64Encoded: i), let data = Data(base64Encoded: d), data.count >= 16
         else { throw BackupError.unsupported }
         let plain: Data

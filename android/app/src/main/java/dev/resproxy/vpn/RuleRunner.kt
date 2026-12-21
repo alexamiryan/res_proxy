@@ -79,6 +79,16 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
     }
 
     /**
+     * Puts the rules' matcher in force right away, before the relays accept anything after a connect (D3): BLOCK and
+     * DIRECT apply at once, a rule chain's sites are refused until [apply] has built it and its IP passed. Without
+     * this, sites of a Blocked / other-chain rule went through the active chain until the first [apply] finished.
+     */
+    fun prime(s: AppSettings) {
+        val r = s.rulePlan().rules
+        matcher = if (r.isEmpty()) null else RuleMatcher(r)
+    }
+
+    /**
      * Applies the rules after a settings change or a rebuild of the active chain ([activeRebuilt]: chains sharing its
      * VPN tunnel must be rebuilt, the old tunnel is gone).
      */
@@ -128,7 +138,7 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
                 ChainEngine.ruleChain(c.id, hops, s.dnsAddresses(c), c.id in next.sharesVpn)
                 if (g != gen) { runCatching { ChainEngine.ruleStop(c.id) }; return@withLock }
                 gates[c.id] = TrafficGate()
-                proxies[c.id] = LocalHttpProxy(Upstream(ChainEngine.ruleEndpoint(c.id))).also { it.start() }
+                proxies[c.id] = LocalHttpProxy(Upstream(ChainEngine.ruleEndpoint(c.id)), token = dev.resproxy.net.LocalLogin.randomToken(16)).also { it.start() }
                 st = st.copy(message = "Checking its IP…")
                 checks[c.id] = scope.launch { checkLoop(c) }
                 if (g != gen) { stopChain(c.id); return@withLock }

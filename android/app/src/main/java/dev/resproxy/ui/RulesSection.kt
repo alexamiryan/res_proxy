@@ -37,6 +37,7 @@ import dev.resproxy.data.AppSettings
 import dev.resproxy.data.Rule
 import dev.resproxy.data.chain
 import dev.resproxy.data.rulePlan
+import dev.resproxy.data.normalizeMatch
 import dev.resproxy.vpn.TunnelState
 
 fun AppSettings.ruleTargetLabel(t: String): String = when (t) {
@@ -111,7 +112,9 @@ private fun RuleEditor(s: AppSettings, r: Rule, onDismiss: () -> Unit, onDelete:
     var target by remember(r.id) { mutableStateOf(r.target) }
     val exists = s.rules.any { it.id == r.id }
     val targets = listOf(Rule.DIRECT, Rule.BLOCK) + s.chains.map { it.id }
-    val list = sites.split('\n', ',', ' ').map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+    val typed = sites.split('\n', ',', ' ').map { it.trim() }.filter { it.isNotEmpty() }
+    val list = typed.mapNotNull(::normalizeMatch).distinct()
+    val dropped = typed.filter { normalizeMatch(it) == null }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (exists) "Edit rule" else "New rule") },
@@ -119,7 +122,13 @@ private fun RuleEditor(s: AppSettings, r: Rule, onDismiss: () -> Unit, onDelete:
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name (optional)") }, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(sites, { sites = it }, label = { Text("Sites, one per line") }, minLines = 3,
-                    supportingText = { Text("example.com, 203.0.113.5 or 10.0.0.0/8") }, modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp))
+                    supportingText = {
+                        Text(
+                            if (dropped.isEmpty()) "example.com, 203.0.113.5 or 10.0.0.0/8"
+                            else "Not a site, IP or CIDR, won't be saved: " + dropped.take(3).joinToString(", "),
+                            color = if (dropped.isEmpty()) androidx.compose.ui.graphics.Color.Unspecified else MaterialTheme.colorScheme.error,
+                        )
+                    }, modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp))
                 Text("Send them", style = MaterialTheme.typography.labelMedium)
                 targets.forEach { t ->
                     PickRow(s.ruleTargetLabel(t), null, selected = t == target) { target = t }

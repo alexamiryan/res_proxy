@@ -166,13 +166,36 @@ final class ChainsTests: XCTestCase {
             let s = try JSONDecoder().decode(AppSettings.self, from: JSONSerialization.data(withJSONObject: c["settings"]!))
             let p = s.rulePlan()
             let want = c["plan"] as! [String: Any]
-            let rules = (want["rules"] as! [[String: Any]]).map { RulePlan.Entry(match: $0["match"] as! [String], target: $0["target"] as! String) }
+            // The plan carries normalized entries (normalizeMatch runs when the plan is made: "*.wild.example" → "wild.example").
+            let rules = (want["rules"] as! [[String: Any]]).map { RulePlan.Entry(match: Rule.normalized($0["match"] as! [String]), target: $0["target"] as! String) }
             XCTAssertEqual(p.rules, rules, name)
             XCTAssertEqual(p.chains.map(\.id), want["chains"] as! [String], name)
             XCTAssertEqual(Set(p.refused.keys), Set(want["refused"] as! [String]), name)
             XCTAssertEqual(p.sharesVpn, Set(want["sharesVpn"] as! [String]), name)
             XCTAssertEqual(p.exitNode, want["exitNode"] as? String, name)
         }
+    }
+
+    /// shared/test-vectors/rules.json → normalize: what the editor and the plan keep of a typed entry.
+    func testNormalizeMatchSharedVector() throws {
+        let root = try JSONSerialization.jsonObject(with: Data(contentsOf: VEC.appendingPathComponent("rules.json"))) as! [String: Any]
+        let cases = root["normalize"] as! [[String: Any]]
+        XCTAssertFalse(cases.isEmpty)
+        for c in cases {
+            XCTAssertEqual(Rule.normalizeMatch(c["in"] as! String), c["out"] as? String, c["in"] as! String)
+        }
+    }
+
+    /// A rule saved before the editor normalized (a URL with a path): the plan sends the host, drops what can't be
+    /// parsed, and skips a rule left with nothing (the relay never gets an entry it would refuse the table for).
+    func testRulePlanNormalizesStoredEntries() {
+        var s = AppSettings()
+        s.chains = [Chain(id: "a", name: "A", hops: [.proxy(.IPROYAL)])]
+        s.activeChain = "a"
+        s.rules = [Rule(id: "r1", match: ["example.com/login", "https://Bank.example/x", "999.1.1.1"], target: Rule.BLOCK),
+                   Rule(id: "r2", match: ["exa mple", "-"], target: Rule.DIRECT)]
+        s.reconcile(before: AppSettings())
+        XCTAssertEqual(s.rulePlan().rules, [RulePlan.Entry(match: ["example.com", "bank.example"], target: Rule.BLOCK)])
     }
 
     func testBadIpActionPerChain() throws {

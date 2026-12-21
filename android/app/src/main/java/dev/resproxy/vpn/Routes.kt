@@ -1,6 +1,5 @@
 package dev.resproxy.vpn
 
-import dev.resproxy.net.LanTargets
 import java.math.BigInteger
 import java.net.InetAddress
 
@@ -31,7 +30,7 @@ object Routes {
     fun subnets(cidrs: Collection<String>): List<Route> = cidrs.mapNotNull { c ->
         runCatching {
             val (a, p) = c.trim().split('/').let { if (it.size == 2) it[0] to it[1].toInt() else return@mapNotNull null }
-            val addr = InetAddress.getByName(a.also { require(LanTargets.isIpLiteral(it)) })
+            val addr = requireNotNull(dev.resproxy.net.IpLiteral.address(a))
             val bits = addr.address.size * 8
             require(p in 1..bits)
             val v = BigInteger(1, addr.address).and(BigInteger.ONE.shiftLeft(bits).subtract(BigInteger.ONE).shiftRight(p).not())

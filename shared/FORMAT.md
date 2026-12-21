@@ -190,7 +190,13 @@ Nothing is stored for it: it follows from the settings.
 ### Rules
 
 `Rule`: `{id, name, enabled: true, match: [string], target}`. `match` entries: a domain (subdomains included,
-lowercase, no scheme), an IP, or a CIDR. `target`: a `Chain.id`, `DIRECT` (the device's own connection, no chain) or
+lowercase, no scheme), an IP, or a CIDR. Every entry goes through `normalizeMatch` when it is typed and again when
+the plan is made (vector: `rules.json` → `normalize`): trim and lowercase; drop a `scheme://`; `[v6]:port` → `v6`;
+`ip/prefix` with a valid prefix length stays a CIDR; otherwise cut at the first `/`, `?` or `#`, drop `user@`, drop a
+`:port` (not from a bare IPv6 address), drop a leading `*.` / `.` and a trailing `.`. The result must be an IPv4 or
+IPv6 address, a CIDR, or a name of ASCII labels (`a-z 0-9 - _`, 1–63 characters, not starting or ending with `-`,
+not all-numeric unless it is an IPv4 address); anything else is dropped (the editor says so), never sent. The relay
+skips an entry it can't parse instead of refusing the whole table. `target`: a `Chain.id`, `DIRECT` (the device's own connection, no chain) or
 `BLOCK`. Rules apply to apps' internet traffic only (tailnet devices are routed first). A rule whose target chain is
 gone is skipped; a disabled rule or one with no `match` too. A rule naming the active chain ends the search there. Domains
 match the name an app asked for; IPs and CIDRs only connections made to an IP address (names are never resolved to
@@ -264,6 +270,10 @@ The same UTF-8 JSON on both transports, at most 1 MiB:
 
 - **Full** is applied as a backup import: it replaces everything and disconnects, then applies `TAILNET`. The receiver
   keeps its own `tailnet.hostname` and `tailnet.enabled`.
+- **Preview.** It names the transport and, for LAN / Bluetooth, the peer's address; the payload's `from` is shown as
+  the name the sender gave (not verified). It lists, as warnings, everything that can send traffic or logins
+  somewhere new: gateway overrides (`connection.gateways`), chains that replace the active chain or change its hops,
+  `DIRECT` rules, DNS server addresses and `dns`, and the tailnet coordination server.
 - **Partial** never disconnects. The settings are saved through the usual reconcile, so a changed active chain is
   rebuilt live.
 - A push never sets these: the provider, location and proxy selection; `activeChain` (except full); `wasConnected`;
@@ -311,20 +321,28 @@ The tailnet already encrypts and authenticates, so there is no extra crypto here
 5. Both compute the code: the first 4 bytes of SHA-256(`"resproxy-push-code"` ‖ Rpub ‖ Spub), read as a big-endian
    uint32, mod 1 000 000, zero-padded to 6 digits. R shows it, and the user types it on S. If it doesn't match, S
    sends `{"t":"cancel"}` and stops.
-6. S → `{"t":"data","iv":"<b64 12 bytes>","d":"<b64 ciphertext+tag>"}`.
+6. S → `{"t":"data","iv":"<b64 12 bytes>","d":"<b64 ciphertext+tag>"}`. Before sending it S shows the **confirm
+   code**: the first 4 bytes of SHA-256(`"resproxy-push-confirm"` ‖ Rpub ‖ Spub), read as a big-endian uint32,
+   mod 1 000 000, zero-padded to 6 digits.
    - Key: HKDF-SHA256 with ikm X25519(own private, peer public), salt Rpub ‖ Spub, info `"resproxy-push-v1"`, 32
      bytes.
    - Cipher: AES-256-GCM, 128-bit tag appended, AAD `"resproxy-push-v1"`.
    - Plaintext: the payload.
-7. R → `{"t":"ok"}` or `{"t":"error","m":"<why>"}`.
+7. R decrypts and checks the payload, then asks its user to type the confirm code shown on the sending device (3
+   tries, within the 3 minutes). Only then does it reply `{"t":"ok"}` and show the preview. A wrong code three times,
+   Cancel or the timeout → `{"t":"error","m":"<why>"}`, the payload is thrown away, and the session counts as a
+   failed guess. Why: the first code only protects the sender (a man in the middle gets one guess), but a rogue
+   sender on the same network computes it for its own session; the confirm code travels from the real sender's
+   screen to the receiver through the user, so a payload from any other device can't be applied.
 
 - **Rules.**
   - Keys are raw 32-byte X25519, and base64 is standard with padding.
   - Either side may send `{"t":"cancel"}` or `{"t":"error","m":…}` at any step and close the connection.
   - Each step times out after 15 s, except waiting for the data, which times out after 3 min.
   - R handles one session at a time.
-- **Vector.** `test-vectors/push-lan.json` holds fixed keys, IV and plaintext, with the expected commit, code, key and
-  data. Android and iOS check it.
+  - R accepts LAN connections only on its Wi-Fi / Ethernet addresses (not the tunnel, not cellular).
+- **Vector.** `test-vectors/push-lan.json` holds fixed keys, IV and plaintext, with the expected commit, code, confirm
+  code, key and data. Android and iOS check it.
 - **Discovery.** Bonjour needs multicast, which many Wi-Fi networks and phones in power saving drop. Android holds a
   Wi-Fi multicast lock while it advertises or browses, retries a resolve that failed, and tries every address a
   resolve gives (IPv4 first). iOS keeps push connections off its own tunnel (`prohibitedInterfaceTypes` other and
@@ -343,12 +361,18 @@ resproxy://push?v=1&n=<name>&p=android|ios&k=<Rqr>&s=<secret>&a=<host:port>,<hos
   window and live only in memory (a restarted app shows a new code).
 - `n`: the device name, percent-encoded (UTF-8). `p`: its platform.
 - `a`: the receiver's LAN listener as IPv4 `host:port` (Wi-Fi / Ethernet addresses, not the tunnel's), comma-separated;
-  may be empty.
+  may be empty. A sender keeps only private or link-local IPv4 addresses (10/8, 172.16/12, 192.168/16, 169.254/16) with
+  a port 1–65535 and drops every other entry (public, CGNAT, loopback, IPv6, names). Vector: `filteredLink`.
 - `b=1`: the receiver also advertises over Bluetooth; the sender finds it by the id `i` = the first 4 bytes of
   SHA-256(Rqr) as lowercase hex.
 - Unknown parameters are ignored; a link without `k` or `s` is not a pairing link.
 - Android has no QR scanner: the camera app opens the link, which opens the app's Push page. iOS scans in the app
   (Push page → Scan QR code, or Import) and opens the link too.
+- **A link from outside the app** (a link opened from a browser, a chat or the camera app; on iOS anything but its own
+  scanner) could come from anyone, so the Push page starts with no part ticked (never "Everything") and Send first
+  asks: "Send <parts> to <name> at <addresses / Bluetooth>? Only if you scanned this code on your own device's
+  screen." The pending link is forgotten after one send (whatever the result) or when the page is left.
+- **Replay.** R remembers every Spub it accepted in the window and answers `error` to a `qr` frame that repeats one.
 
 The sender tries the addresses (3 s each), then Bluetooth, and runs this instead of steps 2–7 above:
 
@@ -436,7 +460,9 @@ value recovers).
 ## Reputation verdict
 
 Sources: ipapi.is, proxycheck.io, ip-api.com, four DNSBLs (Spamhaus ZEN, SpamCop, Barracuda, UCEPROTECT L1) without
-keys; AbuseIPDB, IPQualityScore, Scamalytics with keys. Verdict = worst reason, UNKNOWN if no source answered:
+keys; AbuseIPDB, IPQualityScore, Scamalytics with keys. Verdict = worst reason; CLEAN needs at least one **risk
+source** (ipapi.is, proxycheck.io, AbuseIPDB, IPQualityScore, Scamalytics) to have answered, otherwise UNKNOWN
+(ip-api.com and the DNSBLs alone can make an IP worse, never clean). Vector: `test-vectors/reputation.json`.
 
 - BAD: Tor exit; listed on a DNSBL; flagged abuser (ipapi.is); recent abuse (IPQS); AbuseIPDB ≥ 50; IPQS ≥ 85;
   Scamalytics high / very high.
@@ -447,6 +473,11 @@ keys; AbuseIPDB, IPQualityScore, Scamalytics with keys. Verdict = worst reason, 
   dashboard): `scamalyticsHost` holds it (a pasted URL is reduced to its host). Only `*.scamalytics.com` is used;
   empty or anything else means `api12.scamalytics.com`. Request: `https://<host>/v3/<user>/?key=<key>&ip=<ip>`.
 - Spamhaus answers 127.0.0.10/11 (PBL) are not a listing; 127.255.255.x means the query was refused (source failed).
+- DNSBL lookups: no answer can mean "not listed" or "the resolver failed", so each DNSBL is also asked for its test
+  entry 127.0.0.2 (`2.0.0.127.<zone>`), which every DNSBL lists. The test entry not answered with an address in
+  127.0.0.0/8 (or only refused) → the source failed. Otherwise: an answer in 127.0.0.0/8 that is neither refused nor
+  PBL → listed; no answer → not listed; any answer outside 127.0.0.0/8 or refused → failed.
+- The IP-echo answer must be one IPv4 or IPv6 address (whitespace trimmed); anything else fails the check.
 
 ## WireGuard configs
 

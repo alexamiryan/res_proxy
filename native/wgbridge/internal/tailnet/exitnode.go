@@ -121,13 +121,59 @@ func (n *Node) ExitReady(ctx context.Context) bool {
 // exitRouted: tsnet hands ip to a peer through its netstack, i.e. the exit node's /0 is in its peer route table. Not
 // UserDialPlan: where the dialer keeps its own route table (desktop builds; iOS and Android only with a control knob)
 // an exit node that is selected but not known yet blackholes 0.0.0.0/0 into the tailnet and looks ready.
+//
+// tsnet would also hand ip to a peer whose subnet route covers it (an approved public route such as 0.0.0.0/1 or
+// 1.1.1.1/32), which says nothing about the exit node: ip must also be routed by the exit node itself
+// (exitPeerRoutes).
 func (n *Node) exitRouted(ip netip.Addr) bool {
+	if !n.exitPeerRoutes(ip) {
+		return false
+	}
 	sys := n.srv.Sys()
 	if sys == nil {
 		return false
 	}
 	d, ok := sys.Dialer.GetOK()
 	return ok && d != nil && d.UseNetstackForIP != nil && d.UseNetstackForIP(ip)
+}
+
+// peerRoute is one peer's AllowedIPs as of the last refresh.
+type peerRoute struct {
+	id      string // StableNodeID
+	allowed []netip.Prefix
+}
+
+// exitPeerRoutes: by the last known netmap, traffic to ip goes to the exit node in use: the exit node has a default
+// route for ip's family and no other peer has a more specific route covering ip (tailscale picks the longest prefix).
+// Other peers' subnet routes count unless RouteAll is known to be off.
+func (n *Node) exitPeerRoutes(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.exitID == "" {
+		return false
+	}
+	exitHas := false
+	for _, pr := range n.peerRoutes {
+		for _, p := range pr.allowed {
+			if !p.Contains(ip) {
+				continue
+			}
+			switch {
+			case pr.id == n.exitID:
+				if p.Bits() == 0 {
+					exitHas = true
+				}
+			case p.Bits() == 0:
+				// Another exit node's default route: not used while ours is set.
+			case n.routeAllOff && !InTailnetRange(p.Addr()):
+				// Subnet routes aren't used.
+			default:
+				return false
+			}
+		}
+	}
+	return exitHas
 }
 
 var errNoExit = errors.New("no exit node is set")

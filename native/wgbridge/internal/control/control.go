@@ -40,6 +40,7 @@ type Operation struct {
 	CreatedAt      int64           `json:"createdAt"`
 	Owner          string          `json:"-"`
 }
+
 // Place is one entry of the provider's location catalog: a country, a state or a city, with the code the location command takes.
 type Place struct {
 	Code   string  `json:"code"`
@@ -84,14 +85,32 @@ func (b *Bridge) role(cert *x509.Certificate) (string, error) {
 		return "", err
 	}
 	sum := sha256.Sum256(cert.Raw)
-	pin := hex.EncodeToString(sum[:])
-	for _, c := range p.Clients {
-		if c.SHA256 == pin && (c.Role == "read" || c.Role == "control") {
-			return c.Role, nil
-		}
+	if r := p.roleOf(hex.EncodeToString(sum[:])); r != "" {
+		return r, nil
 	}
 	return "", errors.New("unpaired client")
 }
+
+// roleOf is a pin's role ("" = not paired). The one rule for TLS, every request and queued dispatch: the first entry
+// with the pin decides, and an entry with an unknown role pairs nothing (a later entry can't widen it).
+func (p Policy) roleOf(pin string) string {
+	for _, c := range p.Clients {
+		if c.SHA256 == pin {
+			if c.Role == "read" || c.Role == "control" {
+				return c.Role
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// Receipts kept per client and in all: one client can't fill the table and lock the others out.
+const (
+	maxOpsPerClient = 64
+	maxOps          = 1024
+)
+
 func (b *Bridge) TLS(cert tls.Certificate) *tls.Config {
 	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAnyClientCert,
 		VerifyConnection: func(s tls.ConnectionState) error {
@@ -222,7 +241,13 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(w, 202, op)
 		return
 	}
-	if len(b.operations) >= 256 || len(b.queue) >= 16 {
+	mine := 0
+	for _, op := range b.operations {
+		if op.Owner == owner {
+			mine++
+		}
+	}
+	if mine >= maxOpsPerClient || len(b.operations) >= maxOps || len(b.queue) >= 16 {
 		fail(w, 429, "busy")
 		return
 	}
@@ -253,6 +278,7 @@ func (b *Bridge) Update(snapshot string, id, result string) {
 		}
 	}
 }
+
 // locationsAnswer encodes a location answer under the lock: the countries alone, or one country with its states and cities, so no
 // answer carries the whole catalog.
 func (b *Bridge) locationsAnswer(path string) (int, []byte) {
@@ -320,14 +346,7 @@ func (b *Bridge) Next() string {
 		// Recheck pairing at execution, including removal or downgrade of a queued caller.
 		raw, err := os.ReadFile(b.policyPath)
 		var p Policy
-		authorized := false
-		if err == nil && json.Unmarshal(raw, &p) == nil {
-			for _, c := range p.Clients {
-				if c.SHA256 == op.Owner && c.Role == "control" {
-					authorized = true
-				}
-			}
-		}
+		authorized := err == nil && json.Unmarshal(raw, &p) == nil && p.roleOf(op.Owner) == "control"
 		if !authorized {
 			op.State = "failed"
 			op.Error = "revoked"

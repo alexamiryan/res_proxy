@@ -182,10 +182,12 @@ describe('reputation', () => {
   it('interprets DNSBL answers', () => {
     expect(dnsblName('1.2.3.4', 'zen.spamhaus.org')).toBe('4.3.2.1.zen.spamhaus.org')
     expect(dnsblName('::1', 'z')).toBeNull()
-    expect(interpretDnsbl('DNSBL_SPAMHAUS', ['127.0.0.10'])).toMatchObject({ listed: false })
-    expect(interpretDnsbl('DNSBL_SPAMHAUS', ['127.0.0.4'])).toMatchObject({ listed: true, note: 'Listed in XBL' })
-    expect(interpretDnsbl('DNSBL_SPAMHAUS', ['127.255.255.254'])).toMatchObject({ ok: false })
-    expect(interpretDnsbl('DNSBL_SPAMCOP', [])).toMatchObject({ listed: false })
+    const ctl = ['127.0.0.2']
+    expect(interpretDnsbl('DNSBL_SPAMHAUS', ['127.0.0.10'], ctl)).toMatchObject({ listed: false })
+    expect(interpretDnsbl('DNSBL_SPAMHAUS', ['127.0.0.4'], ctl)).toMatchObject({ listed: true, note: 'Listed in XBL' })
+    expect(interpretDnsbl('DNSBL_SPAMHAUS', ['127.255.255.254'], ctl)).toMatchObject({ ok: false })
+    expect(interpretDnsbl('DNSBL_SPAMCOP', [], ctl)).toMatchObject({ listed: false })
+    expect(interpretDnsbl('DNSBL_SPAMCOP', [], null)).toMatchObject({ ok: false })
   })
 
   it('parses IP echo bodies', () => {

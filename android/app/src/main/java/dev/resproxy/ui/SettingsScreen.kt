@@ -197,7 +197,7 @@ fun SettingsPageScreen(page: SettingsPage, onBack: () -> Unit, onPage: (Settings
                         update { it.copy(killSwitch = v) }
                     }
                     GroupDivider()
-                    SwitchRow("Reconnect automatically", "Restore the last connection when the app or phone restarts", s.autoConnect) { v ->
+                    SwitchRow("Reconnect automatically", "Connect again after the phone restarts or ResProxy is updated. A tunnel that stops by itself always comes back", s.autoConnect) { v ->
                         update { it.copy(autoConnect = v) }
                     }
                     GroupDivider()

@@ -46,7 +46,7 @@ struct RootView: View {
             .onOpenURL { url in
                 // A pairing QR code scanned with the camera app (shared/FORMAT.md → QR pairing): the Push page sends to it.
                 if url.scheme?.lowercased() == "resproxy" && url.host?.lowercased() == "push" {
-                    if let q = PushQrLink(link: url.absoluteString) { model.pushLink = q; model.showPushPage = true }
+                    if let q = PushQrLink(link: url.absoluteString) { model.pushLink = q; model.pushLinkExternal = true; model.showPushPage = true }
                     return
                 }
                 // resproxy://open (the widget) only opens the app.

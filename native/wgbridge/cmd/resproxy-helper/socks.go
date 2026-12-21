@@ -25,12 +25,15 @@ type gate struct {
 	mu   sync.Mutex
 	open bool
 	ch   chan struct{} // closed while the gate is open
+	// holds: a gate that starts closed (iOS). It closes again whenever the upstream stops or a new chain starts, so a
+	// new chain never carries apps' traffic before the tunnel checked its exit IP. The Chrome helper's stays open.
+	holds bool
 }
 
 const gateHold = 8 * time.Second
 
 func newGate(open bool) *gate {
-	g := &gate{ch: make(chan struct{})}
+	g := &gate{ch: make(chan struct{}), holds: !open}
 	if open {
 		g.open = true
 		close(g.ch)
@@ -85,6 +88,9 @@ type socksServer struct {
 // startSocks starts the SOCKS5 front on 127.0.0.1 (random port, username/password auth). If it already runs with
 // the same credentials it keeps its port (hev, configured with them, keeps running): only lanDirect is updated.
 func (s *state) startSocks(user, pass string, lanDirect bool) (int, error) {
+	if user == "" || pass == "" {
+		return 0, errors.New("the SOCKS front needs a username and a password")
+	}
 	s.mu.Lock()
 	old := s.socks
 	if old != nil && old.user == user && old.pass == pass {
@@ -161,36 +167,33 @@ func (s *state) serveSocks(ss *socksServer, c net.Conn) {
 	if _, err := io.ReadFull(br, methods); err != nil {
 		return
 	}
-	if ss.user != "" {
-		if !strings.Contains(string(methods), "\x02") {
-			c.Write([]byte{5, 0xff})
-			return
-		}
-		c.Write([]byte{5, 2})
-		var v [2]byte
-		if _, err := io.ReadFull(br, v[:]); err != nil {
-			return
-		}
-		u := make([]byte, v[1])
-		if _, err := io.ReadFull(br, u); err != nil {
-			return
-		}
-		var pl [1]byte
-		if _, err := io.ReadFull(br, pl[:]); err != nil {
-			return
-		}
-		p := make([]byte, pl[0])
-		if _, err := io.ReadFull(br, p); err != nil {
-			return
-		}
-		if subtle.ConstantTimeCompare(u, []byte(ss.user)) != 1 || subtle.ConstantTimeCompare(p, []byte(ss.pass)) != 1 {
-			c.Write([]byte{1, 1})
-			return
-		}
-		c.Write([]byte{1, 0})
-	} else {
-		c.Write([]byte{5, 0})
+	// Username / password only (always set: any app on the device can reach this port).
+	if !strings.Contains(string(methods), "\x02") {
+		c.Write([]byte{5, 0xff})
+		return
 	}
+	c.Write([]byte{5, 2})
+	var v [2]byte
+	if _, err := io.ReadFull(br, v[:]); err != nil {
+		return
+	}
+	u := make([]byte, v[1])
+	if _, err := io.ReadFull(br, u); err != nil {
+		return
+	}
+	var pl [1]byte
+	if _, err := io.ReadFull(br, pl[:]); err != nil {
+		return
+	}
+	p := make([]byte, pl[0])
+	if _, err := io.ReadFull(br, p); err != nil {
+		return
+	}
+	if subtle.ConstantTimeCompare(u, []byte(ss.user)) != 1 || subtle.ConstantTimeCompare(p, []byte(ss.pass)) != 1 {
+		c.Write([]byte{1, 1})
+		return
+	}
+	c.Write([]byte{1, 0})
 	var req [4]byte
 	if _, err := io.ReadFull(br, req[:]); err != nil {
 		return
@@ -219,6 +222,10 @@ func (s *state) serveSocks(ss *socksServer, c net.Conn) {
 			return
 		}
 		host = string(h)
+		if !validHost(host) {
+			socksReply(c, 4) // control characters would end up in an HTTP proxy's CONNECT line
+			return
+		}
 	default:
 		socksReply(c, 8)
 		return

@@ -16,15 +16,24 @@ struct IncomingPush: Identifiable {
     let from: String
     /// Tailnet: the sender is the user's own device (from the node, never the payload). LAN / Bluetooth: nil.
     let own: Bool?
+    /// LAN: the sender's address as the connection sees it; "" when unknown (Bluetooth, tailnet).
+    var peer = ""
 }
 
-/// The receiver's code dialog.
+/// The receiver's code dialog: first the code to type on the sender, then (`confirm`) the code the sender shows,
+/// typed here before anything is delivered (shared/FORMAT.md → LAN transport).
 struct LanCodePrompt: Identifiable, Equatable {
-    var id: String { code }
-    let code: String
-    let sender: String
+    /// Stays the same for the whole session, so the sheet updates in place from one stage to the next.
+    var id: String
+    var code: String
+    var sender: String
     /// "LAN" or "Bluetooth".
     var via = "LAN"
+    var peer = ""
+    var confirm = false
+    var triesLeft = 0
+    /// The last confirm code typed was wrong.
+    var wrong = false
 }
 
 /// A device to push to, from the LAN browser, Bluetooth or the tailnet.
@@ -66,14 +75,23 @@ extension AppModel {
     var deviceName: String { store.pushDeviceName(fallback: UIDevice.current.name) }
 
     func setUpPush() {
-        lanReceiver.onCode = { [weak self] code, sender, via in self?.lanCode = LanCodePrompt(code: code, sender: sender, via: via) }
-        lanReceiver.onPayload = { [weak self] data, sender, via in
+        lanReceiver.onCode = { [weak self] code, sender, via in
+            self?.lanCode = LanCodePrompt(id: UUID().uuidString, code: code, sender: sender, via: via)
+        }
+        lanReceiver.onConfirm = { [weak self] sender, via, peer, triesLeft, wrong in
+            guard let self else { return }
+            var c = self.lanCode ?? LanCodePrompt(id: UUID().uuidString, code: "", sender: sender, via: via)
+            c.sender = sender; c.via = via; c.peer = peer
+            c.confirm = true; c.triesLeft = triesLeft; c.wrong = wrong
+            self.lanCode = c
+        }
+        lanReceiver.onPayload = { [weak self] data, sender, via, peer in
             guard let self else { return }
             self.lanCode = nil
             do {
                 let p = try Push.decode(data)
                 let from = p.from.isEmpty ? (sender.isEmpty ? "A device nearby" : sender) : p.from
-                self.incomingPushes.append(IncomingPush(payload: p, via: via == "Bluetooth" ? .bluetooth : .lan, from: from, own: nil))
+                self.incomingPushes.append(IncomingPush(payload: p, via: via == "Bluetooth" ? .bluetooth : .lan, from: from, own: nil, peer: peer))
             } catch {
                 self.pushNote = "Received settings that can't be read: \(error.localizedDescription)"
             }
@@ -174,6 +192,11 @@ extension AppModel {
     func cancelLanSession() {
         lanReceiver.cancelSession()
         lanCode = nil
+    }
+
+    /// The confirm code the user typed from the sending device's screen.
+    func submitPushConfirm(_ code: String) {
+        lanReceiver.submitConfirm(code)
     }
 
     // MARK: receiving over the tailnet

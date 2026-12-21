@@ -24,7 +24,7 @@ object Resolver : Dns {
     private val doh = OkHttpClient.Builder()
         .dns(object : Dns {
             override fun lookup(hostname: String): List<InetAddress> =
-                if (isIpLiteral(hostname)) listOf(InetAddress.getByName(hostname)) else throw UnknownHostException(hostname)
+                IpLiteral.address(hostname)?.let { listOf(it) } ?: throw UnknownHostException(hostname)
         })
         .callTimeout(8, TimeUnit.SECONDS)
         .build()
@@ -39,7 +39,7 @@ object Resolver : Dns {
     fun resolve(host: String): InetAddress = resolveAll(host).first()
 
     fun resolveAll(host: String): List<InetAddress> {
-        if (isIpLiteral(host)) return listOf(InetAddress.getByName(host.trim('[', ']')))
+        IpLiteral.address(host)?.let { return listOf(it) }
         cache[host]?.let { (ts, addrs) -> if (System.currentTimeMillis() - ts < TTL_MS) return addrs }
         val system = runCatching { InetAddress.getAllByName(host).toList() }.getOrDefault(emptyList())
             .filterNot { it.isAnyLocalAddress || it.isLoopbackAddress }
@@ -68,8 +68,8 @@ object Resolver : Dns {
             .filter { (it["type"] as? JsonPrimitive)?.intOrNull == 1 }
             .mapNotNull { (it["data"] as? JsonPrimitive)?.contentOrNull }
             .filter { isIpv4Literal(it) && it != "0.0.0.0" }
-            .map { InetAddress.getByName(it) }
+            .mapNotNull { IpLiteral.address(it) }
     }
 
-    internal fun isIpLiteral(host: String) = isIpv4Literal(host) || host.contains(':')
+    internal fun isIpLiteral(host: String) = IpLiteral.isLiteral(host)
 }

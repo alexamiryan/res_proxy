@@ -2,6 +2,7 @@
 // Port of android/.../reputation/{Model,Parsers,Dnsbl,ReputationAggregator}.kt — keep the rules identical.
 
 import { type ApiKeys, type Verdict, SEVERITY } from './models'
+import { isIPv4, isIp } from './net'
 
 export type SourceId =
   | 'IPAPI_IS' | 'PROXYCHECK' | 'IP_API' | 'ABUSEIPDB' | 'IPQS' | 'SCAMALYTICS'
@@ -37,6 +38,9 @@ export interface SourceResult {
   connectionType?: string
   note?: string
 }
+
+/** Sources that can vouch for an IP (abuse / risk data); see shared/FORMAT.md → Reputation verdict. */
+export const RISK_SOURCES: SourceId[] = ['IPAPI_IS', 'PROXYCHECK', 'ABUSEIPDB', 'IPQS', 'SCAMALYTICS']
 
 export interface Reason { verdict: Verdict; text: string }
 
@@ -204,22 +208,34 @@ export function dnsblName(ip: string, zone: string): string | null {
   return o.length === 4 ? `${o.reverse().join('.')}.${zone}` : null
 }
 
-/** [answers]: A records for the reversed-octet name; empty = not listed (NXDOMAIN). */
-export function interpretDnsbl(source: SourceId, answers: string[]): SourceResult {
-  if (answers.length === 0) return { source, ok: true, listed: false }
-  // 127.255.255.x: Spamhaus refusing the query (e.g. via a public resolver) — not a listing.
-  if (answers.every((a) => a.startsWith('127.255.255.'))) return failed(source, 'Query refused by blacklist (resolver blocked)')
+/** The test entry 127.0.0.2, which every DNSBL lists: tells "not listed" from "the resolver failed". */
+export const dnsblControlName = (zone: string): string => `2.0.0.127.${zone}`
+
+const loop = (a: string) => isIPv4(a) && a.startsWith('127.')
+const refused = (a: string) => a.startsWith('127.255.255.')
+
+/**
+ * One DNSBL's answer (shared/FORMAT.md → Reputation verdict). [answers]: A records for the reversed-octet name, null
+ * (or empty) = no answer (NXDOMAIN or the lookup failed). [control]: the same for the test entry 127.0.0.2. Only a
+ * control answered inside 127.0.0.0/8 (not a refusal) shows the lookup works; then no answer = not listed.
+ */
+export function interpretDnsbl(source: SourceId, answers: string[] | null, control: string[] | null): SourceResult {
+  if (!control?.some((a) => loop(a) && !refused(a))) {
+    return failed(source, control?.some(refused) ? 'Query refused by blacklist (resolver blocked)' : 'Blacklist lookup failed (test entry not answered)')
+  }
+  if (!answers || answers.length === 0) return { source, ok: true, listed: false }
+  if (answers.some(refused)) return failed(source, 'Query refused by blacklist (resolver blocked)')
+  if (!answers.every(loop)) return failed(source, `Unexpected blacklist answer ${answers.join(', ')}`)
   if (source === 'DNSBL_SPAMHAUS') {
-    const codes = answers.map((a) => Number(a.split('.').pop())).filter(Number.isFinite)
-    const abuse = codes.filter((c) => c >= 2 && c <= 9)
-    const pbl = codes.some((c) => c === 10 || c === 11)
-    if (abuse.length === 0) {
-      return clean({ source, ok: true, listed: false, note: pbl ? 'In PBL (end-user/residential range) — expected for residential IPs' : undefined })
+    const codes = answers.map((a) => Number(a.split('.').pop()))
+    const listed = codes.filter((c) => c !== 10 && c !== 11)
+    if (listed.length === 0) {
+      return { source, ok: true, listed: false, note: 'In PBL (end-user/residential range) — expected for residential IPs' }
     }
-    const lists = [...new Set(abuse.map((c) => (c === 2 || c === 3 || c === 9 ? 'SBL' : 'XBL')))]
+    const lists = [...new Set(listed.map((c) => (c === 2 || c === 3 || c === 9 ? 'SBL' : c >= 4 && c <= 7 ? 'XBL' : `code ${c}`)))]
     return { source, ok: true, listed: true, note: `Listed in ${lists.join('/')}` }
   }
-  return { source, ok: true, listed: answers.some((a) => a.startsWith('127.')), note: answers.join(', ') }
+  return { source, ok: true, listed: true, note: answers.join(', ') }
 }
 
 // ---------- verdict ----------
@@ -266,8 +282,9 @@ export function aggregate(ip: string, results: SourceResult[], now = Date.now())
   const vpnCount = ok.filter((r) => r.vpn === true).length
   if (vpnCount >= 2) sus(`Flagged as VPN by ${vpnCount} sources`)
 
-  const verdict: Verdict = ok.length === 0 ? 'UNKNOWN'
-    : reasons.reduce<Verdict>((m, r) => (SEVERITY[r.verdict] > SEVERITY[m] ? r.verdict : m), 'CLEAN')
+  const worst = reasons.reduce<Verdict>((m, r) => (SEVERITY[r.verdict] > SEVERITY[m] ? r.verdict : m), 'CLEAN')
+  // ip-api.com and the DNSBLs can make an IP worse, never clean: CLEAN needs a risk source's answer.
+  const verdict: Verdict = ok.length === 0 || (worst === 'CLEAN' && !ok.some((r) => RISK_SOURCES.includes(r.source))) ? 'UNKNOWN' : worst
   const seen = new Set<string>()
   const distinct = reasons.filter((r) => { const k = r.verdict + r.text; return seen.has(k) ? false : (seen.add(k), true) })
   return {
@@ -347,15 +364,27 @@ export const IP_ECHO = ['https://api.ipify.org?format=json', 'https://ifconfig.m
 export const PROBE_URL = 'http://connectivitycheck.gstatic.com/generate_204'
 
 /**
+ * Hosts of the extension's own checks (probe, IP echo, reputation APIs, DNS-over-HTTPS for the DNSBLs), subdomains
+ * included. The PAC always sends them through the proxy, so split tunnelling can never make the check see the real IP.
+ */
+export const CHECK_HOSTS = [
+  'connectivitycheck.gstatic.com', 'api.ipify.org', 'ifconfig.me', 'icanhazip.com', 'api.ipapi.is', 'proxycheck.io', 'ip-api.com',
+  'api.abuseipdb.com', 'ipqualityscore.com', 'scamalytics.com', 'cloudflare-dns.com', 'dns.google',
+]
+
+/**
  * Probe answered by the proxy itself with a gateway error: it took our login but couldn't reach the target. With a
  * sticky session that means the exit node behind it went offline, and that session never recovers.
  */
 export const isDeadExitStatus = (status: number): boolean => status === 502 || status === 503 || status === 504
 export const REPORT_CACHE_MS = 3600_000
 
-/** Body of an IP echo service → the IP, or '' when it isn't one. */
+/** Body of an IP echo service → the IP (exactly one IPv4 / IPv6 address), or '' when it isn't one. */
 export function parseEcho(body: string): string {
   const t = body.trim()
-  const ip = t.startsWith('{') ? String((JSON.parse(t) as J).ip ?? '') : t
-  return /^[0-9a-f.:]+$/i.test(ip) ? ip : ''
+  let ip = t
+  if (t.startsWith('{')) {
+    try { ip = String((JSON.parse(t) as J).ip ?? '').trim() } catch { return '' }
+  }
+  return isIp(ip) ? ip : ''
 }

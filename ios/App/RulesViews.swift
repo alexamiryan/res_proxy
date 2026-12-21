@@ -38,6 +38,13 @@ struct RulesView: View {
                     }
                 }
             }
+            if let n = model.status.rulesSkipped, n > 0, model.isActive {
+                Section {
+                    Label("\(n) site entr\(n == 1 ? "y" : "ies") couldn't be used and \(n == 1 ? "is" : "are") skipped; the rest of the rules apply. Open the rules and save them again to clean them up.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote).foregroundStyle(Brand.pending)
+                }
+            }
             Section {
                 ForEach(s.rules) { r in
                     Button { editing = r } label: {
@@ -83,19 +90,14 @@ struct RuleEditor: View {
     @State private var loaded = false
 
     private var isNew: Bool { !model.settings.rules.contains { $0.id == rule.id } }
-    private var entries: [String] {
-        matchText.split(whereSeparator: { $0 == "\n" || $0 == "," || $0 == " " })
-            .map { Self.clean(String($0)) }.filter { !$0.isEmpty }
+    private var typed: [String] {
+        matchText.split(whereSeparator: { $0 == "\n" || $0 == "," || $0 == " " || $0 == "\t" }).map(String.init)
     }
-
-    /// Pasted URLs become their host; "*.example.com" means example.com (subdomains are always included).
-    static func clean(_ raw: String) -> String {
-        var t = raw.trimmingCharacters(in: .whitespaces).lowercased()
-        if let u = URL(string: t), let h = u.host, t.contains("://") { t = h }
-        if t.hasPrefix("*.") { t.removeFirst(2) }
-        if t.hasSuffix(".") { t.removeLast() }
-        return t
-    }
+    /// What is saved (shared/FORMAT.md → Rules, `normalizeMatch`): pasted URLs become their host, "*.example.com"
+    /// means example.com (subdomains are always included), ports and paths go.
+    private var entries: [String] { Rule.normalized(typed) }
+    /// Typed entries that aren't a site, an IP or a CIDR: never saved (the relay can't use them).
+    private var dropped: [String] { typed.filter { Rule.normalizeMatch($0) == nil } }
 
     var body: some View {
         Form {
@@ -106,7 +108,14 @@ struct RuleEditor: View {
                     .font(.body.monospaced())
                     .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
             } header: { Text("Sites") } footer: {
-                Text("One per line: a domain (example.com covers its subdomains), an IP or a CIDR like 10.0.0.0/8.")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("One per line: a domain (example.com covers its subdomains), an IP or a CIDR like 10.0.0.0/8.")
+                    if !dropped.isEmpty {
+                        Text(verbatim: "Not a site, IP or CIDR, won't be saved: " + dropped.prefix(5).joined(separator: ", ")
+                             + (dropped.count > 5 ? " +\(dropped.count - 5)" : ""))
+                            .foregroundStyle(Brand.down)
+                    }
+                }
             }
             Section("Send them") {
                 Picker("Send them", selection: $target) {

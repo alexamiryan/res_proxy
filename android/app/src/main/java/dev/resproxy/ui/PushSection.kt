@@ -25,6 +25,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -63,7 +64,11 @@ import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
 
-/** A resproxy://push link the app was opened with (the camera app scanned a pairing QR code): the Push page sends to it. */
+/**
+ * A resproxy://push link the app was opened with (the camera app scanned a pairing QR code): the Push page sends to it.
+ * It could come from any web page or chat too (A1), so the page starts with nothing ticked, asks before sending and
+ * forgets the link after one send or when the page is left.
+ */
 object IncomingPushLink {
     val qr = MutableStateFlow<PushQr?>(null)
 }
@@ -158,6 +163,13 @@ fun PushPage() {
     val states = remember { mutableStateMapOf<String, SendState>() }
     var codeFor by remember { mutableStateOf<Pair<Target, PushClient>?>(null) }
     val pairing by IncomingPushLink.qr.collectAsState()
+    /** The link last sent to (kept to show the result after the pending link is forgotten). */
+    var sentQr by remember { mutableStateOf<PushQr?>(null) }
+    var confirmQr by remember { mutableStateOf<PushQr?>(null) }
+    LaunchedEffect(pairing) {
+        if (pairing != null) { full = false; parts.clear(); sentQr = null; states.remove("qr") }
+    }
+    DisposableEffect(Unit) { onDispose { IncomingPushLink.qr.value = null } }
 
     // What this device has for each part (one line each).
     val preview by produceState<Map<PushPart, String>>(emptyMap()) {
@@ -260,9 +272,10 @@ fun PushPage() {
         }
     }
 
-    pairing?.let { q ->
+    (pairing ?: sentQr)?.let { q ->
         SettingsGroup("From the QR code") {
             val st = states["qr"]
+            val pending = pairing != null
             SettingRow(
                 q.name.ifEmpty { "Scanned device" },
                 listOfNotNull(
@@ -271,20 +284,40 @@ fun PushPage() {
                         SendState.Sending -> "sending…"
                         SendState.Sent -> "sent: tap Apply there"
                         is SendState.Failed -> st.why
-                        null -> "no code needed"
+                        null -> qrDestination(q)
                     },
                 ).joinToString(" · "),
-                onClick = if (st == SendState.Sending || (!full && chosen.isEmpty())) null else ({
+                onClick = if (!pending || st == SendState.Sending || (!full && chosen.isEmpty())) null else ({ confirmQr = q }),
+                trailing = { if (pending) Text("Push", color = MaterialTheme.colorScheme.primary) },
+            )
+            Hint(if (pending) "Choose what to send above. Push only to a QR code you scanned on your own device's screen: a link from a web page or a chat could send your logins to someone else."
+                else "Scan the QR code again to push once more. A QR code works only while Accept configs stays on there.")
+        }
+    }
+
+    confirmQr?.let { q ->
+        AlertDialog(
+            onDismissRequest = { confirmQr = null },
+            title = { Text("Send to ${q.name.ifEmpty { "this device" }}?") },
+            text = {
+                Text("Send ${if (full) "everything (all logins, keys and settings)" else chosen.joinToString(", ") { it.label }} to " +
+                    "“${q.name.ifEmpty { "unnamed device" }}” at ${qrDestination(q)}? Only if you scanned this code on your own device's screen.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmQr = null
                     states["qr"] = SendState.Sending
+                    // One send per link, whatever the result.
+                    sentQr = q
+                    IncomingPushLink.qr.value = null
                     scope.launch {
                         val e = sendQr(q)
                         states["qr"] = if (e == null) SendState.Sent else SendState.Failed(e)
                     }
-                }),
-                trailing = { Text(if (st == SendState.Sent) "Again" else "Push", color = MaterialTheme.colorScheme.primary) },
-            )
-            Hint("A QR code works only while Accept configs stays on there: turning it off and on shows a new one.")
-        }
+                }) { Text("Send") }
+            },
+            dismissButton = { TextButton(onClick = { confirmQr = null }) { Text("Cancel") } },
+        )
     }
 
     SettingsGroup("Devices") {
@@ -332,7 +365,12 @@ fun PushPage() {
                     Text("${t.name} shows a 6-digit code. Type it here: that proves you're pushing to that device and not to someone else nearby.")
                     OutlinedTextField(code, { v -> code = v.filter(Char::isDigit).take(6) }, singleLine = true, label = { Text("Code") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), modifier = Modifier.fillMaxWidth())
-                    if (sending) CircularProgressIndicator()
+                    if (sending) {
+                        // The receiver's user types this there before the config is accepted (A8).
+                        Text("On ${t.name}, type this confirm code:")
+                        Text(client.confirmCode.chunked(3).joinToString(" "), style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
+                        CircularProgressIndicator()
+                    }
                 }
             },
             confirmButton = {
@@ -354,6 +392,10 @@ fun PushPage() {
     }
 }
 
+/** Where a pairing link sends: its Wi-Fi addresses (private ones only) and / or Bluetooth. */
+private fun qrDestination(q: PushQr): String =
+    listOfNotNull(q.addrs.takeIf { it.isNotEmpty() }?.joinToString(", "), "Bluetooth".takeIf { q.ble }).joinToString(" or ").ifEmpty { "no address" }
+
 /** App-wide: a LAN sender's code to show, and pushes waiting for Apply / Discard. */
 @Composable
 fun PushDialogs() {
@@ -362,7 +404,27 @@ fun PushDialogs() {
     val lanCode by c.push.lanCode.collectAsState()
     val incoming by c.push.incoming.collectAsState()
 
-    lanCode?.let { l ->
+    lanCode?.takeIf { it.confirm }?.let { l ->
+        var typed by remember(l) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Confirm the push from ${l.from}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("The sending device now shows a confirm code. Type it here; nothing is shown or applied until it matches.")
+                    OutlinedTextField(typed, { v -> typed = v.filter(Char::isDigit).take(6) }, singleLine = true, label = { Text("Confirm code") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), modifier = Modifier.fillMaxWidth())
+                    if (l.wrong) Text("That isn't it. ${l.triesLeft} ${if (l.triesLeft == 1) "try" else "tries"} left.",
+                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    Text(if (l.via == "Bluetooth") "Over Bluetooth." else "From ${l.address} on this network.", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(enabled = typed.length == 6, onClick = { c.push.confirmLan(typed) }) { Text("Confirm") } },
+            dismissButton = { TextButton(onClick = { c.push.rejectLan() }) { Text("Refuse") } },
+        )
+    }
+
+    lanCode?.takeIf { !it.confirm }?.let { l ->
         AlertDialog(
             onDismissRequest = {},
             title = { Text("${l.from} wants to push settings") },
@@ -388,15 +450,15 @@ private fun PushPreview(p: IncomingPush) {
     val c = ctx.container
     var busy by remember(p.id) { mutableStateOf(false) }
     val warnings by produceState(emptyList<String>(), p.id) {
-        value = PushMerge.warnings(p.payload, c.vpn.profiles(), c.vpn.mullvad() != null)
+        value = PushMerge.warnings(p.payload, c.vpn.profiles(), c.vpn.mullvad() != null, c.settings.current())
     }
     val summary = remember(p.id) { PushMerge.summary(p.payload) }
     AlertDialog(
         onDismissRequest = {},
-        title = { Text("Settings from ${p.from}") },
+        title = { Text(if (p.own == null) "Settings from “${p.from}” (name not verified)" else "Settings from ${p.from}") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Over ${when (p.via) { "LAN" -> "the local network"; "Bluetooth" -> "Bluetooth"; else -> "the tailnet" }}, " +
+                Text("Over ${when (p.via) { "LAN" -> "the local network" + (if (p.peer.isNotEmpty()) " from ${p.peer}" else ""); "Bluetooth" -> "Bluetooth"; else -> "the tailnet" }}, " +
                     DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(p.payload.createdAt.takeIf { it > 0 } ?: System.currentTimeMillis())),
                     style = MaterialTheme.typography.bodySmall)
                 if (p.own == false) Text("Not one of your own tailnet devices. Apply only if you know where this came from.",

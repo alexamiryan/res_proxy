@@ -60,9 +60,12 @@ abstract class LoopbackServer(private val name: String) {
                 pool.execute {
                     try {
                         client.tcpNoDelay = true
+                        // A client that connects and says nothing mustn't hold a thread forever (D1); relays reset it.
+                        client.soTimeout = HANDSHAKE_MS
                         handle(client)
                     } catch (e: Exception) {
-                        if (running) Log.d(TAG, "$name: ${e.message}")
+                        // Not the message: it can name the site an app connected to (J7).
+                        if (running) Log.d(TAG, "$name: ${e.javaClass.simpleName}")
                     } finally {
                         client.closeQuietly(); open -= client
                     }
@@ -72,8 +75,12 @@ abstract class LoopbackServer(private val name: String) {
         return this
     }
 
+    /** Called by [stop]. */
+    protected open fun onStop() {}
+
     fun stop() {
         running = false
+        onStop()
         runCatching { server.close() }
         // Everything, tailnet connections included (closeConnections keeps those).
         for (s in open) s.closeQuietly()
@@ -110,6 +117,7 @@ abstract class LoopbackServer(private val name: String) {
         client: Socket, remote: Socket, clientIn: InputStream = client.getInputStream(), upCount: AtomicLong = AtomicLong(),
         upTotal: AtomicLong = bytesUp, downTotal: AtomicLong = bytesDown, onFirstDown: () -> Unit = {},
     ): Pair<Long, Long> {
+        runCatching { client.soTimeout = 0 }
         open += remote
         val reaper = java.util.concurrent.atomic.AtomicReference<ScheduledFuture<*>?>()
         val down = AtomicLong()
@@ -152,6 +160,8 @@ abstract class LoopbackServer(private val name: String) {
 
     protected companion object {
         const val TAG = "ResProxy"
+        /** Time a client gets to finish its SOCKS5 / HTTP request before the connection is dropped. */
+        const val HANDSHAKE_MS = 15_000
         const val HALF_CLOSE_IDLE_MS = 120_000L
         /** One timer thread for all relay watchdogs. */
         val timers: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
@@ -187,9 +197,18 @@ class RelayHealth {
     fun success() { ok.incrementAndGet(); lastOkAt = System.currentTimeMillis() }
     fun failure(host: String, why: String?) {
         val now = System.currentTimeMillis()
-        failed.incrementAndGet(); lastFailAt = now; lastError = "$host: $why"
+        failed.incrementAndGet(); lastFailAt = now; lastError = redact(host, why)
         failedHosts[host] = now
         if (failedHosts.size > 64) failedHosts.entries.removeIf { now - it.value > 120_000 }
+    }
+
+    /**
+     * The failure without the app's destination: it goes to diag.log and logcat (J7), which must not become a
+     * browsing history. The host is replaced wherever the error text repeats it.
+     */
+    internal fun redact(host: String, why: String?): String {
+        val w = why ?: "failed"
+        return if (host.isEmpty()) w else w.replace(host, "‹site›", ignoreCase = true)
     }
 
     /** Different targets that failed since [since]: one dead website must not look like a dead connection. */
@@ -227,15 +246,29 @@ class LocalSocksServer(
     private val localDns: ((ByteArray) -> ByteArray?)? = null,
     /** Site rules while the proxy runs, else null. */
     private val rules: () -> RuleRoute? = { null },
+    /**
+     * Username / password clients must give (hev gets them in its config), null = none. Other apps on the device can
+     * reach 127.0.0.1 too (one excluded from the VPN could use the tailnet, rules and the proxy through us, D1).
+     */
+    val login: LocalLogin? = null,
 ) : LoopbackServer("socks-relay") {
 
     override fun handle(client: Socket) {
-        health.accepted.incrementAndGet()
         val inp = DataInputStream(client.getInputStream())
         val out = client.getOutputStream()
         if (inp.readUnsignedByte() != 5) return
-        inp.skipFully(inp.readUnsignedByte())
-        out.write(byteArrayOf(5, 0))
+        val methods = ByteArray(inp.readUnsignedByte()).also { inp.readFully(it) }
+        if (login == null) out.write(byteArrayOf(5, 0))
+        else {
+            if (2 !in methods.map { it.toInt() }) { out.write(byteArrayOf(5, 0xFF.toByte())); return }
+            out.write(byteArrayOf(5, 2))
+            if (inp.readUnsignedByte() != 1) return
+            val u = ByteArray(inp.readUnsignedByte()).also { inp.readFully(it) }
+            val pw = ByteArray(inp.readUnsignedByte()).also { inp.readFully(it) }
+            if (!login.matches(u, pw)) { out.write(byteArrayOf(1, 1)); return }
+            out.write(byteArrayOf(1, 0))
+        }
+        health.accepted.incrementAndGet()
         if (inp.readUnsignedByte() != 5) return
         val cmd = inp.readUnsignedByte()
         inp.readUnsignedByte()
@@ -330,7 +363,7 @@ class LocalSocksServer(
         // UDP has no target until the first datagram: with site rules it goes nowhere (apps fall back to TCP), as no
         // rule could be applied to it.
         if (rules() != null) { out.write(reply(7)); return }
-        localDns?.let { return dnsAssociate(inp, out, it) }
+        localDns?.let { return dnsAssociate(client, inp, out, it) }
         val up = upstream ?: run { out.write(reply(1)); return }
         if (gate != null && !gate.isOpen) { out.write(reply(2)); return }
         val ep = up.udpEndpoint?.takeIf { it.protocol == Protocol.SOCKS5 } ?: run { out.write(reply(7)); return }
@@ -345,7 +378,8 @@ class LocalSocksServer(
     }
 
     /** A SOCKS5 UDP association answered locally: datagrams to port 53 get [dns]'s answer, others are dropped. */
-    private fun dnsAssociate(inp: DataInputStream, out: OutputStream, dns: (ByteArray) -> ByteArray?) {
+    private fun dnsAssociate(client: Socket, inp: DataInputStream, out: OutputStream, dns: (ByteArray) -> ByteArray?) {
+        runCatching { client.soTimeout = 0 }
         val udp = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
         try {
             out.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, (udp.localPort shr 8).toByte(), udp.localPort.toByte()))
@@ -425,7 +459,8 @@ internal fun openRule(rr: RuleRoute, rule: String, host: String, port: Int): Soc
 }
 
 class LocalHttpProxy(
-    private val upstream: Upstream,
+    /** Swappable (proxy-only mode keeps this server, and the system proxy setting, across rebuilds). Null: refuse. */
+    @Volatile var upstream: Upstream?,
     private val gate: TrafficGate? = null,
     /** Proxy-only mode: tailnet targets skip the gate and the residential proxy. */
     private val tailnet: () -> TailnetRoute? = { null },
@@ -433,7 +468,16 @@ class LocalHttpProxy(
     private val tailnetDown: AtomicLong = AtomicLong(),
     /** Proxy-only mode: site rules. */
     private val rules: () -> RuleRoute? = { null },
+    /**
+     * The app's own ungated check proxies require this token as the Proxy-Authorization password (D1: another app on
+     * the device could otherwise use the proxy through them while the gate is closed). The system proxy of proxy-only
+     * mode can't: apps don't send credentials to it. The token is found by port ([LocalProxyAuth]).
+     */
+    private val token: String? = null,
 ) : LoopbackServer("http-proxy") {
+    init { token?.let { LocalProxyAuth.register(port, it) } }
+
+    override fun onStop() { LocalProxyAuth.unregister(port) }
 
     override fun handle(client: Socket) {
         val inp = client.getInputStream()
@@ -443,6 +487,13 @@ class LocalHttpProxy(
         val parts = lines.first().split(' ')
         if (parts.size < 3) return respond(out, 400, "Bad Request")
         val (method, target, version) = parts
+        if (token != null && !LocalProxyAuth.authorized(lines.drop(1), token)) {
+            val b = "Proxy authentication required".toByteArray()
+            out.write(("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"resproxy\"\r\n" +
+                "Content-Length: ${b.size}\r\nConnection: close\r\n\r\n").toByteArray())
+            out.write(b); out.flush()
+            return
+        }
 
         if (method.equals("CONNECT", ignoreCase = true)) {
             val (host, port) = splitAuthority(target, 443) ?: return respond(out, 400, "Bad Request")
@@ -508,7 +559,7 @@ class LocalHttpProxy(
         if (gate != null && !gate.await(LocalSocksServer.GATE_WAIT_MS)) {
             respond(out, 503, "Service Unavailable", "Traffic is blocked until ResProxy finds a clean IP")
             null
-        } else upstream.open(host, port)
+        } else (upstream ?: throw IOException("ResProxy is reconnecting")).open(host, port)
     } catch (e: IOException) {
         respond(out, 502, "Bad Gateway", e.message ?: "upstream error"); null
     }
@@ -533,4 +584,41 @@ class LocalHttpProxy(
             return authority.substring(0, i) to port
         }
     }
+}
+
+/** A random username / password for one local listener (hev ↔ relay). */
+class LocalLogin(val user: String = randomToken(8), val pass: String = randomToken(16)) {
+    fun matches(u: ByteArray, p: ByteArray): Boolean =
+        java.security.MessageDigest.isEqual(u, user.toByteArray()) and java.security.MessageDigest.isEqual(p, pass.toByteArray())
+
+    companion object {
+        fun randomToken(bytes: Int): String {
+            val b = ByteArray(bytes).also { java.security.SecureRandom().nextBytes(it) }
+            return b.joinToString("") { "%02x".format(it) }
+        }
+    }
+}
+
+/**
+ * Tokens of the app's own local HTTP proxies by port, so the app's HTTP clients (reputation checks, probes) can
+ * authenticate to them without passing the token around.
+ */
+object LocalProxyAuth {
+    private val tokens = java.util.concurrent.ConcurrentHashMap<Int, String>()
+
+    fun register(port: Int, token: String) { tokens[port] = token }
+    fun unregister(port: Int) { tokens.remove(port) }
+    fun token(port: Int): String? = tokens[port]
+
+    /** `Proxy-Authorization: Basic base64(any:token)` among [headers]. */
+    fun authorized(headers: List<String>, token: String): Boolean {
+        val v = headers.firstOrNull { it.substringBefore(':').trim().equals("proxy-authorization", true) }
+            ?.substringAfter(':')?.trim() ?: return false
+        if (!v.startsWith("Basic ", true)) return false
+        val decoded = runCatching { String(java.util.Base64.getDecoder().decode(v.substring(6).trim()), Charsets.UTF_8) }.getOrNull() ?: return false
+        return java.security.MessageDigest.isEqual(decoded.substringAfter(':', "").toByteArray(), token.toByteArray())
+    }
+
+    fun header(token: String): String =
+        "Basic " + java.util.Base64.getEncoder().encodeToString("resproxy:$token".toByteArray(Charsets.UTF_8))
 }

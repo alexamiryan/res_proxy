@@ -142,10 +142,7 @@ func TestRulesSharedVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range v.Cases {
-		rs, err := compileRules(c.Plan.Rules)
-		if err != nil {
-			t.Fatalf("%s: %v", c.Name, err)
-		}
+		rs, _ := compileRules(c.Plan.Rules)
 		s := &state{}
 		s.rules.rules = rs
 		for host, want := range c.Match {
@@ -157,5 +154,65 @@ func TestRulesSharedVector(t *testing.T) {
 				t.Errorf("%s: %s → %q, want %q", c.Name, host, got, w)
 			}
 		}
+	}
+}
+
+// shared/test-vectors/rules.json → normalize: the relay normalises entries the same way the apps do (B4).
+func TestRulesNormalizeVector(t *testing.T) {
+	raw, err := os.ReadFile("../../../../shared/test-vectors/rules.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Normalize []struct {
+			In  string  `json:"in"`
+			Out *string `json:"out"`
+		} `json:"normalize"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Normalize) == 0 {
+		t.Fatal("no normalize cases")
+	}
+	for _, c := range v.Normalize {
+		got, ok := normalizeMatch(c.In)
+		switch {
+		case c.Out == nil && ok:
+			t.Errorf("%q → %q, want dropped", c.In, got)
+		case c.Out != nil && (!ok || got != *c.Out):
+			t.Errorf("%q → %q (%v), want %q", c.In, got, ok, *c.Out)
+		}
+	}
+}
+
+// One entry the relay can't parse (a URL with a path typed as a site) no longer switches every rule off: the bad
+// entry is skipped, counted in the status, and the rest of the table applies (B4).
+func TestBadMatchEntryIsSkippedNotTheWholeTable(t *testing.T) {
+	s := newState()
+	raw := `{"cmd":"rules","rules":[{"match":["tracker.example"],"target":"BLOCK"},{"match":["bank.example"],"target":"chainB"},{"match":["example.com/login","10.1.0.0/33","exa mple.com"],"target":"DIRECT"},{"match":["x.example"],"target":""}]}`
+	var req request
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		t.Fatal(err)
+	}
+	req.Raw = []byte(raw)
+	out, err, handled := s.ruleCommand(req)
+	if !handled || err != nil {
+		t.Fatalf("table rejected: %v", err)
+	}
+	if got := s.matchRule("tracker.example"); got != ruleBlock {
+		t.Fatalf("BLOCK rule: %q", got)
+	}
+	if got := s.matchRule("bank.example"); got != "chainB" {
+		t.Fatalf("chain rule: %q", got)
+	}
+	if got := s.matchRule("www.example.com"); got != ruleDirect {
+		t.Fatalf("example.com/login → example.com: %q", got)
+	}
+	if got := s.matchRule("x.example"); got != "" {
+		t.Fatalf("target-less rule applied: %q", got)
+	}
+	if out["skipped"] != 3 || s.status()["rulesSkipped"] != 3 {
+		t.Fatalf("skipped: reply %v, status %v", out["skipped"], s.status()["rulesSkipped"])
 	}
 }

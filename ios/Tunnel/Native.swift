@@ -15,6 +15,9 @@ struct BridgeError: LocalizedError {
 
 enum Bridge {
     private static let queue = DispatchQueue(label: "dev.resproxy.bridge", qos: .userInitiated, attributes: .concurrent)
+    /// Gate open / close run one after another in the order they were issued: on the concurrent queue a close and an
+    /// open sent together could land in either order (audit A7).
+    private static let gateQueue = DispatchQueue(label: "dev.resproxy.bridge.gate", qos: .userInitiated)
 
     /// Runs one helper command off the main thread. Throws BridgeError when the reply has ok:false.
     static func call(_ cmd: String, _ args: [String: Any] = [:]) async throws -> [String: Any] {
@@ -27,7 +30,7 @@ enum Bridge {
         let data = try JSONSerialization.data(withJSONObject: req)
         let text = String(data: data, encoding: .utf8)!
         let reply: [String: Any] = await withCheckedContinuation { cont in
-            queue.async {
+            (cmd == "gate" || cmd == "ruleGate" ? gateQueue : queue).async {
                 let out = text.withCString { ResProxyCall(UnsafeMutablePointer(mutating: $0)) }
                 defer { ResProxyFree(out) }
                 let s = out.map { String(cString: $0) } ?? "{}"
@@ -80,12 +83,17 @@ final class Hev {
     static let mtu = 1500
 
     private var thread: Thread?
-    private(set) var running = false
+    /// Guards `gen` / `isRunning`: hev's thread clears them when it ends.
+    private let lock = NSLock()
+    private var gen = 0
+    private var isRunning = false
+    var running: Bool { lock.withLock { isRunning } }
     /// The relay port this instance was started with (0 when stopped).
     private(set) var socksPort = 0
     /// Started and not stopped by us, but its thread has ended: hev itself is broken.
     var died: Bool { thread != nil && !running }
-    private let done = DispatchSemaphore(value: 0)
+    /// Signalled by the current start's thread when it ends (one per start: a late thread can't signal the next one).
+    private var done = DispatchSemaphore(value: 0)
 
     /// YAML single-quoted scalar.
     static func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "''") + "'" }
@@ -120,12 +128,15 @@ final class Hev {
         stop()
         let slice = FakeIp.slices[SharedStore.shared.nextFakeIpSlice()]
         let cfg = Array(Hev.config(port: socksPort, user: user, pass: pass, fakeNet: slice).utf8)
-        running = true
+        let sem = DispatchSemaphore(value: 0)
+        done = sem
+        let mine: Int = lock.withLock { gen += 1; isRunning = true; return gen }
         self.socksPort = socksPort
         let t = Thread { [weak self] in
             _ = cfg.withUnsafeBufferPointer { hev_socks5_tunnel_main_from_str($0.baseAddress, UInt32(cfg.count), fd) }
-            self?.running = false
-            self?.done.signal()
+            // Only this start's own state: a thread that outlived stop() mustn't make the next hev look dead.
+            if let self { self.lock.withLock { if self.gen == mine { self.isRunning = false } } }
+            sem.signal()
         }
         t.name = "hev-socks5-tunnel"
         t.stackSize = 1 << 20
@@ -136,9 +147,11 @@ final class Hev {
     func stop() {
         guard thread != nil else { return }
         hev_socks5_tunnel_quit()
-        _ = done.wait(timeout: .now() + 3)
+        if done.wait(timeout: .now() + 3) == .timedOut {
+            log.warning("hev didn't stop within 3 s")
+        }
+        lock.withLock { gen += 1; isRunning = false }
         thread = nil
-        running = false
         socksPort = 0
     }
 

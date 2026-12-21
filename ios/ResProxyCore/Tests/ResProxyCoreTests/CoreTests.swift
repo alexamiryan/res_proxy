@@ -213,11 +213,31 @@ final class ReputationTests: XCTestCase {
     func testDnsbl() {
         XCTAssertEqual(Dnsbl.name("1.2.3.4", zone: "zen.spamhaus.org"), "4.3.2.1.zen.spamhaus.org")
         XCTAssertNil(Dnsbl.name("::1", zone: "z"))
-        XCTAssertEqual(Dnsbl.interpret(.DNSBL_SPAMHAUS, ["127.0.0.10"]).listed, false)
-        let x = Dnsbl.interpret(.DNSBL_SPAMHAUS, ["127.0.0.4"])
+        XCTAssertEqual(Dnsbl.controlName(zone: "zen.spamhaus.org"), "2.0.0.127.zen.spamhaus.org")
+        let ctl = ["127.0.0.2"]
+        XCTAssertEqual(Dnsbl.interpret(.DNSBL_SPAMHAUS, ["127.0.0.10"], control: ctl).listed, false)
+        let x = Dnsbl.interpret(.DNSBL_SPAMHAUS, ["127.0.0.4"], control: ctl)
         XCTAssertEqual(x.listed, true); XCTAssertEqual(x.note, "Listed in XBL")
-        XCTAssertFalse(Dnsbl.interpret(.DNSBL_SPAMHAUS, ["127.255.255.254"]).ok)
-        XCTAssertEqual(Dnsbl.interpret(.DNSBL_SPAMCOP, []).listed, false)
+        XCTAssertFalse(Dnsbl.interpret(.DNSBL_SPAMHAUS, ["127.255.255.254"], control: ctl).ok)
+        XCTAssertEqual(Dnsbl.interpret(.DNSBL_SPAMCOP, [], control: ctl).listed, false)
+    }
+
+    /// shared/test-vectors/reputation.json: the verdict rules, DNSBL lookups with their control entry, IP-echo bodies.
+    func testReputationVector() throws {
+        let v = try JSONSerialization.jsonObject(with: Data(try vec("reputation.json").utf8)) as! [String: Any]
+        for c in v["verdict"] as! [[String: Any]] {
+            let results = try JSONDecoder().decode([SourceResult].self, from: JSONSerialization.data(withJSONObject: c["results"]!))
+            XCTAssertEqual(Reputation.aggregate(ip: "1.2.3.4", results: results).verdict.rawValue, c["verdict"] as? String, c["name"] as! String)
+        }
+        for c in v["dnsbl"] as! [[String: Any]] {
+            let r = Dnsbl.interpret(SourceId(rawValue: c["source"] as! String)!, c["answers"] as? [String], control: c["control"] as? [String])
+            let got = !r.ok ? "failed" : r.listed == true ? "listed" : "clean"
+            XCTAssertEqual(got, c["result"] as? String, c["name"] as! String)
+        }
+        for c in v["echo"] as! [[String: Any]] {
+            let got = Reputation.parseEcho(c["in"] as! String)
+            XCTAssertEqual(got.isEmpty ? nil : got, c["out"] as? String, c["in"] as! String)
+        }
     }
 
     func testEcho() {

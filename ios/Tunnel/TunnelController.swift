@@ -95,6 +95,11 @@ final class TunnelController {
     /// Exit IP that passed the check and that the gate was opened for.
     private var cleanIp: String?
     private var gateOpen = false
+    /// Bumped whenever the gate closes (and by teardown): a check that began before must not open it for an IP it
+    /// never saw (audit A7). `allowTraffic(_:gen:)` with an older value does nothing.
+    private var gateGen = 0
+    /// Bumped by every teardown: work that began for an earlier connection leaves the current one alone (audit K1).
+    private var connGen = 0
     /// Blocked with no clean IP found (bad IP, rotations used up): wait for "New IP" instead of re-checking.
     private var waitingForUser = false
     private var lastCheckKick: Date = .distantPast
@@ -125,6 +130,7 @@ final class TunnelController {
         Notify.observe(Notify.acceptChanged) { [weak self] in self?.tailnet.acceptChanged() }
         tailnet.onChange = { [weak self] in self?.tailnetChanged() }
         tailnet.bind()
+        sendTailnetNames()
         memoryTask = Task { [weak self] in await self?.memoryLoop() }
     }
 
@@ -505,7 +511,28 @@ final class TunnelController {
     }
 
     /// The node started, stopped, or its names or routes changed.
+    /// The names the relay refuses while the node is down or restarting (bridge `tailnetNames`, audit A10): the last
+    /// known MagicDNS suffix and device names, from the running node or, at start, the last `tailnet.json`. Without
+    /// them `nas.tail1234.ts.net` went to the proxy and a bare `nas` to the LAN's DNS meanwhile.
+    private var tailnetNamesSent: String?
+    private func sendTailnetNames() {
+        let cur = tailnet.info.status
+        let st = (cur?.peers.isEmpty == false || cur?.magicDnsSuffix.isEmpty == false) ? cur : store.lastTailnet()?.status
+        let d = Tailnet.downNames(st)
+        guard !d.suffix.isEmpty || !d.names.isEmpty else { return }
+        let key = d.suffix + "|" + d.names.joined(separator: ",")
+        guard key != tailnetNamesSent else { return }
+        tailnetNamesSent = key
+        Task {
+            do { _ = try await Bridge.call("tailnetNames", ["suffix": d.suffix, "names": d.names]) } catch {
+                log.warning("tailnet names: \(error.localizedDescription)")
+                tailnetNamesSent = nil
+            }
+        }
+    }
+
     private func tailnetChanged() {
+        sendTailnetNames()
         guard tailnetOnly else {
             // Proxy mode: only LAN bypass keeps private ranges off the tunnel, so accepted routes need new settings.
             guard let applied = routesKey, applied != tailnetRoutes().joined(separator: ",") else { return }
@@ -1002,11 +1029,25 @@ final class TunnelController {
             update { $0.phase = .PROXY_DOWN; $0.checking = false; $0.message = "\(msg) — traffic blocked" }
             return true
         }
-        await teardown(keepTun: true)
-        do { try await applyNetworkSettings(bypassLan: bypassLan, capture: false) } catch {
-            log.warning("couldn't release traffic: \(error.localizedDescription)")
+        // Under the lock and only for the connection that failed: a worker cancelled by a concurrent connect() (or a
+        // caller already holding the lock) must not tear down what that connect just built (audit K1).
+        let g = connGen
+        Task { [weak self] in
+            guard let self else { return }
+            await self.lock.run {
+                guard self.connGen == g, self.running else { return }
+                if self.killSwitch {
+                    // Turned on meanwhile: stay up, blocked.
+                    self.update { $0.phase = .PROXY_DOWN; $0.checking = false; $0.message = "\(msg) — traffic blocked" }
+                    return
+                }
+                await self.teardown(keepTun: true)
+                do { try await self.applyNetworkSettings(bypassLan: self.bypassLan, capture: false) } catch {
+                    log.warning("couldn't release traffic: \(error.localizedDescription)")
+                }
+                self.fail("\(msg) — traffic goes direct (kill switch is off)", nil, blocked: false)
+            }
         }
-        fail("\(msg) — traffic goes direct (kill switch is off)", nil, blocked: false)
         return false
     }
 
@@ -1015,6 +1056,10 @@ final class TunnelController {
         workers.forEach { $0.cancel() }; workers = []
         pathMonitor?.cancel(); pathMonitor = nil
         cleanIp = nil; waitingForUser = false; gateOpen = false
+        gateGen += 1; connGen += 1
+        // The relay's gate too: the next chain in this process must not carry apps' traffic before its IP is checked
+        // (audit A2; the iOS bridge also closes it in stop / chain).
+        _ = try? await Bridge.call("gate", ["open": false])
         hev.stop()
         _ = try? await Bridge.call("stop")
         upstreamUp = false
@@ -1132,6 +1177,7 @@ final class TunnelController {
     /// Closes the gate and drops apps' open connections: the exit IP is new or not (yet) known to be clean.
     private func blockTraffic() async {
         gateOpen = false
+        gateGen += 1
         cleanIp = nil
         waitingForUser = false
         update { $0.ipWarning = nil }
@@ -1140,7 +1186,13 @@ final class TunnelController {
         update { $0.trafficBlocked = true }
     }
 
-    private func allowTraffic(_ ip: String?) async {
+    /// `gen`: the `gateGen` the caller's check started from; nil only for callers that decided on the current state.
+    private func allowTraffic(_ ip: String?, gen: Int? = nil) async {
+        if let gen, gen != gateGen {
+            // The session or upstream changed while this check ran (New IP, a rebuild): its verdict is about another IP.
+            log.info("check result for \(ip ?? "unchecked IP") ignored: the connection changed meanwhile")
+            return
+        }
         cleanIp = ip
         waitingForUser = false
         gateOpen = true
@@ -1627,6 +1679,8 @@ final class TunnelController {
         while !Task.isCancelled {
             guard upstreamUp, running else { return }
             let p = profile
+            // Whatever closes the gate after this point (New IP, a rebuild) makes this round's verdict stale.
+            var gen = gateGen
             if let st = p?.staticProxy { tried.insert(st.id) }
             update { $0.checking = true; $0.rotationAttempt = attempt }
             let latency: Int
@@ -1646,7 +1700,7 @@ final class TunnelController {
             let s = store.settings()
             if !s.recheckOnConnect && !force {
                 // Checks are turned off: nothing to wait for.
-                await allowTraffic(nil)
+                await allowTraffic(nil, gen: gen)
                 update { $0.checking = false }
                 return
             }
@@ -1655,7 +1709,7 @@ final class TunnelController {
             // Without a proxy nothing here can change the exit IP: traffic doesn't wait for the check, which only warns
             // (the chain works: the probe went through it).
             if p == nil && !gateOpen {
-                await allowTraffic(nil)
+                await allowTraffic(nil, gen: gen)
                 log.info("no proxy in the chain: traffic allowed, checking the IP in the background")
             }
             let report: ReputationReport
@@ -1663,17 +1717,18 @@ final class TunnelController {
                 let ip = try await exitIp()
                 if Task.isCancelled { return }
                 // New IP, or it changed under us (provider ended the session).
-                if ip != cleanIp && p != nil { await blockTraffic() }
+                if ip != cleanIp && p != nil { await blockTraffic(); gen = gateGen }
                 update { $0.exitIp = ip }
                 report = await check(ip, force: force)
             } catch {
                 if Task.isCancelled { return }
                 if warnOnly {
-                    await allowTraffic(nil)
+                    await allowTraffic(nil, gen: gen)
                     update { $0.checking = false; $0.message = nil; $0.ipWarning = "Couldn't check the IP (\(error.localizedDescription))" }
                     return
                 }
-                // The health loop tries again.
+                // Unknown exit IP: whatever it is now, it wasn't checked (audit A2). The health loop tries again.
+                await blockTraffic()
                 update { $0.checking = false; $0.message = "Couldn't check the IP (\(error.localizedDescription)) — traffic blocked, retrying" }
                 return
             }
@@ -1681,7 +1736,7 @@ final class TunnelController {
             update { $0.report = report; $0.checking = false }
             if report.verdict == .UNKNOWN {
                 if warnOnly {
-                    await allowTraffic(report.ip)
+                    await allowTraffic(report.ip, gen: gen)
                     update { $0.message = nil; $0.ipWarning = "No reputation source answered" }
                     return
                 }
@@ -1689,7 +1744,7 @@ final class TunnelController {
                 return
             }
             if report.verdict.severity < s.rotateThreshold.severity {
-                await allowTraffic(report.ip)
+                await allowTraffic(report.ip, gen: gen)
                 update { $0.message = nil; $0.ipWarning = nil }
                 if attempt > 0 { notify("Found \(report.verdict.word) IP \(report.ip) after \(attempt) rotation(s)") }
                 return
@@ -1700,7 +1755,7 @@ final class TunnelController {
                     log.info("exit IP \(report.ip) is \(word): traffic allowed (warn only)")
                     notify("Exit IP \(report.ip) is \(word) — traffic is not blocked (warn only)")
                 }
-                await allowTraffic(report.ip)
+                await allowTraffic(report.ip, gen: gen)
                 update { $0.message = nil; $0.ipWarning = "IP is \(word)" }
                 return
             }
@@ -1783,7 +1838,10 @@ final class TunnelController {
             for (id, zone) in Dnsbl.zones {
                 group.addTask {
                     guard let name = Dnsbl.name(ip, zone: zone) else { return .failed(id, "IPv6 not supported") }
-                    do { return Dnsbl.interpret(id, try await Bridge.lookupA(name)) } catch { return .failed(id, error.localizedDescription) }
+                    // The zone's test entry tells "not listed" from a resolver that answers nothing (or everything).
+                    async let control = try? Bridge.lookupA(Dnsbl.controlName(zone: zone))
+                    let answers = try? await Bridge.lookupA(name)
+                    return Dnsbl.interpret(id, answers, control: await control)
                 }
             }
             var out: [SourceResult] = []

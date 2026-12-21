@@ -25,7 +25,7 @@ class BootReceiver : BroadcastReceiver() {
         val container = (context.applicationContext as App).container
         container.appScope.launch {
             try {
-                KeepAlive.ensureRunning(context, if (intent.action == Intent.ACTION_BOOT_COMPLETED) "boot" else "app updated")
+                KeepAlive.ensureRunning(context, if (intent.action == Intent.ACTION_BOOT_COMPLETED) "boot" else "app updated", bootOrUpdate = true)
             } finally {
                 pending.finish()
             }
@@ -49,7 +49,8 @@ class ProxyTileService : TileService() {
 
     override fun onClick() {
         if (TunnelState.status.value.isActive) {
-            TunnelController.disconnect(this)
+            // Turning the protection off needs the phone unlocked (J2).
+            if (isLocked) unlockAndRun { TunnelController.disconnect(this) } else TunnelController.disconnect(this)
         } else if (VpnService.prepare(this) != null) {
             openApp()
         } else {

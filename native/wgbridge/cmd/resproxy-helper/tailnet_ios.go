@@ -20,6 +20,7 @@ package main
 //	tailnetAcceptPushes {until, name, platform}  open (until unix ms) or close (0) the config-push window
 //	tailnetTakePushes / tailnetPushTargets / tailnetSendPush {peer, data}  config push (shared/FORMAT.md)
 //	tailnetSendShare {peer, text}  send a resproxy://chain link to one of the user's devices (Android takes them)
+//	tailnetNames {suffix, names}  the saved MagicDNS suffix and device names, refused while the node is down (tailnet.go)
 //
 // No inbound: iOS apps rarely listen and are suspended in the background, so peers' connections to this device are
 // refused (the node still answers ping).
@@ -162,10 +163,11 @@ func init() {
 		tsLife.Lock()
 		defer tsLife.Unlock()
 		if old := takeNode(); old != nil {
+			st.tsNames.set(old.Names())
 			old.Close()
 		}
-		// Until the new node runs, tailnet addresses fail fast instead of reaching the proxy.
-		st.setTailnet(tailnetDown{})
+		// Until the new node runs, tailnet addresses and names fail fast instead of reaching the proxy.
+		st.setTailnet(st.tailnetDown())
 		n, err := tailnet.Start(tailnet.Config{
 			Dir: a.Dir, Hostname: a.Hostname, AuthKey: a.AuthKey, ControlURL: a.ControlURL, StateKey: key,
 			AcceptRoutes: a.AcceptRoutes, NoSocks: true, Logf: tsLog.logf, ExitNode: a.ExitNode,
@@ -188,13 +190,17 @@ func init() {
 		json.Unmarshal(req.Raw, &a)
 		tsLife.Lock()
 		defer tsLife.Unlock()
+		n := takeNode()
+		if n != nil {
+			st.tsNames.set(n.Names())
+		}
 		if a.KeepRoute {
-			st.setTailnet(tailnetDown{})
+			st.setTailnet(st.tailnetDown())
 		} else {
 			st.setTailnet(nil)
 		}
 		st.ts.closeAll()
-		if n := takeNode(); n != nil {
+		if n != nil {
 			n.Close()
 		}
 		return nil, nil
@@ -215,6 +221,7 @@ func init() {
 		if n == nil {
 			return map[string]any{"running": false}, nil
 		}
+		st.tsNames.set(n.Names())
 		b, _ := json.Marshal(n.Status())
 		out := map[string]any{}
 		json.Unmarshal(b, &out)

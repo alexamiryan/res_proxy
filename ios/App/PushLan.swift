@@ -131,6 +131,49 @@ final class NWChannel: PushChannel, @unchecked Sendable {
     }
 
     func cancel() { conn.cancel() }
+
+    /// A listener's connection: started here; `done(true)` once it's ready on Wi-Fi / Ethernet (or peer-to-peer Wi-Fi),
+    /// `done(false)` (and cancelled) on anything else — the tunnel, cellular, loopback — or when it never gets ready.
+    func startIncoming(_ done: @escaping @Sendable (Bool) -> Void) {
+        var finished = false
+        let finish: (Bool) -> Void = { [conn] ok in
+            guard !finished else { return }
+            finished = true
+            if !ok { conn.cancel() }
+            done(ok)
+        }
+        conn.stateUpdateHandler = { [conn] st in
+            switch st {
+            case .ready:
+                conn.stateUpdateHandler = nil
+                finish(conn.currentPath.map(Self.onLan) ?? false)
+            case .failed, .cancelled: finish(false)
+            default: break
+            }
+        }
+        conn.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 10) { finish(false) }
+    }
+
+    /// Wi-Fi, Ethernet or peer-to-peer Wi-Fi (AWDL): what the LAN listener accepts (shared/FORMAT.md → LAN transport).
+    static func onLan(_ path: NWPath) -> Bool {
+        if path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet) { return true }
+        let name = path.availableInterfaces.first?.name ?? ""
+        return name.hasPrefix("awdl") || name.hasPrefix("llw")
+    }
+
+    /// The other end's address, for the preview ("192.168.1.23").
+    var peer: String {
+        if case .hostPort(let h, _) = conn.endpoint {
+            switch h {
+            case .ipv4(let a): return "\(a)"
+            case .ipv6(let a): return "\(a)"
+            case .name(let n, _): return n
+            @unknown default: return "\(h)"
+            }
+        }
+        return "\(conn.endpoint)"
+    }
 }
 
 /// One JSON frame per line over a channel, each read with a timeout.
@@ -138,13 +181,15 @@ final class LineConnection: @unchecked Sendable {
     let channel: PushChannel
     /// "LAN" or "Bluetooth".
     let via: String
+    /// The other end as the transport sees it (an address on the LAN), for the preview; "" when unknown.
+    let peer: String
     private var buffer = Data()
     private var timedOut = false
     private let lock = NSLock()
     /// Payload frames are base64 of at most 1 MiB plus the tag.
     static let maxLine = 2 << 20
 
-    init(_ c: PushChannel, via: String) { channel = c; self.via = via }
+    init(_ c: PushChannel, via: String, peer: String = "") { channel = c; self.via = via; self.peer = peer }
 
     /// Waits until an outgoing channel is ready (or fails).
     func start(timeout: TimeInterval = 15) async throws { try await channel.start(timeout: timeout) }
@@ -192,8 +237,11 @@ final class LineConnection: @unchecked Sendable {
 final class LanPushReceiver {
     /// The session's code, the sender's name (from its commit, not trusted) and the transport: show "Enter this code on …".
     var onCode: ((String, String, String) -> Void)?
-    /// The decrypted payload (still to be decoded), the sender's name and the transport.
-    var onPayload: ((Data, String, String) -> Void)?
+    /// The payload was decrypted: ask the user for the confirm code shown on the sender (sender's name, transport,
+    /// peer address, tries left, whether the last one was wrong). Answer with `submitConfirm` / `cancelSession`.
+    var onConfirm: ((String, String, String, Int, Bool) -> Void)?
+    /// The decrypted payload (still to be decoded) once the confirm code matched: sender's name, transport, peer address.
+    var onPayload: ((Data, String, String, String) -> Void)?
     /// A session ended without a payload (why), or nil when the code dialog should just close.
     var onEnded: ((String?) -> Void)?
     /// The listener failed (e.g. Local Network access off).
@@ -228,6 +276,8 @@ final class LanPushReceiver {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.includePeerToPeer = true
+        // Wi-Fi / Ethernet only (shared/FORMAT.md → LAN transport): never cellular, loopback or our own tunnel.
+        params.prohibitedInterfaceTypes = [.cellular, .loopback]
         guard let l = try? NWListener(using: params, on: port) else {
             if port != .any { listen(port: .any) } else { onError?("Couldn't listen on the local network") }
             return
@@ -260,7 +310,11 @@ final class LanPushReceiver {
             }
         }
         l.newConnectionHandler = { [weak self] c in
-            Task { @MainActor in self?.accept(LineConnection(NWChannel(c, incoming: true), via: "LAN")) }
+            let ch = NWChannel(c)
+            ch.startIncoming { [weak self] lan in
+                guard lan else { return }
+                Task { @MainActor [weak self] in self?.accept(LineConnection(ch, via: "LAN", peer: ch.peer)) }
+            }
         }
         listener = l
         l.start(queue: .main)
@@ -276,9 +330,42 @@ final class LanPushReceiver {
 
     /// The user closed the code dialog.
     func cancelSession() {
+        if confirmWaiter != nil {
+            // Waiting for the confirm code: the session tells the sender and ends itself.
+            resumeConfirm(.cancel)
+            return
+        }
         if let c = current { Task { await c.close(after: [.cancel]) } }
         current = nil
         session = nil
+    }
+
+    // MARK: confirm code (shared/FORMAT.md → LAN transport, step 7)
+
+    enum ConfirmAnswer { case code(String), cancel, timeout }
+    private var confirmWaiter: CheckedContinuation<ConfirmAnswer, Never>?
+    private var confirmTimer: Task<Void, Never>?
+
+    /// The code the user typed from the sending device's screen.
+    func submitConfirm(_ code: String) { resumeConfirm(.code(code)) }
+
+    private func resumeConfirm(_ a: ConfirmAnswer) {
+        confirmTimer?.cancel(); confirmTimer = nil
+        let w = confirmWaiter
+        confirmWaiter = nil
+        w?.resume(returning: a)
+    }
+
+    private func waitConfirm(until deadline: Date) async -> ConfirmAnswer {
+        await withCheckedContinuation { cont in
+            confirmWaiter = cont
+            let left = max(0, deadline.timeIntervalSinceNow)
+            confirmTimer = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(left * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.resumeConfirm(.timeout)
+            }
+        }
     }
 
     /// A connection from the listener or the Bluetooth receiver.
@@ -305,10 +392,24 @@ final class LanPushReceiver {
                 if let code = step.code { onCode?(code, s.senderName.isEmpty ? "the other device" : s.senderName, c.via) }
                 let f = try await c.receive(timeout: s.timeout)
                 step = s.handle(f)
+                if step.askConfirm {
+                    // Decrypted, not delivered: the user types the code the sending device shows (3 tries, 3 minutes).
+                    let deadline = Date().addingTimeInterval(s.timeout)
+                    var wrong = false
+                    while step.askConfirm {
+                        onConfirm?(s.senderName.isEmpty ? "the other device" : s.senderName, c.via, c.peer, step.triesLeft ?? 0, wrong)
+                        switch await waitConfirm(until: deadline) {
+                        case .code(let t): step = s.confirm(t)
+                        case .cancel: step = s.rejectConfirm(timedOut: false)
+                        case .timeout: step = s.rejectConfirm(timedOut: true)
+                        }
+                        wrong = true
+                    }
+                }
                 if let p = step.payload {
                     try? await c.send(step.send)
                     delivered = true
-                    onPayload?(p, s.senderName, c.via)
+                    onPayload?(p, s.senderName, c.via, c.peer)
                     break
                 }
                 if step.done { why = step.error; try? await c.send(step.send); break }
@@ -321,6 +422,7 @@ final class LanPushReceiver {
             failed += 1
             if failed >= Push.maxFailedSessions { onTooMany?() }
         }
+        resumeConfirm(.cancel)
         guard current === c else { return } // cancelled by the user
         current = nil
         session = nil
@@ -379,7 +481,8 @@ final class LanPushBrowser: ObservableObject {
 /// types, then send. A scanned QR code needs no code: connect (its addresses, then Bluetooth) and send.
 @MainActor
 final class LanPushSend: ObservableObject {
-    enum Phase: Equatable { case idle, connecting, needCode, sending, sent, failed(String) }
+    /// `confirming`: the data went out; the receiver's user types this code there.
+    enum Phase: Equatable { case idle, connecting, needCode, sending, confirming(String), sent, failed(String) }
     enum Target { case lan(LanTarget), ble(BleTarget), qr(PushQrLink) }
     @Published var phase = Phase.idle
     private(set) var targetName = ""
@@ -469,7 +572,8 @@ final class LanPushSend: ObservableObject {
             do {
                 try await c.send(step.send)
                 if let e = step.error { await c.close(); fail(c, e); return }
-                let res = s.handle(try await c.receive(timeout: 180))
+                if let cc = step.confirm, conn === c { phase = .confirming(cc) }
+                let res = s.handle(try await c.receive(timeout: s.resultTimeout))
                 await c.close(after: res.send)
                 if let e = res.error { fail(c, e); return }
                 guard conn === c else { return }

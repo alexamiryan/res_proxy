@@ -79,11 +79,16 @@ func jsonStr(v any) string {
 // engineStart: {user, pass, spec: chain.Spec} → {port} or {error, code}.
 func engineStart(raw string) string {
 	var a struct {
-		User string     `json:"user"`
-		Pass string     `json:"pass"`
-		Spec chain.Spec `json:"spec"`
+		User string          `json:"user"`
+		Pass string          `json:"pass"`
+		Spec json.RawMessage `json:"spec"`
 	}
 	if err := json.Unmarshal([]byte(raw), &a); err != nil {
+		return jsonStr(map[string]string{"error": err.Error()})
+	}
+	// "hops" must be there ([] = direct): a request that lost it must not become a direct chain.
+	spec, err := chain.ParseSpec(a.Spec)
+	if err != nil {
 		return jsonStr(map[string]string{"error": err.Error()})
 	}
 	engMu.Lock()
@@ -106,7 +111,7 @@ func engineStart(raw string) string {
 		engCh = nil
 	}
 	engRtt, engRttN = 0, 0
-	ch, err := chain.Build(a.Spec, chain.Env{Exit: nodeExit{}, OnRtt: recordRtt})
+	ch, err := chain.Build(spec, chain.Env{Exit: nodeExit{}, OnRtt: recordRtt})
 	if err != nil {
 		return jsonStr(map[string]any{"error": err.Error(), "code": chain.ErrorCode(err), "port": engFr.Port()})
 	}
@@ -137,9 +142,12 @@ func engineRuleChain(raw string) string {
 	var a struct {
 		ID       string `json:"id"`
 		ShareVPN bool   `json:"shareVpn"`
-		chain.Spec
 	}
 	if err := json.Unmarshal([]byte(raw), &a); err != nil {
+		return err.Error()
+	}
+	spec, err := chain.ParseSpec([]byte(raw))
+	if err != nil {
 		return err.Error()
 	}
 	if a.ID == "" || strings.Contains(a.ID, "/") {
@@ -158,7 +166,7 @@ func engineRuleChain(raw string) string {
 		}
 		env.SharedWG = engCh.WG()
 	}
-	ch, err := chain.Build(a.Spec, env)
+	ch, err := chain.Build(spec, env)
 	if err != nil {
 		return err.Error()
 	}

@@ -126,8 +126,13 @@ final class TailnetTests: XCTestCase {
         let r = Tailnet.routesOffLocal(["10.0.0.0/8"], local: ["10.1.2.0/24"]).compactMap(Cidr.init)
         XCTAssertFalse(r.contains { $0.overlaps(Cidr("10.1.2.0/24")!) })
         XCTAssertTrue(r.contains { $0.contains(Cidr("10.1.3.0/24")!) })
-        // A local network wider than the route removes it; IPv6 likewise.
-        XCTAssertEqual(Tailnet.routesOffLocal(["192.168.1.0/24", "fd00:1::/64"], local: ["192.168.0.0/16", "fd00:1::/48"]), [])
+        // A local network wider than the route keeps it (audit K3: a hotspot on 10.0.0.0/8 must not take a 10.1.0.0/16
+        // route's addresses away from the tailnet); IPv6 likewise.
+        XCTAssertEqual(Tailnet.routesOffLocal(["192.168.1.0/24", "fd00:1::/64"], local: ["192.168.0.0/16", "fd00:1::/48"]),
+                       ["192.168.1.0/24", "fd00:1::/64"])
+        XCTAssertEqual(Tailnet.routesOffLocal(["10.1.0.0/16"], local: ["10.0.0.0/8"]), ["10.1.0.0/16"])
+        XCTAssertEqual(Tailnet.routesOffLocal(["192.168.50.0/24", "10.1.0.0/16"], local: ["10.0.0.0/8"]), ["192.168.50.0/24", "10.1.0.0/16"])
+        XCTAssertEqual(Tailnet.routesOffLocal(["192.168.0.0/23"], local: ["192.168.1.0/24"]), ["192.168.0.0/24"])
     }
 
     func testMullvadPeer() throws {

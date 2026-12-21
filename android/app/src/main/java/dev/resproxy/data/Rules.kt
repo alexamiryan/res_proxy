@@ -1,6 +1,6 @@
 package dev.resproxy.data
 
-import java.net.InetAddress
+import dev.resproxy.net.IpLiteral
 
 // Site rules (shared/FORMAT.md → Rules): which chains run next to the active one, and the matcher the relays ask.
 // Ported from iOS (ResProxyCore Chains.swift `rulePlan`, the Go relay's `compileRules` / `matchRule`); the shared
@@ -70,7 +70,9 @@ fun AppSettings.rulePlan(): RulePlan {
                 }
             }
         }
-        rules += RulePlan.Entry(r.match, target)
+        val match = r.match.mapNotNull(::normalizeMatch).distinct()
+        if (match.isEmpty()) continue
+        rules += RulePlan.Entry(match, target)
     }
     return RulePlan(rules, chainsOut, refused, shares, exitNode)
 }
@@ -127,12 +129,7 @@ class RuleMatcher(entries: List<RulePlan.Entry>) {
         companion object {
             /** An IP literal's bytes (IPv4-mapped IPv6 as IPv4), never a DNS lookup; null if [s] isn't one. */
             fun literal(s: String): ByteArray? {
-                val v4 = s.split('.')
-                if (v4.size == 4 && v4.all { p -> p.isNotEmpty() && p.length <= 3 && p.all(Char::isDigit) && p.toInt() <= 255 }) {
-                    return ByteArray(4) { v4[it].toInt().toByte() }
-                }
-                if (':' !in s || !s.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' || it == ':' || it == '.' }) return null
-                val b = runCatching { InetAddress.getByName(s).address }.getOrNull() ?: return null
+                val b = IpLiteral.parse(s) ?: return null
                 if (b.size == 16 && (0..9).all { b[it].toInt() == 0 } && b[10].toInt() == -1 && b[11].toInt() == -1) return b.copyOfRange(12, 16)
                 return b
             }
@@ -146,4 +143,47 @@ class RuleMatcher(entries: List<RulePlan.Entry>) {
             }
         }
     }
+}
+
+/**
+ * A typed rule entry → the stored entry, or null when it isn't a domain, IP or CIDR (shared/FORMAT.md → Rules,
+ * vector `rules.json` → `normalize`). Used by the rule editor and again by [rulePlan], so the relay never gets a path,
+ * URL or port (the iOS relay refused the whole table for one, B4).
+ */
+fun normalizeMatch(raw: String): String? {
+    var s = raw.trim().lowercase()
+    if (s.isEmpty()) return null
+    Regex("^[a-z][a-z0-9+.-]*://").find(s)?.let { s = s.substring(it.range.last + 1) }
+    // [v6]:port or [v6]
+    if (s.startsWith("[")) {
+        val end = s.indexOf(']')
+        if (end < 0) return null
+        val v6 = s.substring(1, end)
+        return v6.takeIf { ':' in it && IpLiteral.parse(it)?.size == 16 }
+    }
+    // ip/prefix
+    val slash = s.indexOf('/')
+    if (slash > 0) {
+        val a = s.substring(0, slash)
+        val p = s.substring(slash + 1)
+        val ip = IpLiteral.parse(a)
+        if (ip != null && p.isNotEmpty() && p.all { it in '0'..'9' }) {
+            return if (p.length <= 3 && p.toInt() <= ip.size * 8) "$a/${p.toInt()}" else null
+        }
+    }
+    val cut = s.indexOfFirst { it == '/' || it == '?' || it == '#' }
+    if (cut >= 0) s = s.substring(0, cut)
+    val at = s.lastIndexOf('@')
+    if (at >= 0) s = s.substring(at + 1)
+    if (s.count { it == ':' } == 1) s = s.substringBefore(':')
+    if (':' in s) return s.takeIf { IpLiteral.parse(it)?.size == 16 }
+    s = s.removePrefix("*.").removePrefix(".").removeSuffix(".")
+    if (s.isEmpty()) return null
+    if (IpLiteral.parseV4(s) != null) return s
+    val labels = s.split('.')
+    if (labels.all { l -> l.isNotEmpty() && l.all { it in '0'..'9' } }) return null // 999.1.1.1 and the like
+    val ok = labels.all { l ->
+        l.length in 1..63 && !l.startsWith('-') && !l.endsWith('-') && l.all { it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '_' }
+    }
+    return s.takeIf { ok }
 }

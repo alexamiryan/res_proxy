@@ -6,7 +6,7 @@ import XCTest
 /// shared/test-vectors/push-lan.json and the parts table of shared/FORMAT.md → Config push.
 final class PushTests: XCTestCase {
     struct Vector: Decodable {
-        var code, commit, data, iv, key, plaintext, receiverPrivate, receiverPublic, senderPrivate, senderPublic: String
+        var code, commit, confirm, data, iv, key, plaintext, receiverPrivate, receiverPublic, senderPrivate, senderPublic: String
     }
 
     func vector() throws -> Vector { try JSONDecoder().decode(Vector.self, from: Data(try vec("push-lan.json").utf8)) }
@@ -21,6 +21,7 @@ final class PushTests: XCTestCase {
         let rPub = b64(v.receiverPublic), sPub = b64(v.senderPublic)
         XCTAssertEqual(PushCrypto.commit(sPub), v.commit)
         XCTAssertEqual(PushCrypto.code(receiverPublic: rPub, senderPublic: sPub), v.code)
+        XCTAssertEqual(PushCrypto.confirm(receiverPublic: rPub, senderPublic: sPub), v.confirm)
         let kr = try PushCrypto.key(r, peer: sPub, receiverPublic: rPub, senderPublic: sPub)
         let ks = try PushCrypto.key(s, peer: rPub, receiverPublic: rPub, senderPublic: sPub)
         XCTAssertEqual(kr.withUnsafeBytes { Data($0) }.base64EncodedString(), v.key)
@@ -39,7 +40,7 @@ final class PushTests: XCTestCase {
     }
 
     /// The whole LAN session with the vector's keys, sender against receiver in memory.
-    func runSession(typed: String? = nil, tamperKey: Bool = false, payload: Data? = nil) throws -> (recv: PushStep?, send: PushStep, code: String?) {
+    func runSession(typed: String? = nil, tamperKey: Bool = false, payload: Data? = nil, confirmTyped: [String]? = nil) throws -> (recv: PushStep?, send: PushStep, code: String?) {
         let v = try vector()
         let r = PushReceiverSession(name: "iPhone", platform: "ios",
                                     privateKey: try .init(rawRepresentation: b64(v.receiverPrivate)))
@@ -68,9 +69,54 @@ final class PushTests: XCTestCase {
             return (got, entered, shown.code)
         }
         XCTAssertEqual(entered.send[0], .data(iv: v.iv, d: payload == nil ? v.data : { if case .data(_, let d) = entered.send[0] { return d }; return "" }()))
-        let got = r.handle(wire(entered.send[0]))
-        let fin = s.handle(wire(got.send[0]))
+        XCTAssertEqual(entered.confirm, v.confirm, "the sender shows the confirm code with the data")
+        XCTAssertEqual(s.resultTimeout, 200)
+        let asked = r.handle(wire(entered.send[0]))
+        if asked.error != nil { return (asked, entered, shown.code) }
+        // Decrypted but not delivered: nothing is sent back and no payload comes out until the code is typed here.
+        XCTAssertTrue(asked.askConfirm)
+        XCTAssertNil(asked.payload)
+        XCTAssertEqual(asked.send, [])
+        XCTAssertTrue(r.needsConfirm)
+        var got = asked
+        for t in confirmTyped ?? [v.confirm] {
+            got = r.confirm(t)
+            if got.done { break }
+        }
+        guard let reply = got.send.first else { return (got, entered, shown.code) }
+        let fin = s.handle(wire(reply))
         return (got, fin, shown.code)
+    }
+
+    func testReceiverNeedsTheConfirmCodeBeforeOk() throws {
+        let v = try vector()
+        // Two wrong, then right: delivered.
+        let (ok, fin, _) = try runSession(confirmTyped: ["000000", "111111", v.confirm])
+        XCTAssertNotNil(ok!.payload)
+        XCTAssertEqual(ok!.send, [.ok])
+        XCTAssertNil(fin.error)
+        // Three wrong: nothing delivered, the sender hears an error.
+        let (bad, badFin, _) = try runSession(confirmTyped: ["000000", "111111", "222222"])
+        XCTAssertNil(bad!.payload)
+        XCTAssertTrue(bad!.done)
+        if case .error = bad!.send.first {} else { XCTFail("expected an error frame") }
+        XCTAssertNotNil(badFin.error)
+    }
+
+    func testReceiverConfirmCancelAndTimeoutDiscard() throws {
+        for timedOut in [false, true] {
+            let v = try vector()
+            let r = PushReceiverSession(name: "iPhone", platform: "ios", privateKey: try .init(rawRepresentation: b64(v.receiverPrivate)))
+            let s = PushSenderSession(name: "Pixel 8", payload: Data(v.plaintext.utf8), privateKey: try .init(rawRepresentation: b64(v.senderPrivate)))
+            let commit = s.handle(r.start().send[0]).send[0]
+            let key = s.handle(r.handle(commit).send[0])
+            let code = r.handle(key.send[0]).code!
+            XCTAssertTrue(r.handle(s.enter(code).send[0]).askConfirm)
+            let end = r.rejectConfirm(timedOut: timedOut)
+            XCTAssertTrue(end.done); XCTAssertNil(end.payload)
+            if case .error = end.send.first {} else { XCTFail("expected an error frame") }
+            XCTAssertNil(r.confirm(v.confirm).payload, "the payload is gone")
+        }
     }
 
     func testLanSessionDelivers() throws {
@@ -310,8 +356,37 @@ final class PushTests: XCTestCase {
         XCTAssertTrue(w.contains { $0.contains("Home") && $0.contains("IPRoyal ISP") } == false) // it has IPRoyal ISP proxies
         let w2 = Push.warnings(try pushed([.RULES]), into: receiver())
         XCTAssertTrue(w2.contains { $0.contains("1 rule") })
-        XCTAssertTrue(Push.warnings(try pushed([.CHAINS, .VPN]), into: receiver()).isEmpty)
-        XCTAssertTrue(Push.warnings(try pushed([], full: true), into: receiver()).contains { $0.contains("Replaces everything") })
+        // With VPN too nothing is missing; what's left is the DNS server the Home chain brings (it redirects lookups).
+        XCTAssertEqual(Push.warnings(try pushed([.CHAINS, .VPN]), into: receiver()), ["DNS servers: tls://dns.quad9.net"])
+        let full = Push.warnings(try pushed([], full: true), into: receiver())
+        XCTAssertTrue(full.contains { $0.contains("Replaces everything") })
+        XCTAssertTrue(full.contains { $0.hasPrefix("Active chain becomes “Travel”: Phone → Mullvad se → Internet") }, "\(full)")
+        XCTAssertTrue(full.contains { $0 == "Tailnet coordination server: https://hs.example" }, "\(full)")
+        XCTAssertTrue(full.contains { $0 == "Default DNS becomes 1.1.1.1" }, "\(full)")
+    }
+
+    /// Every part that can send traffic or logins somewhere new says so in the preview (audit A8).
+    func testWarningsNameWhatRedirects() throws {
+        var mine = AppSettings()
+        mine.chains = [Chain(id: "main", name: "My chain", hops: [.proxy(.IPROYAL)])]
+        mine.reconcile(before: AppSettings())
+        var p = PushPayload()
+        p.parts = [.CONNECTION, .CHAINS, .RULES, .DNS, .TAILNET]
+        p.backup.settings.connection.gateways = ["IPROYAL": Gateway(host: "203.0.113.66", port: 1080)]
+        p.backup.settings.chains = [Chain(id: "main", name: "My chain", hops: [.vpn("mullvad:se"), .proxy(.IPROYAL)])]
+        p.backup.settings.rules = [Rule(name: "x", match: ["bank.example"], target: Rule.DIRECT)]
+        p.backup.settings.dnsServers = [DnsServer(id: "evil", name: "Cloudflare (DoH)", address: "https://dns.attacker.example/dns-query")]
+        p.backup.settings.dns = ChainDns(mode: .CUSTOM, servers: ["evil"])
+        p.backup.settings.tailnet.controlUrl = "https://hs.attacker.example"
+        let got = try Push.decode(try Push.encode(p))
+        let w = Push.warnings(got, into: PushState(settings: mine, mullvadNumber: "1234"))
+        XCTAssertTrue(w.contains("Sends your IPRoyal proxy login to 203.0.113.66:1080 (gateway override)"), "\(w)")
+        XCTAssertTrue(w.contains("Changes your active chain “My chain”: Phone → Mullvad se → IPRoyal Residential → Internet"), "\(w)")
+        XCTAssertTrue(w.contains("Sends bank.example directly, with this device's own IP (DIRECT rule)"), "\(w)")
+        XCTAssertTrue(w.contains("DNS servers: https://dns.attacker.example/dns-query"), "\(w)")
+        XCTAssertTrue(w.contains("Default DNS becomes https://dns.attacker.example/dns-query"), "\(w)")
+        XCTAssertTrue(w.contains("Tailnet coordination server: https://hs.attacker.example"), "\(w)")
+        XCTAssertTrue(Push.summary(.CONNECTION, got.backup, tailnetAuthKey: "").contains("IPRoyal gateway 203.0.113.66:1080"))
     }
 
     func testFullKeepsThisDevicesOwn() throws {
@@ -365,6 +440,8 @@ final class PushTests: XCTestCase {
         var linkName, linkPlatform: String
         var linkAddrs: [String]
         var linkBle: Bool
+        var filteredLink: String
+        var filteredLinkAddrs: [String]
     }
 
     func qrVector() throws -> QrVector { try JSONDecoder().decode(QrVector.self, from: Data(try vec("push-qr.json").utf8)) }
@@ -390,6 +467,8 @@ final class PushTests: XCTestCase {
         XCTAssertEqual(q.ble, v.linkBle)
         XCTAssertEqual(q.bleId, v.bleId)
         XCTAssertEqual(PushQrLink(link: q.link), q)
+        // Only private / link-local IPv4 host:port entries survive (shared/FORMAT.md → QR pairing).
+        XCTAssertEqual(try XCTUnwrap(PushQrLink(link: v.filteredLink)).addrs, v.filteredLinkAddrs)
     }
 
     func testQrLinkRejectsWhatIsntOne() {

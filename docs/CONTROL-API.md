@@ -37,6 +37,11 @@ The controller's private key must never be installed on the phone.
    {"clients":[{"sha256":"lowercase SHA-256 of exact client certificate DER","role":"control"}]}
    ```
 
+   If a fingerprint appears more than once, the first entry decides (TLS, every request and queued dispatch use the
+   same rule); an entry with a role other than `read` / `control` pairs nothing. The script refuses to write when it
+   can't read the existing policy (only a missing file counts as "no policy"), so a failed read never replaces the
+   other pairings.
+
 3. Turn on **Enable RPC** at the bottom of ResProxy Settings, with Tailnet enabled.
    Pairing alone never enables RPC. A valid policy plus the enabled switch creates the
    listener without restarting the node. No policy means no listener.
@@ -167,8 +172,8 @@ A duplicate same-client/key/command/body returns the same receipt; a different p
 or client using that key gets 409. Location uses the same session-restoration/live-apply
 path as the UI. VPN settings use the existing upstream-rebuild watcher.
 
-Receipts and deduplication are in-memory for **10 minutes**, at most 256 retained
-receipts and 16 queued controls. Queue dispatch expires after 30 seconds. A bridge/node
+Receipts and deduplication are in-memory for **10 minutes**, at most 64 retained
+receipts per client certificate (1024 in all) and 16 queued controls. Queue dispatch expires after 30 seconds. A bridge/node
 restart loses receipts; use instanceId/status to reconcile, and do not automatically
 replay ambiguous rotate commands. No exactly-once guarantee spans crashes. A dispatching
 receipt can remain uncertain after an interruption. The control center must serialize

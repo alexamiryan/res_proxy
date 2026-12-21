@@ -102,7 +102,9 @@ fun AppSettings.importChain(share: ChainShare, profiles: List<VpnProfile>): Trip
     c = c.copy(name = name)
     var list = profiles
     val p = share.vpnProfile
-    val i = c.hops.indexOfFirst { it.hopKind == HopKind.VPN }
+    // Only a hop that names an imported profile takes the link's profile: a Mullvad hop stays Mullvad (G2), else the
+    // saved chain would tunnel through the link author's server while the preview said "Mullvad".
+    val i = c.hops.indexOfFirst { it.hopKind == HopKind.VPN && VpnExit.parse(it.vpn) is VpnExit.Imported }
     if (p != null && i >= 0) {
         val same = list.firstOrNull { it.config.trim() == p.config.trim() }
         val id = same?.id ?: VpnProfile(name = p.name, config = p.config).also { list = list + it }.id

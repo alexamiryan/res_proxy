@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -145,26 +144,35 @@ func (s *state) probeTo(target string) (int, error) {
 }
 
 func TestNativeMessaging(t *testing.T) {
-	var in, out bytes.Buffer
+	// Pipes, not buffers: the replies are written by the request goroutines, and reading through the pipe waits for
+	// them (reading a bytes.Buffer they still write raced).
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan struct{})
+	go func() { serve(inR, outW); close(done) }()
 	msg := func(v any) {
 		b, _ := json.Marshal(v)
-		binary.Write(&in, binary.LittleEndian, uint32(len(b)))
-		in.Write(b)
+		binary.Write(inW, binary.LittleEndian, uint32(len(b)))
+		inW.Write(b)
 	}
 	msg(map[string]any{"id": 1, "cmd": "hello"})
 	msg(map[string]any{"id": 2, "cmd": "nope"})
-	serve(&in, &out)
-	time.Sleep(100 * time.Millisecond)
 	got := map[int]map[string]any{}
-	for out.Len() > 0 {
+	for len(got) < 2 {
 		var n uint32
-		binary.Read(&out, binary.LittleEndian, &n)
+		if err := binary.Read(outR, binary.LittleEndian, &n); err != nil {
+			t.Fatal(err)
+		}
 		b := make([]byte, n)
-		out.Read(b)
+		if _, err := io.ReadFull(outR, b); err != nil {
+			t.Fatal(err)
+		}
 		var m map[string]any
 		json.Unmarshal(b, &m)
 		got[int(m["id"].(float64))] = m
 	}
+	inW.Close()
+	<-done
 	if got[1]["ok"] != true || got[1]["version"] == nil {
 		t.Fatalf("hello: %v", got[1])
 	}

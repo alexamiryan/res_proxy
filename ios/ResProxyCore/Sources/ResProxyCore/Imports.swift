@@ -71,6 +71,14 @@ public struct ChainShare: Codable, Equatable, Sendable {
     }
 }
 
+public extension ChainShare {
+    /// The link's VPN profile when the chain will use it (its VPN hop names an imported profile), else nil.
+    var usedProfile: VpnProfile? {
+        guard let p = vpnProfile, let h = chain.hop(.VPN), case .imported? = VpnExit.parse(h.vpn) else { return nil }
+        return p
+    }
+}
+
 public extension AppSettings {
     /// The share link's content for chain c: saved DNS servers become their addresses, a static proxy pick is dropped
     /// (the receiver picks its own), `profile` = the VPN hop's profile when the user chose to include it.
@@ -100,7 +108,10 @@ public extension AppSettings {
         }
         c.name = name
         var list = profiles
-        if let p = share.vpnProfile, let i = c.hops.firstIndex(where: { $0.kind == .VPN }) {
+        // The link's profile replaces only a hop that names an imported profile: never a Mullvad hop (the preview
+        // says "Mullvad se"; the saved chain must not tunnel through the link author's server instead).
+        if let p = share.vpnProfile, let i = c.hops.firstIndex(where: { $0.kind == .VPN }),
+           case .imported? = VpnExit.parse(c.hops[i].vpn) {
             let norm = { (s: String) in s.trimmingCharacters(in: .whitespacesAndNewlines) }
             if let same = list.first(where: { norm($0.config) == norm(p.config) }) {
                 c.hops[i].vpn = VpnExit.imported(id: same.id).stringValue

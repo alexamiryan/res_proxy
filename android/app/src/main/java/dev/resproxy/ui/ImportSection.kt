@@ -204,7 +204,14 @@ private fun ChainImport(s: AppSettings, share: ChainShare, onAdd: (use: Boolean)
             Text("↓ Internet", style = MaterialTheme.typography.bodySmall)
             Text("DNS: " + if (ch.dns.mode == "CUSTOM") ch.dns.servers.joinToString(", ") else s.dnsLabel(ch.dns), style = MaterialTheme.typography.bodySmall)
             Text("If the IP fails: " + if (ch.warnOnly) "warn only" else "block traffic", style = MaterialTheme.typography.bodySmall)
-            share.vpnProfile?.let { Text("Includes the VPN profile “${it.name}” (with its private key).", style = MaterialTheme.typography.bodySmall) }
+            if (ch.usesTailnet) Text("Tailnet: on", style = MaterialTheme.typography.bodySmall)
+            // The profile is used only by a hop naming an imported profile (a Mullvad hop stays Mullvad).
+            share.vpnProfile?.takeIf { ch.hop(HopKind.VPN)?.let { h -> VpnExit.parse(h.vpn) } is VpnExit.Imported }?.let { p ->
+                val endpoint = p.config.lines().map { it.trim() }.firstOrNull { it.lowercase().startsWith("endpoint") }
+                    ?.substringAfter('=', "")?.trim().orEmpty()
+                Text("Includes the VPN profile “${p.name}” (with its private key)" + (if (endpoint.isNotEmpty()) ", server $endpoint." else "."),
+                    style = MaterialTheme.typography.bodySmall)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilledTonalButton(onClick = { onAdd(true) }) { Text("Add and use") }
                 OutlinedButton(onClick = { onAdd(false) }) { Text("Add") }

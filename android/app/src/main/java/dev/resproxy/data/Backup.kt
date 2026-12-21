@@ -41,6 +41,7 @@ class WrongPassphraseException : IOException("Wrong passphrase or damaged backup
 object BackupCrypto {
     const val PREFIX = "resproxy-backup-v1:"
     private const val ITERATIONS = 210_000
+    const val MAX_ITERATIONS = 1_000_000
 
     @Serializable
     private data class Envelope(val kdf: String, val iter: Int, val salt: String, val iv: String, val data: String)
@@ -66,6 +67,8 @@ object BackupCrypto {
             json.decodeFromString(Envelope.serializer(), String(unb64(t.removePrefix(PREFIX).filterNot(Char::isWhitespace)), Charsets.UTF_8))
         }.getOrElse { throw IOException("Damaged backup") }
         if (env.kdf != "pbkdf2-sha256") throw IOException("Unsupported backup format")
+        // A crafted file with a huge count would hang the import in PBKDF2 (K9).
+        if (env.iter < 1 || env.iter > MAX_ITERATIONS) throw IOException("This backup uses settings this app doesn't support")
         val plain = try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key(passphrase, unb64(env.salt), env.iter), GCMParameterSpec(128, unb64(env.iv)))

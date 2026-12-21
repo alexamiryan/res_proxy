@@ -114,10 +114,16 @@ class ReputationTest {
         assertFalse(Dnsbl.interpret(SourceId.DNSBL_SPAMHAUS, listOf("127.255.255.254")).ok)
         assertEquals(true, Dnsbl.interpret(SourceId.DNSBL_SPAMCOP, listOf("127.0.0.2")).listed)
 
-        var queried = ""
-        val miss = Dnsbl.lookup(SourceId.DNSBL_SPAMCOP, "bl.spamcop.net", "1.2.3.4") { queried = it; throw UnknownHostException() }
-        assertEquals("4.3.2.1.bl.spamcop.net", queried)
+        val queried = mutableListOf<String>()
+        val miss = Dnsbl.lookup(SourceId.DNSBL_SPAMCOP, "bl.spamcop.net", "1.2.3.4") {
+            queried += it
+            if (it.startsWith("2.0.0.127.")) listOf("127.0.0.2") else throw UnknownHostException()
+        }
+        assertEquals(listOf("2.0.0.127.bl.spamcop.net", "4.3.2.1.bl.spamcop.net"), queried)
         assertEquals(false, miss.listed)
+        assertTrue(miss.ok)
+        // D2: no DNS at all is a failed source, not "not listed".
+        assertFalse(Dnsbl.lookup(SourceId.DNSBL_SPAMCOP, "bl.spamcop.net", "1.2.3.4") { throw UnknownHostException() }.ok)
         assertFalse(Dnsbl.lookup(SourceId.DNSBL_SPAMCOP, "bl.spamcop.net", "2001:db8::1").ok)
         assertEquals(Verdict.BAD, ReputationAggregator.aggregate(ip, clean() + xbl).verdict)
     }

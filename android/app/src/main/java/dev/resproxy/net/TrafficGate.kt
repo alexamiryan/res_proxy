@@ -35,9 +35,8 @@ class TrafficGate {
 /** Local-network targets that the relay connects to directly (LAN bypass) instead of through the proxy. */
 object LanTargets {
     private val SUFFIXES = listOf(".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".fritz.box")
-    private val IPV4 = Regex("""\d{1,3}(\.\d{1,3}){3}""")
-
-    fun isIpLiteral(host: String) = IPV4.matches(host) || ':' in host
+    /** A numeric IPv4 / IPv6 literal (brackets allowed); never a name, so never a DNS lookup (J1). */
+    fun isIpLiteral(host: String) = IpLiteral.isLiteral(host)
 
     /** Names that only the local network can resolve: single labels (`nas`) and local suffixes (`printer.local`). */
     fun isLocalName(host: String): Boolean {
@@ -58,7 +57,7 @@ object LanTargets {
      * the network's own DNS (this app is outside the VPN); public names are never resolved here, so no DNS leak.
      */
     fun resolve(host: String, lookup: (String) -> Array<InetAddress> = InetAddress::getAllByName): InetAddress? = when {
-        isIpLiteral(host) -> runCatching { InetAddress.getByName(host.removeSurrounding("[", "]")) }.getOrNull()?.takeIf(::isPrivate)
+        isIpLiteral(host) -> IpLiteral.address(host)?.takeIf(::isPrivate)
         isLocalName(host) -> runCatching { lookup(host) }.getOrNull()?.firstOrNull(::isPrivate)
         else -> null
     }

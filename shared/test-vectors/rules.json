@@ -102,11 +102,38 @@
         "rules": [{"id": "r1", "match": ["2001:db8::/32", "192.0.2.7", "*.wild.example"], "target": "BLOCK"}]
       },
       "plan": {
-        "rules": [{"match": ["2001:db8::/32", "192.0.2.7", "*.wild.example"], "target": "BLOCK"}],
+        "rules": [{"match": ["2001:db8::/32", "192.0.2.7", "wild.example"], "target": "BLOCK"}],
         "chains": [], "refused": [], "sharesVpn": [], "exitNode": null
       },
       "match": {"2001:db8:1::5": "BLOCK", "[2001:db8::9]": "BLOCK", "2001:db9::1": null, "192.0.2.7": "BLOCK", "192.0.2.8": null,
         "wild.example": "BLOCK", "a.wild.example": "BLOCK"}
     }
+  ],
+  "normalizeComment": "normalizeMatch (shared/FORMAT.md → Rules): a typed match entry → the stored entry, null = dropped.",
+  "normalize": [
+    {"in": "Example.COM", "out": "example.com"},
+    {"in": "https://example.com/login?x=1", "out": "example.com"},
+    {"in": "example.com/login", "out": "example.com"},
+    {"in": "*.example.com", "out": "example.com"},
+    {"in": ".example.com.", "out": "example.com"},
+    {"in": "example.com:443", "out": "example.com"},
+    {"in": "user@example.com", "out": "example.com"},
+    {"in": "10.1.0.0/16", "out": "10.1.0.0/16"},
+    {"in": "10.1.0.0/33", "out": null},
+    {"in": "10.1.2.3", "out": "10.1.2.3"},
+    {"in": "10.1.2.3:8080", "out": "10.1.2.3"},
+    {"in": "http://10.0.0.1/admin", "out": "10.0.0.1"},
+    {"in": "2001:db8::/32", "out": "2001:db8::/32"},
+    {"in": "[2001:db8::1]:443", "out": "2001:db8::1"},
+    {"in": "2001:DB8::1", "out": "2001:db8::1"},
+    {"in": "999.1.1.1", "out": null},
+    {"in": "", "out": null},
+    {"in": "   ", "out": null},
+    {"in": "exa mple.com", "out": null},
+    {"in": "bücher.de", "out": null},
+    {"in": "nas", "out": "nas"},
+    {"in": "a..b", "out": null},
+    {"in": "-", "out": null},
+    {"in": "xn--bcher-kva.de", "out": "xn--bcher-kva.de"}
   ]
 }

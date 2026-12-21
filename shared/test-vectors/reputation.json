@@ -1,0 +1,275 @@
+{
+  "comment": "Reputation verdict (shared/FORMAT.md → Reputation verdict). verdict: source results → verdict; dnsbl: one DNSBL's lookup (answers null = no answer / NXDOMAIN / lookup failed) and its test entry 127.0.0.2 (control) → listed | clean | failed; echo: IP-echo body → the exit IP, null = not an IP (the check fails).",
+  "verdict": [
+    {
+      "name": "nothing answered",
+      "results": [
+        {
+          "source": "IPAPI_IS",
+          "ok": false
+        },
+        {
+          "source": "DNSBL_SPAMCOP",
+          "ok": false
+        }
+      ],
+      "verdict": "UNKNOWN"
+    },
+    {
+      "name": "only ip-api.com, clean",
+      "results": [
+        {
+          "source": "IP_API",
+          "ok": true
+        },
+        {
+          "source": "IPAPI_IS",
+          "ok": false
+        },
+        {
+          "source": "PROXYCHECK",
+          "ok": false
+        }
+      ],
+      "verdict": "UNKNOWN"
+    },
+    {
+      "name": "only DNSBLs, not listed",
+      "results": [
+        {
+          "source": "DNSBL_SPAMHAUS",
+          "ok": true,
+          "listed": false
+        },
+        {
+          "source": "DNSBL_SPAMCOP",
+          "ok": true,
+          "listed": false
+        },
+        {
+          "source": "DNSBL_BARRACUDA",
+          "ok": true,
+          "listed": false
+        },
+        {
+          "source": "DNSBL_UCEPROTECT",
+          "ok": true,
+          "listed": false
+        }
+      ],
+      "verdict": "UNKNOWN"
+    },
+    {
+      "name": "ipapi.is clean plus DNSBLs",
+      "results": [
+        {
+          "source": "IPAPI_IS",
+          "ok": true
+        },
+        {
+          "source": "DNSBL_SPAMCOP",
+          "ok": true,
+          "listed": false
+        }
+      ],
+      "verdict": "CLEAN"
+    },
+    {
+      "name": "proxycheck alone, low risk",
+      "results": [
+        {
+          "source": "PROXYCHECK",
+          "ok": true,
+          "score": 10
+        }
+      ],
+      "verdict": "CLEAN"
+    },
+    {
+      "name": "AbuseIPDB alone, zero",
+      "results": [
+        {
+          "source": "ABUSEIPDB",
+          "ok": true,
+          "score": 0
+        }
+      ],
+      "verdict": "CLEAN"
+    },
+    {
+      "name": "ip-api.com alone says hosting",
+      "results": [
+        {
+          "source": "IP_API",
+          "ok": true,
+          "datacenter": true
+        }
+      ],
+      "verdict": "SUSPICIOUS"
+    },
+    {
+      "name": "a DNSBL listing alone",
+      "results": [
+        {
+          "source": "DNSBL_SPAMHAUS",
+          "ok": true,
+          "listed": true
+        }
+      ],
+      "verdict": "BAD"
+    },
+    {
+      "name": "proxycheck risk 70",
+      "results": [
+        {
+          "source": "PROXYCHECK",
+          "ok": true,
+          "score": 70
+        },
+        {
+          "source": "IPAPI_IS",
+          "ok": true
+        }
+      ],
+      "verdict": "SUSPICIOUS"
+    },
+    {
+      "name": "Tor exit",
+      "results": [
+        {
+          "source": "IPAPI_IS",
+          "ok": true,
+          "tor": true
+        }
+      ],
+      "verdict": "BAD"
+    }
+  ],
+  "dnsbl": [
+    {
+      "name": "listed",
+      "source": "DNSBL_SPAMCOP",
+      "answers": [
+        "127.0.0.2"
+      ],
+      "control": [
+        "127.0.0.2"
+      ],
+      "result": "listed"
+    },
+    {
+      "name": "not listed",
+      "source": "DNSBL_SPAMCOP",
+      "answers": null,
+      "control": [
+        "127.0.0.2"
+      ],
+      "result": "clean"
+    },
+    {
+      "name": "resolver down: control fails too",
+      "source": "DNSBL_BARRACUDA",
+      "answers": null,
+      "control": null,
+      "result": "failed"
+    },
+    {
+      "name": "resolver answers every name with a public address",
+      "source": "DNSBL_UCEPROTECT",
+      "answers": [
+        "198.51.100.7"
+      ],
+      "control": [
+        "198.51.100.7"
+      ],
+      "result": "failed"
+    },
+    {
+      "name": "answer outside 127/8 while the control works",
+      "source": "DNSBL_SPAMCOP",
+      "answers": [
+        "10.0.0.2"
+      ],
+      "control": [
+        "127.0.0.2"
+      ],
+      "result": "failed"
+    },
+    {
+      "name": "Spamhaus refused (public resolver)",
+      "source": "DNSBL_SPAMHAUS",
+      "answers": [
+        "127.255.255.254"
+      ],
+      "control": [
+        "127.255.255.254"
+      ],
+      "result": "failed"
+    },
+    {
+      "name": "Spamhaus PBL only",
+      "source": "DNSBL_SPAMHAUS",
+      "answers": [
+        "127.0.0.10"
+      ],
+      "control": [
+        "127.0.0.2",
+        "127.0.0.10"
+      ],
+      "result": "clean"
+    },
+    {
+      "name": "Spamhaus SBL",
+      "source": "DNSBL_SPAMHAUS",
+      "answers": [
+        "127.0.0.2",
+        "127.0.0.10"
+      ],
+      "control": [
+        "127.0.0.2"
+      ],
+      "result": "listed"
+    },
+    {
+      "name": "last octet looks listed but not 127/8",
+      "source": "DNSBL_SPAMHAUS",
+      "answers": [
+        "10.0.0.2"
+      ],
+      "control": [
+        "127.0.0.2"
+      ],
+      "result": "failed"
+    }
+  ],
+  "echo": [
+    {
+      "in": "203.0.113.9\n",
+      "out": "203.0.113.9"
+    },
+    {
+      "in": " 2001:db8::1 ",
+      "out": "2001:db8::1"
+    },
+    {
+      "in": "dead",
+      "out": null
+    },
+    {
+      "in": "<html>blocked</html>",
+      "out": null
+    },
+    {
+      "in": "",
+      "out": null
+    },
+    {
+      "in": "999.1.1.1",
+      "out": null
+    },
+    {
+      "in": "1.2.3.4 5.6.7.8",
+      "out": null
+    }
+  ]
+}

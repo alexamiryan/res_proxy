@@ -129,7 +129,7 @@ class TailnetTest {
                 assertEquals(host, 4, (e as SocksRefusedException).code)
             }
             // Same while the tailnet is on but not running yet.
-            val down = LocalSocksServer(upstream(), gate = TrafficGate().apply { open() }, tailnet = { Tailnet.Down }).start()
+            val down = LocalSocksServer(upstream(), gate = TrafficGate().apply { open() }, tailnet = { Tailnet.Down.EMPTY }).start()
             try {
                 assertEquals(4, (runCatching { socks(down.port, "100.101.1.2") }.exceptionOrNull() as SocksRefusedException).code)
                 // Names need the node: with the node down they go the normal way.

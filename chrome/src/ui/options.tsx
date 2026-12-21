@@ -9,6 +9,7 @@ import { baseUsername, buildEndpoint, parseProxyLine, presetOf, profileFrom } fr
 import { balanceSummary, fmtDate, hasBalanceApi } from '../core/providers'
 import { type MullvadDeviceInfo, parseWireGuard, wgEndpoint } from '../core/vpn'
 import { normalizeSite } from '../core/pac'
+import { placeholderKeys } from '../core/mask'
 import type { BackupPreview, HelperInfo, UiState } from '../shared/protocol'
 import { formatBytes, send, useUiState } from './api'
 import { Confirm, ErrorText, Group, Hint, NumberField, Row, Segmented, SwitchRow, TextField } from './components'
@@ -443,7 +444,7 @@ function VpnPage({ state }: { state: UiState }) {
       <Group title="WireGuard profiles">
         {state.vpnProfiles.map((p) => {
           let ep = ''
-          try { ep = wgEndpoint(parseWireGuard(p.config)) } catch (e) { ep = (e as Error).message }
+          try { ep = wgEndpoint(parseWireGuard(placeholderKeys(p.config))) } catch (e) { ep = (e as Error).message }
           const ms = latency?.[`wg:${p.id}`]
           return (
             <Row title={p.name || 'WireGuard'} sub={ep}>
@@ -534,7 +535,8 @@ function ProfileEditor({ profile, onClose }: { profile: VpnProfile; onClose: () 
   const [config, setConfig] = useState(profile.config)
   const [err, setErr] = useState('')
   const save = () => {
-    try { parseWireGuard(config) } catch (e) { setErr((e as Error).message); return }
+    // Keys arrive masked (the worker puts the stored ones back): validate the rest.
+    try { parseWireGuard(placeholderKeys(config)) } catch (e) { setErr((e as Error).message); return }
     void send({ type: 'saveVpnProfile', profile: { id: profile.id, name: name.trim() || 'WireGuard', config } }).then(onClose, (e: Error) => setErr(e.message))
   }
   return (
@@ -689,6 +691,14 @@ function BackupPage({ state }: { state: UiState }) {
           </div>
         </div>
       </Group>
+      {state.secretsError && (
+        <Group title="Saved accounts can't be read">
+          <div class="form">
+            <p class="hint warn">{state.secretsError}. If this stays after restarting the browser, the encryption key is gone: import a backup, or clear the saved accounts and add them again.</p>
+            <div class="actions"><button class="btn danger" onClick={() => void send({ type: 'resetSecrets' })}>Clear saved accounts</button></div>
+          </div>
+        </Group>
+      )}
       {mode === 'export' && <ExportBox deviceName={state.mullvad?.deviceName ?? ''} onClose={() => setMode('idle')} />}
       {mode === 'import' && <ImportBox onClose={() => setMode('idle')} />}
     </>

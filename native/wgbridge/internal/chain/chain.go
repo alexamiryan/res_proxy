@@ -216,6 +216,10 @@ func (c *Chain) SetProxy(ep Endpoint) error {
 		return errors.New("this chain has no proxy")
 	}
 	c.proxy = &ep
+	// DoH / DoT connections opened through the old session would keep its exit IP (and hang if it died).
+	if r, ok := c.res.(interface{ closeIdle() }); ok {
+		r.closeIdle()
+	}
 	return nil
 }
 
@@ -226,8 +230,21 @@ func (c *Chain) Close() {
 	}
 }
 
-// Dial connects to target (host:port) through the whole chain.
+// Dial connects to target (host:port) through the whole chain. When the chain doesn't end in a proxy, the target's own
+// answers (refused, reset, unreachable, no such name) come back as a RefusedError like a proxy's refusal: a closed port
+// is the site's problem, not a broken hop to repair.
 func (c *Chain) Dial(ctx context.Context, target string) (net.Conn, error) {
+	if host, _, err := net.SplitHostPort(target); err != nil || !ValidTargetHost(host) {
+		return nil, &RefusedError{Msg: "not a valid host name"}
+	}
+	conn, err := c.dial(ctx, target)
+	if err != nil && c.Last() != KindProxy {
+		err = asTarget(target, err)
+	}
+	return conn, err
+}
+
+func (c *Chain) dial(ctx context.Context, target string) (net.Conn, error) {
 	if c.res != nil {
 		host, port, err := net.SplitHostPort(target)
 		if err != nil {
@@ -322,7 +339,7 @@ func probeWith(dial func(ctx context.Context, target string) (net.Conn, error)) 
 	if _, err := io.WriteString(c, "GET /generate_204 HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n"); err != nil {
 		return 0, err
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(c, maxHeaderBytes)), nil)
 	if err != nil {
 		return 0, fmt.Errorf("no response through the chain: %w", err)
 	}

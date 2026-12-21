@@ -99,7 +99,7 @@ data class WireGuardConfig(
                     "[interface]" -> when (k) {
                         "privatekey" -> privateKey = key(v)
                         "address" -> addresses += v.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-                        "dns" -> dns += v.split(',').map { it.trim() }.filter { isIpv4Literal(it) || it.contains(':') }
+                        "dns" -> dns += v.split(',').map { it.trim() }.filter { IpLiteral.isLiteral(it) }
                         "mtu" -> mtu = v.toIntOrNull() ?: mtu
                     }
                     "[peer]" -> peer?.put(k, v)

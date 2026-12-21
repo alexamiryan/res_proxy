@@ -51,7 +51,15 @@ final class RuleRunner {
             return
         }
         if first || force { log.info("rules: \(next.rules.count) rule(s), \(next.chains.count) other chain(s)") } else { log.info("rules changed") }
-        do { _ = try await Bridge.call("rules", ["rules": table]) } catch { log.warning("rules: \(error.localizedDescription)") }
+        do {
+            let r = try await Bridge.call("rules", ["rules": table])
+            // The relay skips entries it can't parse (the rest applies) and says how many (in the reply or its status).
+            var skipped = (r["rulesSkipped"] as? NSNumber)?.intValue
+            if skipped == nil { skipped = ((try? await Bridge.call("status"))?["rulesSkipped"] as? NSNumber)?.intValue }
+            let n = skipped ?? 0
+            if n > 0 { log.warning("rules: \(n) entr\(n == 1 ? "y" : "ies") the relay couldn't read were skipped") }
+            tc.update { $0.rulesSkipped = n > 0 ? n : nil }
+        } catch { log.warning("rules: \(error.localizedDescription)") }
         // Chains no longer used: stop them. All others are rebuilt (cheap; their IP is checked again).
         for id in states.keys where specs[id] == nil && errors[id] == nil {
             checks[id]?.cancel(); checks[id] = nil
@@ -99,6 +107,7 @@ final class RuleRunner {
         builtKey = nil
         plan = RulePlan()
         states = [:]
+        tc.update { $0.rulesSkipped = nil }
         publish()
     }
 

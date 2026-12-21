@@ -127,9 +127,12 @@ final class TailnetNode {
             try? FileManager.default.createDirectory(at: store.tailnetDir, withIntermediateDirectories: true)
             try? Data("\(nowMs()) \(crashes)".utf8).write(to: startingMarker)
             do {
+                // Throws while the Keychain can't be read (before the first unlock): retried like a failed start,
+                // never a new key that would orphan the node's saved state.
+                let stateKey = try store.tailnetStateKey()
                 _ = try await Bridge.call("tailnetStart", [
                     "dir": store.tailnetDir.path, "hostname": next.hostname, "authKey": next.authKey,
-                    "controlUrl": next.controlUrl, "stateKey": store.tailnetStateKey(), "acceptRoutes": next.acceptRoutes,
+                    "controlUrl": next.controlUrl, "stateKey": stateKey, "acceptRoutes": next.acceptRoutes,
                     "exitNode": desiredExit,
                 ])
                 exitSet = desiredExit

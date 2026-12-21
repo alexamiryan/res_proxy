@@ -313,7 +313,10 @@ public enum Push {
         case .CONNECTION:
             let c = s.connection
             let life = c.lifetimeMinutes >= 1440 ? "\(c.lifetimeMinutes / 1440) d" : "\(c.lifetimeMinutes) min"
-            return c.protocol.rawValue + (c.sticky ? " · sticky \(life)" : " · new IP per connection")
+            let gw = c.gateways.keys.sorted().compactMap { k in
+                c.gateways[k].flatMap { g in g.host.isEmpty ? nil : "\(Provider(rawValue: k)?.label ?? k) gateway \(g.host):\(g.port)" }
+            }
+            return c.protocol.rawValue + (c.sticky ? " · sticky \(life)" : " · new IP per connection") + gw.map { " · " + $0 }.joined()
         }
     }
 
@@ -346,8 +349,76 @@ public enum Push {
                 out.append("\(missing.count == 1 ? "1 rule uses a chain" : "\(missing.count) rules use chains") this device doesn't have: skipped until you add it, or send Chains too")
             }
         }
+        out += redirects(p, into: s, after: after)
         if p.full { out.append("Replaces everything here and disconnects") }
         return out
+    }
+
+    /// What in `p` sends traffic or logins somewhere new (shared/FORMAT.md → Config push → Preview): gateway overrides,
+    /// a replaced active chain, DIRECT rules, DNS servers and mode, the tailnet's coordination server.
+    static func redirects(_ p: PushPayload, into s: PushState, after: PushState) -> [String] {
+        var out: [String] = []
+        let x = p.backup.settings, mine = s.settings
+        if p.has(.CONNECTION) {
+            for k in x.connection.gateways.keys.sorted() {
+                guard let g = x.connection.gateways[k], !g.host.trimmingCharacters(in: .whitespaces).isEmpty,
+                      mine.connection.gateways[k] != g else { continue }
+                let name = Provider(rawValue: k)?.label ?? k
+                out.append("Sends your \(name) proxy login to \(g.host):\(g.port) (gateway override)")
+            }
+        }
+        if p.has(.CHAINS) || p.full {
+            let before = mine.chain, now = after.settings.chain
+            if now.id == before.id && now.hops != before.hops {
+                out.append("Changes your active chain “\(now.name)”: \(route(now))")
+            } else if now.id != before.id && p.full {
+                out.append("Active chain becomes “\(now.name)”: \(route(now))")
+            }
+        }
+        if p.has(.RULES) {
+            let direct = x.rules.filter { $0.enabled && $0.target == Rule.DIRECT }.flatMap { $0.match }
+            if !direct.isEmpty {
+                let shown = direct.prefix(5).joined(separator: ", ") + (direct.count > 5 ? " +\(direct.count - 5)" : "")
+                out.append("Sends \(shown) directly, with this device's own IP (DIRECT rule)")
+            }
+        }
+        if p.has(.DNS) || p.has(.CHAINS) {
+            let named = p.has(.DNS) ? x.dnsServers : x.dnsServers.filter { d in x.chains.contains { $0.dns.servers.contains(d.id) } }
+            let addrs = named.map(\.address).filter { a in !mine.dnsServers.contains { $0.address == a } }
+            if !addrs.isEmpty { out.append("DNS servers: \(addrs.joined(separator: ", "))") }
+            if p.has(.DNS) && x.dns != mine.dns {
+                let mode: String
+                switch x.dns.mode {
+                case .AUTO, .DEFAULT: mode = "Automatic"
+                case .TAILNET: mode = "Tailnet DNS"
+                case .CUSTOM:
+                    let list = x.dns.servers.map { e in x.dnsServers.first { $0.id == e }?.address ?? e }
+                    mode = list.isEmpty ? "Automatic" : list.joined(separator: ", ")
+                }
+                out.append("Default DNS becomes \(mode)")
+            }
+        }
+        if p.has(.TAILNET) && x.tailnet.controlUrl != mine.tailnet.controlUrl {
+            out.append("Tailnet coordination server: \(x.tailnet.controlUrl.isEmpty ? "Tailscale" : x.tailnet.controlUrl)")
+        }
+        return out
+    }
+
+    /// "Phone → Mullvad se → IPRoyal Residential → Internet".
+    static func route(_ c: Chain) -> String {
+        let hops = c.hops.map { h -> String in
+            switch h.kind {
+            case .EXIT: return "exit node " + (h.exitNodeName.isEmpty ? h.exitNode : h.exitNodeName)
+            case .VPN:
+                switch VpnExit.parse(h.vpn) {
+                case .mullvad(let code)?: return "Mullvad " + code
+                case .imported?: return "a VPN profile"
+                case nil: return "VPN"
+                }
+            case .PROXY: return "\(h.provider.label) \(h.proxyType.shortLabel)"
+            }
+        }
+        return (["Phone"] + (hops.isEmpty ? ["direct"] : hops) + ["Internet"]).joined(separator: " → ")
     }
 
     /// The state a full push leaves (for warnings and tests); the app applies it through its backup import.
@@ -372,6 +443,14 @@ public enum PushCrypto {
     /// The 6 digits both sides show / type.
     public static func code(receiverPublic r: Data, senderPublic s: Data) -> String {
         let h = Array(SHA256.hash(data: Data("resproxy-push-code".utf8) + r + s))
+        let n = (UInt32(h[0]) << 24 | UInt32(h[1]) << 16 | UInt32(h[2]) << 8 | UInt32(h[3])) % 1_000_000
+        return String(format: "%06u", n)
+    }
+
+    /// The confirm code the sender shows before the data and the receiver's user types (shared/FORMAT.md → LAN transport,
+    /// step 6–7): only the real sender's screen has it, so a payload from another device can't be applied.
+    public static func confirm(receiverPublic r: Data, senderPublic s: Data) -> String {
+        let h = Array(SHA256.hash(data: Data("resproxy-push-confirm".utf8) + r + s))
         let n = (UInt32(h[0]) << 24 | UInt32(h[1]) << 16 | UInt32(h[2]) << 8 | UInt32(h[3])) % 1_000_000
         return String(format: "%06u", n)
     }
@@ -462,8 +541,13 @@ public struct PushStep: Equatable, Sendable {
     public var send: [PushFrame] = []
     /// Show (receiver) or ask for (sender) the code now.
     public var code: String?
-    /// Receiver: the decrypted payload's bytes (decode with `Push.decode`).
+    /// Receiver: the decrypted payload's bytes (decode with `Push.decode`), only once the confirm code was typed.
     public var payload: Data?
+    /// Sender: the confirm code to show while the receiver's user types it.
+    public var confirm: String?
+    /// Receiver: ask the user for the confirm code shown on the sending device (`triesLeft` of 3).
+    public var askConfirm = false
+    public var triesLeft: Int?
     /// The session ended badly (shown to the user); `done` = ended either way, close the connection.
     public var error: String?
     public var done = false
@@ -475,8 +559,13 @@ public struct PushStep: Equatable, Sendable {
 
 /// The receiving side of one LAN session.
 public final class PushReceiverSession {
-    enum State { case start, waitCommit, waitKey, waitData, done }
+    enum State { case start, waitCommit, waitKey, waitData, waitConfirm, done }
     private var state = State.start
+    /// Decrypted, waiting for the user to type the confirm code (never handed out before that).
+    private var pending: Data?
+    private var confirmCode = ""
+    private var tries = 0
+    public static let confirmTries = 3
     private let priv: Curve25519.KeyAgreement.PrivateKey
     private let name: String, platform: String
     private var commit = ""
@@ -498,8 +587,10 @@ public final class PushReceiverSession {
         self.name = name; self.platform = platform; priv = privateKey; qrWindow = qr
     }
 
-    /// How long to wait for the sender's next frame.
-    public var timeout: TimeInterval { state == .waitData ? 180 : 15 }
+    /// How long to wait for the sender's next frame (or, waiting for the confirm code, for the user).
+    public var timeout: TimeInterval { state == .waitData || state == .waitConfirm ? 180 : 15 }
+    /// Waiting for the user to type the confirm code.
+    public var needsConfirm: Bool { state == .waitConfirm }
 
     public func start() -> PushStep {
         state = .waitCommit
@@ -525,6 +616,8 @@ public final class PushReceiverSession {
                 return .fail("A device sent settings for an old QR code", tell: .error("can't decrypt: scan the QR code shown now"))
             }
             guard plain.count <= Push.maxBytes else { return .fail(PushError.tooBig.localizedDescription, tell: .error("too big")) }
+            // A captured frame sent again in the same window (shared/FORMAT.md → QR pairing → Replay).
+            guard w.accept(sPub) else { return .fail("A device sent settings that were already received", tell: .error("already received")) }
             viaQr = true
             var s = PushStep(); s.payload = plain; s.send = [.ok]; s.done = true; return s
         case (.waitCommit, .commit(let c, let n)):
@@ -539,6 +632,7 @@ public final class PushReceiverSession {
                 return .fail("The other device's key didn't match what it promised", tell: .error("key doesn't match the commit"))
             }
             key = kk
+            confirmCode = PushCrypto.confirm(receiverPublic: rPub, senderPublic: sPub)
             let c = PushCrypto.code(receiverPublic: rPub, senderPublic: sPub)
             code = c
             state = .waitData
@@ -550,11 +644,40 @@ public final class PushReceiverSession {
                 return .fail("Couldn't decrypt what the other device sent", tell: .error("can't decrypt"))
             }
             guard plain.count <= Push.maxBytes else { return .fail(PushError.tooBig.localizedDescription, tell: .error("too big")) }
-            var s = PushStep(); s.payload = plain; s.send = [.ok]; s.done = true; return s
+            guard (try? Push.decode(plain)) != nil else { return .fail(PushError.notAPush.localizedDescription, tell: .error("not ResProxy settings")) }
+            // Not delivered yet: the user types the code shown on the sender first (it proves which device sent it).
+            pending = plain
+            state = .waitConfirm
+            var s = PushStep(); s.askConfirm = true; s.triesLeft = Self.confirmTries; return s
         default:
             state = .done
+            pending = nil
             return .fail("The other device sent something unexpected", tell: .error("unexpected frame"))
         }
+    }
+
+    /// The confirm code the user typed: the payload and `ok` when it matches; a third wrong one ends the session (the
+    /// payload is thrown away, the sender is told).
+    public func confirm(_ typed: String) -> PushStep {
+        guard state == .waitConfirm, let plain = pending else { return .fail("Not waiting for a code") }
+        if typed.filter(\.isNumber) == confirmCode {
+            state = .done; pending = nil
+            var s = PushStep(); s.payload = plain; s.send = [.ok]; s.done = true; return s
+        }
+        tries += 1
+        if tries >= Self.confirmTries {
+            state = .done; pending = nil
+            return .fail("The code didn't match three times: nothing was applied", tell: .error("wrong confirm code"))
+        }
+        var s = PushStep(); s.askConfirm = true; s.triesLeft = Self.confirmTries - tries; s.error = nil; return s
+    }
+
+    /// The user cancelled, or the 3 minutes ran out: the payload is thrown away.
+    public func rejectConfirm(timedOut: Bool) -> PushStep {
+        guard state == .waitConfirm else { return .fail("Not waiting for a code") }
+        state = .done; pending = nil
+        return timedOut ? .fail("The code wasn't typed in time: nothing was applied", tell: .error("confirm code timed out"))
+            : .fail("Cancelled: nothing was applied", tell: .error("cancelled on the receiving device"))
     }
 }
 
@@ -569,6 +692,8 @@ public final class PushSenderSession {
     private var rPub = Data()
     private var key: SymmetricKey?
     public private(set) var code: String?
+    /// After the data went out: the code the receiver's user types (show it until the result arrives).
+    public private(set) var confirmCode: String?
     /// From the receiver's hello.
     public private(set) var receiverName = ""
     public private(set) var receiverPlatform = ""
@@ -640,7 +765,10 @@ public final class PushSenderSession {
         do {
             let box = try PushCrypto.seal(payload, key: key, iv: iv)
             state = .waitResult
-            var s = PushStep(); s.send = [.data(iv: box.iv.base64EncodedString(), d: box.data.base64EncodedString())]; return s
+            var s = PushStep(); s.send = [.data(iv: box.iv.base64EncodedString(), d: box.data.base64EncodedString())]
+            s.confirm = PushCrypto.confirm(receiverPublic: rPub, senderPublic: priv.publicKey.rawRepresentation)
+            confirmCode = s.confirm
+            return s
         } catch {
             state = .done
             return .fail("Couldn't encrypt: \(error.localizedDescription)", tell: .error("encrypt failed"))
@@ -650,8 +778,8 @@ public final class PushSenderSession {
     /// The user gave up.
     public func cancel() -> PushStep { state = .done; return .fail("Cancelled", tell: .cancel) }
 
-    /// Waiting for the receiver's answer after the data.
-    public var resultTimeout: TimeInterval { 30 }
+    /// Waiting for the receiver's answer after the data: its user types the confirm code (3 minutes there).
+    public var resultTimeout: TimeInterval { confirmCode == nil ? 30 : 200 }
 }
 
 // MARK: - QR pairing
@@ -662,9 +790,18 @@ public struct PushQrWindow: Sendable {
     public let secret: Data
     public var publicKey: Data { key.publicKey.rawRepresentation }
     public var bleId: String { PushCrypto.bleId(publicKey) }
+    private let seen = SeenKeys()
     public init(key: Curve25519.KeyAgreement.PrivateKey = .init(), secret: Data? = nil) {
         self.key = key
         self.secret = secret ?? Data((0..<16).map { _ in UInt8.random(in: 0...255) })
+    }
+    /// Remembers a sender key whose frame was accepted; false when it was already (a replayed frame).
+    func accept(_ senderPublic: Data) -> Bool { seen.insert(senderPublic) }
+
+    final class SeenKeys: @unchecked Sendable {
+        private let lock = NSLock()
+        private var keys = Set<Data>()
+        func insert(_ k: Data) -> Bool { lock.withLock { keys.insert(k).inserted } }
     }
 }
 
@@ -690,7 +827,7 @@ public struct PushQrLink: Equatable, Hashable, Sendable {
         for i in c.queryItems ?? [] where q[i.name] == nil { q[i.name] = i.value ?? "" }
         guard let k = q["k"].flatMap(Self.unb64u), k.count == 32, let s = q["s"].flatMap(Self.unb64u), s.count == 16 else { return nil }
         name = String((q["n"] ?? "").prefix(64)); platform = q["p"] ?? ""; key = k; secret = s
-        addrs = Array((q["a"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.prefix(8))
+        addrs = Array((q["a"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter(Self.lanAddress).prefix(8))
         ble = q["b"] == "1"
     }
 
@@ -705,6 +842,16 @@ public struct PushQrLink: Equatable, Hashable, Sendable {
         // URLComponents leaves "+" alone, which some decoders read as a space.
         c.percentEncodedQuery = c.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return c.string ?? ""
+    }
+
+    /// `host:port` with a private or link-local IPv4 host (10/8, 172.16/12, 192.168/16, 169.254/16) and a port 1–65535:
+    /// a link from anywhere must not make this device send its settings across the internet (shared/FORMAT.md → QR
+    /// pairing, vector `filteredLink`).
+    public static func lanAddress(_ a: String) -> Bool {
+        guard let i = a.lastIndex(of: ":"), let ip = Tailnet.IPv4(String(a[..<i])) else { return false }
+        let port = a[a.index(after: i)...]
+        guard !port.isEmpty, port.count <= 5, port.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(port), (1...65535).contains(n) else { return false }
+        return ip.0 == 10 || (ip.0 == 172 && (16...31).contains(ip.1)) || (ip.0 == 192 && ip.1 == 168) || (ip.0 == 169 && ip.1 == 254)
     }
 
     static func b64u(_ d: Data) -> String {

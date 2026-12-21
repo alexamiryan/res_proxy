@@ -76,6 +76,9 @@ final class AppModel: ObservableObject {
     @Published var bleNote: String?
     /// A pairing QR code scanned or opened as a resproxy://push link: the Push page sends to it.
     @Published var pushLink: PushQrLink?
+    /// `pushLink` came from outside the app (onOpenURL: the camera, another app, a web page), not ResProxy's own
+    /// scanner: nothing is preselected and sending asks first (audit A1).
+    @Published var pushLinkExternal = false
     /// Open the Push page over everything (a resproxy://push link from outside the page).
     @Published var showPushPage = false
     var acceptTimer: Task<Void, Never>?

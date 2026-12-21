@@ -41,8 +41,12 @@ internal object Frames {
         out.flush()
     }
 
-    /** One line, bounded; throws on EOF. */
-    fun read(input: InputStream): JsonObject {
+    /**
+     * One line, bounded in size and in total time ([limitMs] for the whole line, not per byte: a peer dripping a byte
+     * every 14 s mustn't hold the single session for the whole window, J6); throws on EOF.
+     */
+    fun read(input: InputStream, limitMs: Int = STEP_MS): JsonObject {
+        val deadline = System.currentTimeMillis() + limitMs
         val buf = ByteArrayOutputStream()
         while (true) {
             val b = input.read()
@@ -50,6 +54,7 @@ internal object Frames {
             if (b == '\n'.code) break
             buf.write(b)
             if (buf.size() > MAX_LINE) throw IOException("Too large")
+            if (System.currentTimeMillis() > deadline) throw IOException("The other device is too slow")
         }
         val o = Json.parseToJsonElement(buf.toString(Charsets.UTF_8.name())).jsonObject
         when (o.str("t")) {
@@ -82,11 +87,30 @@ interface PushLink : Closeable {
     fun timeout(ms: Int)
 }
 
-/** A sender waiting for the code shown here. */
-data class LanIncoming(val from: String, val address: String, val code: String, val via: String = "LAN")
+/**
+ * A LAN / Bluetooth sender in a session with us. First it waits for the [code] shown here; once its payload arrived
+ * ([confirm]) the user must type the confirm code the sending device shows ([triesLeft], [wrong] after a mistake).
+ */
+data class LanIncoming(
+    val from: String,
+    val address: String,
+    val code: String,
+    val via: String = "LAN",
+    val confirm: Boolean = false,
+    val triesLeft: Int = PushReceiver.CONFIRM_TRIES,
+    val wrong: Boolean = false,
+)
 
-/** The window's QR pairing key and secret (memory only; new for each window). */
-class QrWindow(val keys: PushKeys = PushKeys(), val secret: ByteArray = ByteArray(16).also { SecureRandom().nextBytes(it) })
+/**
+ * The window's QR pairing key and secret (memory only; new for each window), and the sender keys it accepted (a
+ * captured `qr` frame replayed in the window is refused, K5).
+ */
+class QrWindow(val keys: PushKeys = PushKeys(), val secret: ByteArray = ByteArray(16).also { SecureRandom().nextBytes(it) }) {
+    private val seen = HashSet<String>()
+
+    /** False if [senderPublic] was accepted before in this window. */
+    fun accept(senderPublic: ByteArray): Boolean = synchronized(seen) { seen.add(PushKeys.b64(senderPublic)) }
+}
 
 /**
  * The receiving end for LAN and Bluetooth: one session at a time, only while the accept window is open. Transports
@@ -99,8 +123,8 @@ class PushReceiver(
     private val qr: () -> QrWindow?,
     /** The code to show (null = the session ended). */
     private val onCode: (LanIncoming?) -> Unit,
-    /** A payload arrived and was decrypted: queue it for the user. */
-    private val onPush: (from: String, via: String, payload: PushPayload) -> Unit,
+    /** A payload arrived, was decrypted and (code sessions) confirmed: queue it for the user. [peer] = the address. */
+    private val onPush: (from: String, via: String, peer: String, payload: PushPayload) -> Unit,
     /** Too many sessions got this side's key without delivering anything: the window should close. */
     private val onTooMany: () -> Unit = {},
 ) {
@@ -111,6 +135,8 @@ class PushReceiver(
     @Volatile private var failed = 0
     @Volatile private var session: PushLink? = null
     private val lock = Any()
+    /** What the user typed for the confirm code; [CANCELLED] = gave up. */
+    private val typed = java.util.concurrent.LinkedBlockingQueue<String>()
 
     /** A new window: the guess count starts over. */
     fun reset() { failed = 0 }
@@ -132,8 +158,12 @@ class PushReceiver(
         }
     }
 
+    /** The confirm code the user typed (checked by the session). */
+    fun confirm(code: String) { typed.offer(code) }
+
     /** The user dismissed the code: the sender is told and nothing arrives. */
     fun cancelSession() {
+        typed.offer(CANCELLED)
         val s = synchronized(lock) { session.also { session = null } } ?: return
         scope.launch(Dispatchers.IO) { runCatching { Frames.write(s.output, Frames.cancel) }; runCatching { s.close() } }
     }
@@ -147,7 +177,8 @@ class PushReceiver(
         try {
             c.timeout(Frames.STEP_MS)
             Frames.write(out, buildJsonObject { put("t", "hello"); put("v", 1); put("name", name()); put("platform", "android") })
-            val first = Frames.read(input)
+            // The first frame may be a whole QR push (up to 1 MiB, slow over Bluetooth).
+            val first = Frames.read(input, Frames.DATA_MS)
             with(Frames) {
                 if (first.str("t") == "qr") { serveQr(c, first); return }
             }
@@ -163,20 +194,29 @@ class PushReceiver(
                 Frames.write(out, Frames.err("Key didn't match its commitment"))
                 return
             }
+            typed.clear()
             onCode(LanIncoming(from, c.peer, PushKeys.code(keys.public, sPub), c.via))
             c.timeout(Frames.DATA_MS)
-            val data = Frames.expect(Frames.read(input), "data")
+            val data = Frames.expect(Frames.read(input, Frames.DATA_MS), "data")
             val key = PushKeys.key(keys.shared(sPub), keys.public, sPub)
             val plain = runCatching {
                 with(Frames) { PushKeys.open(key, PushKeys.unb64(data.str("iv")), PushKeys.unb64(data.str("d"))) }
             }.getOrElse { Frames.write(out, Frames.err("Couldn't decrypt it")); return }
             val payload = runCatching { PushPayload.decode(plain.decodeToString()) }
                 .getOrElse { Frames.write(out, Frames.err("Not a ResProxy config")); return }
+            // The first code only protects the sender; a rogue sender computes it for its own session. The confirm
+            // code goes from the real sender's screen to ours through the user (shared/FORMAT.md → LAN transport, A8).
+            val why = awaitConfirm(LanIncoming(from, c.peer, "", c.via, confirm = true), PushKeys.confirm(keys.public, sPub))
+            if (why != null) {
+                Frames.write(out, Frames.err(why))
+                DiagLog.log("push: ${c.via} session from ${c.peer} not confirmed: $why")
+                return
+            }
             failed--
             counted = false
             Frames.write(out, buildJsonObject { put("t", "ok") })
             DiagLog.log("push: received from $from over ${c.via}")
-            onPush(payload.from.ifEmpty { from }, c.via, payload)
+            onPush(payload.from.ifEmpty { from }, c.via, c.peer, payload)
         } catch (e: Exception) {
             DiagLog.log("push: ${c.via} session from ${c.peer} ended: ${e.message ?: e.javaClass.simpleName}")
         } finally {
@@ -187,12 +227,34 @@ class PushReceiver(
         }
     }
 
+    /**
+     * Waits for the user to type [want] (3 tries, [CONFIRM_MS] in all). Null = confirmed, else why not (cancelled,
+     * wrong three times, timed out).
+     */
+    private fun awaitConfirm(shown: LanIncoming, want: String): String? {
+        val deadline = System.currentTimeMillis() + CONFIRM_MS
+        var tries = 0
+        onCode(shown)
+        while (true) {
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 0) return "Not confirmed in time"
+            val t = typed.poll(left, java.util.concurrent.TimeUnit.MILLISECONDS) ?: return "Not confirmed in time"
+            if (t == CANCELLED) return "Cancelled on the other device"
+            if (t.filter(Char::isDigit) == want) return null
+            tries++
+            if (tries >= CONFIRM_TRIES) return "Wrong confirm code"
+            onCode(shown.copy(triesLeft = CONFIRM_TRIES - tries, wrong = true))
+        }
+    }
+
     /** QR pairing: one frame encrypted to the window key. A wrong one isn't a guess (128-bit secret). */
     private fun serveQr(c: PushLink, f: JsonObject) {
         val w = qr() ?: run { Frames.write(c.output, Frames.err("Not accepting configs any more")); return }
+        var sender = ByteArray(0)
         val plain = runCatching {
             with(Frames) {
                 val sPub = PushKeys.unb64(f.str("k")).also { require(it.size == 32) }
+                sender = sPub
                 val key = PushKeys.qrKey(w.keys.shared(sPub), w.secret, w.keys.public, sPub)
                 PushKeys.open(key, PushKeys.unb64(f.str("iv")), PushKeys.unb64(f.str("d")))
             }
@@ -203,13 +265,22 @@ class PushReceiver(
         }
         val payload = runCatching { PushPayload.decode(plain.decodeToString()) }
             .getOrElse { Frames.write(c.output, Frames.err("Not a ResProxy config")); return }
+        if (!w.accept(sender)) {
+            Frames.write(c.output, Frames.err("Already received"))
+            DiagLog.log("push: a QR session over ${c.via} repeated an earlier one; refused")
+            return
+        }
         Frames.write(c.output, buildJsonObject { put("t", "ok") })
         DiagLog.log("push: received from ${payload.from.ifEmpty { c.peer }} over ${c.via} (QR)")
-        onPush(payload.from.ifEmpty { c.peer }, c.via, payload)
+        onPush(payload.from.ifEmpty { c.peer }, c.via, c.peer, payload)
     }
 
     companion object {
         const val MAX_FAILED = 5
+        const val CONFIRM_TRIES = 3
+        /** Within the sender's 3 minutes of waiting for the answer. */
+        const val CONFIRM_MS = 170_000L
+        private const val CANCELLED = "\u0000cancel"
     }
 }
 
@@ -221,6 +292,9 @@ class PushClient private constructor(private val link: PushLink) : Closeable {
     private lateinit var rPub: ByteArray
     /** The code the receiver shows. */
     lateinit var code: String
+        private set
+    /** The code to show here while sending: the receiver's user types it there before the config is accepted. */
+    lateinit var confirmCode: String
         private set
     var receiverName: String = ""
         private set
@@ -253,7 +327,7 @@ class PushClient private constructor(private val link: PushLink) : Closeable {
                     })
                     // A big payload over Bluetooth takes a while to arrive and decrypt.
                     l.timeout(Frames.DATA_MS)
-                    Frames.expect(Frames.read(input), "ok")
+                    Frames.expect(Frames.read(input, Frames.DATA_MS), "ok")
                     null
                 }.getOrElse { it.message ?: "Couldn't send it" }
             }
@@ -269,6 +343,7 @@ class PushClient private constructor(private val link: PushLink) : Closeable {
         if (rPub.size != 32) throw IOException("Bad key from the other device")
         Frames.write(out, buildJsonObject { put("t", "key"); put("k", PushKeys.b64(keys.public)) })
         code = PushKeys.code(rPub, keys.public)
+        confirmCode = PushKeys.confirm(rPub, keys.public)
         // The user takes a while to read and type the code.
         link.timeout(Frames.DATA_MS)
     }
@@ -284,8 +359,9 @@ class PushClient private constructor(private val link: PushLink) : Closeable {
             val key = PushKeys.key(keys.shared(rPub), rPub, keys.public)
             val d = PushKeys.seal(key, iv, payload.toByteArray(Charsets.UTF_8))
             Frames.write(out, buildJsonObject { put("t", "data"); put("iv", PushKeys.b64(iv)); put("d", PushKeys.b64(d)) })
+            // The receiver's user now types [confirmCode] there.
             link.timeout(Frames.DATA_MS)
-            Frames.expect(Frames.read(input), "ok")
+            Frames.expect(Frames.read(input, Frames.DATA_MS), "ok")
             null
         }.getOrElse { it.message ?: "Couldn't send it" }
     }

@@ -16,4 +16,5 @@ var (
 	withCode      = chain.WithCode
 	errorCode     = chain.ErrorCode
 	errAuth       = chain.ErrAuth
+	validHost     = chain.ValidTargetHost
 )

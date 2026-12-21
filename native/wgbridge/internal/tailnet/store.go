@@ -6,6 +6,7 @@ import (
 	crand "crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -42,26 +43,62 @@ func newEncryptedStore(dir string, key []byte) (*encryptedStore, error) {
 		return nil, err
 	}
 	s := &encryptedStore{path: filepath.Join(dir, storeFile), aead: aead, m: map[ipn.StateKey][]byte{}}
-	raw, err := os.ReadFile(s.path)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
+	// The file, else its copy (written after it, so one of them is whole whatever moment the app was killed at).
+	m, err := s.load(s.path)
+	if err == nil {
+		s.m = m
 		return s, nil
-	case err != nil:
-		return nil, err
 	}
-	ns := aead.NonceSize()
-	if len(raw) < ns {
-		return nil, errors.New("tailnet: state file is damaged")
-	}
-	plain, err := aead.Open(nil, raw[:ns], raw[ns:], storeAAD)
-	if err != nil {
-		// A different key (app data restored elsewhere, Keystore reset): the node has to log in again.
+	bm, berr := s.load(s.path + backupSuffix)
+	switch {
+	case berr == nil:
+		// The copy opens with this key: the file itself is damaged. Go on from the copy and repair the file.
+		s.m = bm
+		s.save()
+		return s, nil
+	case errors.Is(err, os.ErrNotExist) && errors.Is(berr, os.ErrNotExist):
+		return s, nil
+	case errors.Is(err, errEmptyState) && (errors.Is(berr, os.ErrNotExist) || errors.Is(berr, errEmptyState)):
+		// Cut off before anything was written (no copy yet): nothing to keep, the node logs in again.
+		return s, nil
+	case errors.Is(err, errUndecryptable) || errors.Is(berr, errUndecryptable):
+		// Neither opens with this key: a different key (app data restored elsewhere, Keystore reset). Kept as it is
+		// in case the right key comes back.
 		return nil, errors.New("tailnet: can't decrypt the saved node state (log in again)")
+	case errors.Is(err, os.ErrNotExist):
+		return nil, berr
 	}
-	if err := json.Unmarshal(plain, &s.m); err != nil {
+	return nil, err
+}
+
+const backupSuffix = ".bak"
+
+var (
+	errEmptyState    = errors.New("tailnet: state file is empty")
+	errUndecryptable = errors.New("tailnet: state file doesn't open with this key")
+)
+
+func (s *encryptedStore) load(path string) (map[ipn.StateKey][]byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
 		return nil, err
 	}
-	return s, nil
+	if len(raw) == 0 {
+		return nil, errEmptyState
+	}
+	ns := s.aead.NonceSize()
+	if len(raw) < ns {
+		return nil, errUndecryptable
+	}
+	plain, err := s.aead.Open(nil, raw[:ns], raw[ns:], storeAAD)
+	if err != nil {
+		return nil, errUndecryptable
+	}
+	m := map[ipn.StateKey][]byte{}
+	if err := json.Unmarshal(plain, &m); err != nil {
+		return nil, fmt.Errorf("tailnet: state file is damaged: %w", err)
+	}
+	return m, nil
 }
 
 func (s *encryptedStore) ReadState(id ipn.StateKey) ([]byte, error) {
@@ -95,9 +132,37 @@ func (s *encryptedStore) save() error {
 		return err
 	}
 	out := s.aead.Seal(nonce, nonce, plain, storeAAD)
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+	if err := writeSynced(s.path, out); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	// The copy goes second: while the file is being replaced the copy is whole, and the other way round.
+	return writeSynced(s.path+backupSuffix, out)
+}
+
+// writeSynced replaces path atomically: a temporary file, synced, renamed over it, the folder synced.
+func writeSynced(path string, data []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
 }

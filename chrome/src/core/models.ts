@@ -2,6 +2,8 @@
 // android/app/src/main/java/dev/resproxy/data/Models.kt so backups move between platforms unchanged.
 // See shared/FORMAT.md before changing anything here.
 
+import { normalizeMatches } from './rules'
+
 /** What a provider sells: rotating residential pools, static ISP IPs, dedicated mobile modems. */
 export type ProxyType = 'RESIDENTIAL' | 'ISP' | 'MOBILE'
 export const PROXY_TYPES: ProxyType[] = ['RESIDENTIAL', 'ISP', 'MOBILE']
@@ -545,9 +547,25 @@ export function normRule(v: unknown): Rule {
     id: str(o.id) || randomId(8),
     name: str(o.name),
     enabled: bool(o.enabled, true),
-    match: strList(o.match).map((m) => m.trim().toLowerCase()).filter((m) => m !== ''),
+    // Same entries the phone apps keep (shared/FORMAT.md → Rules, normalizeMatch); invalid ones are dropped.
+    match: normalizeMatches(strList(o.match)),
     target: str(o.target, 'DIRECT') || 'DIRECT',
   }
+}
+
+/**
+ * Why Chrome can't run the active chain, or null when it can. The extension builds only [VPN?, PROXY]: an exit node
+ * hop (tailnet), a direct chain or a VPN without a proxy run only in the phone apps. Connecting anyway would flatten
+ * the chain to a bare proxy, which then sees the real IP.
+ */
+export function chromeChainProblem(s: AppSettings): string | null {
+  const c = activeChainOf(s)
+  const kinds = c.hops.map((h) => h.kind).join(',')
+  if (kinds === 'PROXY' || kinds === 'VPN,PROXY') return null
+  const name = c.name ? `“${c.name}”` : 'The active chain'
+  const why = c.hops.some((h) => h.kind === 'EXIT') ? 'goes through a tailnet exit node'
+    : c.hops.length === 0 ? 'is a direct connection' : 'has no proxy'
+  return `${name} ${why}, which only the phone apps can use. Choose a chain with a proxy in the popup, then connect again.`
 }
 
 /** The chain the legacy fields describe: VPN (when chained) then the proxy. */

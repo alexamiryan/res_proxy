@@ -43,6 +43,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.async
 import kotlinx.serialization.json.jsonArray
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -65,6 +67,7 @@ class PushTest {
         assertEquals(v["senderPublic"], PushKeys.b64(s.public))
         assertEquals(v["commit"], PushKeys.b64(PushKeys.commit(s.public)))
         assertEquals(v["code"], PushKeys.code(r.public, s.public))
+        assertEquals(v["confirm"], PushKeys.confirm(r.public, s.public))
         val kr = PushKeys.key(r.shared(s.public), r.public, s.public)
         val ks = PushKeys.key(s.shared(r.public), r.public, s.public)
         assertEquals(v["key"], PushKeys.b64(kr))
@@ -192,16 +195,40 @@ class PushTest {
         val withVpn = PushPayload.build("Pixel", sender, "", setOf(PushPart.CHAINS, PushPart.VPN), false)
         assertTrue(PushMerge.warnings(withVpn, emptyList(), false).isEmpty())
     }
+
+    @Test
+    fun warnsAboutWhatRedirectsTraffic() {
+        // A8: a Connection push that moves the proxy login to another host, DIRECT rules, DNS, the tailnet server,
+        // a change to the active chain: all named in the preview.
+        val evil = sender.copy(settings = sender.settings.copy(
+            connection = sender.settings.connection.copy(gateways = mapOf(Provider.IPROYAL to dev.resproxy.data.Gateway("attacker.example", 1080))),
+            tailnet = sender.settings.tailnet.copy(controlUrl = "https://hs.example"),
+        ))
+        fun w(vararg parts: PushPart, cur: AppSettings = receiver) =
+            PushMerge.warnings(PushPayload.build("Pixel", evil, "", parts.toSet(), false), emptyList(), true, cur)
+        assertTrue(w(PushPart.CONNECTION).any { "attacker.example:1080" in it })
+        assertTrue(w(PushPart.RULES).any { "bank.com" in it && "direct" in it })
+        assertTrue(w(PushPart.DNS).any { "tls://dns.quad9.net" in it })
+        assertTrue(w(PushPart.TAILNET).any { "https://hs.example" in it })
+        // The receiver's active chain "main" gets other hops.
+        assertTrue(w(PushPart.CHAINS, cur = receiver.copy(activeChain = "main")).any { "active chain" in it })
+        assertTrue(w(PushPart.REPUTATION).isEmpty())
+    }
 }
 
 class PushLanTest {
     private val dir = generateSequence(File("").absoluteFile) { it.parentFile }.map { File(it, "shared/test-vectors") }.first { it.isDirectory }
 
-    private fun runPush(typed: (String) -> String): Pair<String?, List<PushPayload>> = kotlinx.coroutines.runBlocking {
+    /**
+     * A LAN session over loopback: [typed] is what the sender's user types for the receiver's code, [confirms] what the
+     * receiver's user types for the sender's confirm code (each try).
+     */
+    private fun runPush(typed: (String) -> String, confirms: (String) -> List<String> = { listOf(it) }): Pair<String?, List<PushPayload>> = kotlinx.coroutines.runBlocking {
         val got = java.util.concurrent.CopyOnWriteArrayList<PushPayload>()
         val codes = java.util.concurrent.LinkedBlockingQueue<String>()
+        val asks = java.util.concurrent.LinkedBlockingQueue<LanIncoming>()
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
-        val receiver = PushReceiver(scope, { "Tablet" }, { null }, { it?.let { l -> codes.add(l.code) } }, { _, _, p -> got.add(p) })
+        val receiver = PushReceiver(scope, { "Tablet" }, { null }, { it?.let { l -> if (l.confirm) asks.add(l) else codes.add(l.code) } }, { _, _, _, p -> got.add(p) })
         val server = dev.resproxy.push.PushLanListener(scope, receiver)
         val port = server.start()
         try {
@@ -211,7 +238,16 @@ class PushLanTest {
             val shown = codes.poll(5, java.util.concurrent.TimeUnit.SECONDS)
             assertEquals(client.code, shown)
             val p = PushPayload(from = "Phone", parts = listOf("REPUTATION"), backup = BackupPayload(apiKeys = ApiKeys(scamalyticsKey = "k")))
-            val err = client.send(typed(shown!!), p.encode())
+            val sending = async(kotlinx.coroutines.Dispatchers.IO) { client.send(typed(shown!!), p.encode()) }
+            for (c in confirms(client.confirmCode)) {
+                var ask: LanIncoming? = null
+                repeat(50) { if (ask == null && !sending.isCompleted) ask = asks.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                if (ask == null) break
+                // Nothing reaches the user before the confirm code matches.
+                assertTrue(got.isEmpty())
+                receiver.confirm(c)
+            }
+            val err = sending.await()
             client.close()
             // Give the server a moment to hand the payload over.
             repeat(50) { if (got.isEmpty() && err == null) Thread.sleep(20) }
@@ -224,7 +260,7 @@ class PushLanTest {
 
     @Test
     fun codeMatchesThenSends() {
-        val (err, got) = runPush { it }
+        val (err, got) = runPush({ it })
         assertEquals(null, err)
         assertEquals("k", got.single().backup.apiKeys.scamalyticsKey)
     }
@@ -233,7 +269,7 @@ class PushLanTest {
     fun stopsAfterTooManyGuesses() = kotlinx.coroutines.runBlocking {
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
         val tooMany = java.util.concurrent.CountDownLatch(1)
-        val receiver = PushReceiver(scope, { "Tablet" }, { null }, {}, { _, _, _ -> }) { tooMany.countDown() }
+        val receiver = PushReceiver(scope, { "Tablet" }, { null }, {}, { _, _, _, _ -> }) { tooMany.countDown() }
         val server = dev.resproxy.push.PushLanListener(scope, receiver)
         val port = server.start()
         try {
@@ -251,8 +287,39 @@ class PushLanTest {
     }
 
     @Test
+    fun wrongConfirmCodeThreeTimesDiscardsThePayload() {
+        // A8: a sender that knows the first code (it computes it for its own session) still can't deliver without the
+        // confirm code shown on the real sender's screen.
+        val wrong = { c: String -> ((c.toInt() + 1) % 1_000_000).toString().padStart(6, '0') }
+        val (err, got) = runPush({ it }) { c -> List(PushReceiver.CONFIRM_TRIES) { wrong(c) } }
+        assertNotNull(err)
+        assertTrue(got.isEmpty())
+        // Right on the third try still works.
+        val (ok, got2) = runPush({ it }) { c -> listOf(wrong(c), wrong(c), c) }
+        assertNull(ok)
+        assertEquals(1, got2.size)
+    }
+
+    @Test
+    fun confirmCodeDiffersFromTheFirstCode() {
+        val r = PushKeys(); val s = PushKeys()
+        assertTrue(PushKeys.confirm(r.public, s.public).length == 6)
+        assertFalse(PushKeys.confirm(r.public, s.public) == PushKeys.code(r.public, s.public) && PushKeys.confirm(s.public, r.public) == PushKeys.code(s.public, r.public))
+    }
+
+    @Test
+    fun slowDripIsCutOff() {
+        // J6: one byte at a time, each in time for the per-read timeout, still ends at the step's total limit.
+        val drip = object : InputStream() {
+            override fun read(): Int { Thread.sleep(30); return 'x'.code }
+        }
+        val e = runCatching { dev.resproxy.push.Frames.read(drip, 200) }.exceptionOrNull()
+        assertTrue(e is java.io.IOException)
+    }
+
+    @Test
     fun wrongCodeSendsNothing() {
-        val (err, got) = runPush { c -> ((c.toInt() + 1) % 1_000_000).toString().padStart(6, '0') }
+        val (err, got) = runPush({ c -> ((c.toInt() + 1) % 1_000_000).toString().padStart(6, '0') })
         assertTrue(err != null)
         Thread.sleep(200)
         assertTrue(got.isEmpty())
@@ -285,6 +352,9 @@ class PushLanTest {
         assertEquals(v["bleId"], q.bleId)
         // What this build writes reads back the same.
         assertEquals(q, PushQr.parse(q.link()))
+        // A1: only private / link-local IPv4 addresses with a valid port are kept.
+        val f = PushQr.parse(v.getValue("filteredLink"))!!
+        assertEquals(o.getValue("filteredLinkAddrs").jsonArray.map { it.jsonPrimitive.content }, f.addrs)
     }
 
     @Test
@@ -314,7 +384,13 @@ class PushLanTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val shown = AtomicReference<LanIncoming?>(null)
         val got = CompletableDeferred<Pair<String, PushPayload>>()
-        val receiver = PushReceiver(scope, { "iPhone" }, { qr }, { if (it != null) shown.set(it) }, { _, via, p -> got.complete(via to p) })
+        /** What the receiver's user types when asked for the confirm code. */
+        val confirmWith = AtomicReference<String?>(null)
+        private val ref = AtomicReference<PushReceiver?>(null)
+        val receiver: PushReceiver = PushReceiver(scope, { "iPhone" }, { qr }, {
+            if (it != null) shown.set(it)
+            if (it?.confirm == true) confirmWith.get()?.let { c -> ref.get()?.confirm(c) }
+        }, { _, via, _, p -> got.complete(via to p) }).also { ref.set(it) }
     }
 
     @Test
@@ -327,6 +403,7 @@ class PushLanTest {
         withTimeout(5_000) { while (rig.shown.get() == null) delay(10) }
         assertEquals(client.code, rig.shown.get()!!.code)
         assertEquals("Bluetooth", rig.shown.get()!!.via)
+        rig.confirmWith.set(client.confirmCode)
         assertNull(client.send(client.code, payloadJson))
         val (via, p) = withTimeout(5_000) { rig.got.await() }
         assertEquals("Bluetooth", via)
@@ -363,5 +440,32 @@ class PushLanTest {
         assertNotNull(PushClient.sendQr(a2, q, payloadJson))
         assertFalse(rig2.got.isCompleted)
         rig.scope.cancel(); rig2.scope.cancel()
+    }
+
+    @Test
+    fun replayedQrFrameIsRefused() = runBlocking {
+        // K5: a captured `qr` frame sent again in the same window is refused.
+        val w = QrWindow()
+        val rig = Rig(w)
+        val q = PushQr("iPhone", "ios", w.keys.public, w.secret, emptyList(), ble = true)
+        val (a, b) = pipes()
+        val captured = java.io.ByteArrayOutputStream()
+        val tee = object : OutputStream() {
+            override fun write(x: Int) { captured.write(x); a.output.write(x) }
+            override fun write(buf: ByteArray, off: Int, len: Int) { captured.write(buf, off, len); a.output.write(buf, off, len) }
+            override fun flush() = a.output.flush()
+        }
+        rig.receiver.accept(b)
+        assertNull(PushClient.sendQr(PipeLink(a.input, tee, "LAN"), q, payloadJson))
+        withTimeout(5_000) { rig.got.await() }
+        val (a2, b2) = pipes("LAN")
+        rig.receiver.accept(b2)
+        val reply = withContext(Dispatchers.IO) {
+            dev.resproxy.push.Frames.read(a2.input) // hello
+            a2.output.write(captured.toByteArray()); a2.output.flush()
+            runCatching { dev.resproxy.push.Frames.read(a2.input) }.exceptionOrNull()?.message
+        }
+        assertEquals("Already received", reply)
+        rig.scope.cancel()
     }
 }

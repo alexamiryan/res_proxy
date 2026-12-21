@@ -39,6 +39,21 @@ class ReputationRepository(private val settings: SettingsRepository) {
     /** Client that goes through the local credential-injecting proxy, i.e. through the residential IP. */
     fun proxiedClient(localProxyPort: Int): OkHttpClient = direct.newBuilder()
         .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", localProxyPort)))
+        .apply {
+            // The app's own local proxies want a token (D1): CONNECT gets it from the (preemptive) authenticator,
+            // plain-http requests through the proxy carry it as a header (never https ones: that would reach the site).
+            val token = dev.resproxy.net.LocalProxyAuth.token(localProxyPort)
+            if (token != null) {
+                proxyAuthenticator { _, resp ->
+                    if (resp.request.header("Proxy-Authorization") != null) null // refused with it: don't loop
+                    else resp.request.newBuilder().header("Proxy-Authorization", dev.resproxy.net.LocalProxyAuth.header(token)).build()
+                }
+                addNetworkInterceptor { chain ->
+                    val r = chain.request()
+                    chain.proceed(if (!r.isHttps) r.newBuilder().header("Proxy-Authorization", dev.resproxy.net.LocalProxyAuth.header(token)).build() else r)
+                }
+            }
+        }
         .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
@@ -57,10 +72,11 @@ class ReputationRepository(private val settings: SettingsRepository) {
                     r.body?.string().orEmpty()
                 }
                 val ms = (System.nanoTime() - start) / 1_000_000
-                val ip = if (body.trimStart().startsWith("{")) {
+                val raw = if (body.trimStart().startsWith("{")) {
                     Json.parseToJsonElement(body).jsonObject["ip"]!!.jsonPrimitive.content
-                } else body.trim()
-                if (ip.isNotEmpty()) return@withContext ExitIp(ip, ms)
+                } else body
+                val ip = parseEcho(raw) ?: throw IOException("IP echo didn't answer an IP address")
+                return@withContext ExitIp(ip, ms)
             } catch (e: Exception) {
                 last = e
             }
@@ -112,7 +128,10 @@ class ReputationRepository(private val settings: SettingsRepository) {
             Parsers.proxycheck(get(url.toString()), ip)
         })
         add(SourceId.IP_API to {
-            Parsers.ipApi(get("http://ip-api.com/json/$ip?fields=status,message,country,countryCode,regionName,city,isp,org,as,mobile,proxy,hosting,query"))
+            // ip-api.com is cleartext only without a paid key: asked through the exit IP when there is a proxy, so an
+            // on-path observer can't tie the real IP to the exit IP (J7). Without one the exit IP is this phone's own.
+            val url = "http://ip-api.com/json/$ip?fields=status,message,country,countryCode,regionName,city,isp,org,as,mobile,proxy,hosting,query"
+            Parsers.ipApi(if (fallback != null) execute(fallback, Request.Builder().url(url).header("Accept", "application/json").build()) else get(url))
         })
         if (k.abuseIpDb.isNotBlank()) add(SourceId.ABUSEIPDB to {
             Parsers.abuseIpDb(
@@ -150,9 +169,16 @@ class ReputationRepository(private val settings: SettingsRepository) {
             body
         }
 
-    private companion object {
-        val IP_ECHO = listOf("https://api.ipify.org?format=json", "https://ifconfig.me/ip", "https://icanhazip.com")
-        const val PROBE_URL = "http://connectivitycheck.gstatic.com/generate_204"
-        const val CACHE_MS = 60 * 60 * 1000L
+    companion object {
+        /** The IP-echo answer must be exactly one IPv4 / IPv6 address (whitespace trimmed), else null (D2). */
+        fun parseEcho(body: String): String? {
+            val t = body.trim()
+            if (t.startsWith("[") || '%' in t || dev.resproxy.net.IpLiteral.parse(t) == null) return null
+            return t
+        }
+
+        private val IP_ECHO = listOf("https://api.ipify.org?format=json", "https://ifconfig.me/ip", "https://icanhazip.com")
+        private const val PROBE_URL = "http://connectivitycheck.gstatic.com/generate_204"
+        private const val CACHE_MS = 60 * 60 * 1000L
     }
 }

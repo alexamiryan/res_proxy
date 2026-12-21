@@ -1,15 +1,21 @@
 {
   "bleId": "aaa8fff7",
   "data": "61nOLDcr94nsL8iqWCeO6qTZA3Tbdlz95y4dCGF63b/diUE3gYUyq7u6HdJjceWsnE44BC2o3AOHwRL5lb7swz1iPn6QAqYAfwBRIcKWoGeUVyXPV8ALqRH13sabow0mLsgSSG8cJf/D81rHRKTDdp3JeUowHa+mSHm6dLgVpiM++QbnyA6WqSObNGwCUwUhZzKf5fh/2CTMyWvmvSJf+EvTD3UgDY565CDnFcgc77FoHg==",
+  "filteredLink": "resproxy://push?v=1&n=X&p=ios&k=B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw&s=oKGio6SlpqeoqaqrrK2urw&a=203.0.113.9:47332,192.168.1.5:47332,nas.local:1,[fe80::1]:2,10.0.0.7:0,172.16.4.2:9000,172.32.0.1:1,169.254.3.3:5,100.64.1.1:47332,127.0.0.1:47332,192.168.1.6:70000",
+  "filteredLinkAddrs": [
+    "192.168.1.5:47332",
+    "172.16.4.2:9000",
+    "169.254.3.3:5"
+  ],
   "iv": "AQIDBAUGBwgJCgsM",
   "key": "pVMJNO6O4dd3T6io4SvBt8r9gLKPo0fa7QlpmETBrv0=",
-  "link": "resproxy://push?v=1\u0026n=Pixel%208%20%C2%B7%20user%2010\u0026p=android\u0026k=B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw\u0026s=oKGio6SlpqeoqaqrrK2urw\u0026a=192.168.1.23:47332,10.0.0.5:40001\u0026b=1",
+  "link": "resproxy://push?v=1&n=Pixel%208%20%C2%B7%20user%2010&p=android&k=B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw&s=oKGio6SlpqeoqaqrrK2urw&a=192.168.1.23:47332,10.0.0.5:40001&b=1",
   "linkAddrs": [
     "192.168.1.23:47332",
     "10.0.0.5:40001"
   ],
   "linkBle": true,
-  "linkName": "Pixel 8 · user 10",
+  "linkName": "Pixel 8 \u00b7 user 10",
   "linkPlatform": "android",
   "plaintext": "{\"v\":1,\"createdAt\":1762300000000,\"from\":\"Pixel 8\",\"full\":false,\"parts\":[\"REPUTATION\"],\"backup\":{\"version\":1,\"apiKeys\":{\"scamalyticsKey\":\"k\"}},\"tailnetAuthKey\":\"\"}",
   "receiverPrivate": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",

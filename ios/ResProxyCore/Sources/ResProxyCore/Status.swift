@@ -41,6 +41,8 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     public var ipWarning: String?
     /// The chains site rules send traffic through, besides the active one.
     public var ruleChains: [RuleChainStatus]?
+    /// Rule entries the relay couldn't parse and skipped (the rest of the table applies); nil or 0 = none.
+    public var rulesSkipped: Int?
     /// PAUSED: when the proxy comes back by itself (ms). Traffic goes direct (the real IP) until then.
     public var pausedUntil: Int64?
     /// CONNECTED as the light Direct tunnel (`AppSettings.directLight`): only the tailnet goes through it, apps use the

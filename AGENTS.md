@@ -44,7 +44,8 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   (iOS `ChainOrderView`, Android `orderChains` + the Reorder dialog in `ui/ChainSection.kt`).
 - Settings hold saved `chains` (up to three hops: tailnet `EXIT` node, `VPN`, `PROXY`; each kind once, a proxy only
   last; none = direct), `activeChain`, site `rules` and `badIpAction` (`shared/FORMAT.md` → Chains, Rules). Models:
-  iOS `ResProxyCore/Chains.swift`, Android `data/Chains.kt`, Chrome `core/models.ts` (Chrome only stores them).
+  iOS `ResProxyCore/Chains.swift`, Android `data/Chains.kt`, Chrome `core/models.ts` (Chrome stores them but runs
+  only [PROXY] and [VPN, PROXY], see Chrome traffic path).
 - The legacy fields (`provider`, `proxyType`, `proxyId`, `location`, `chainEnabled`, `vpnExit`) mirror the active chain.
   Every save reconciles (`reconcile(before)`: iOS `SharedStore.updateSettings`, Android `SettingsRepository.update`,
   Chrome `store.updateSettings`): if the chains or the active chain changed they win, otherwise legacy edits (code that
@@ -56,8 +57,10 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   Status has `chainId`, `hops`, `ipWarning`.
 - EXIT hops (iOS, Dec 2026): `tailnet.Node.SetExitNode` / `ExitNodes` / `DialExit` (`internal/tailnet/exitnode.go`);
   `DialExit(node, …)` takes IPs only, refuses unless the pref is that hop's node (`Hop.ExitNode`; another chain may have
-  moved it) and `UserDialPlan` says the exit route is up, then
-  `NetstackDialTCP` (never `srv.Dial` / the OS). The chain resolves names behind an exit node (proxy hostname too) with
+  moved it) and the exit route is up, then
+  `NetstackDialTCP` (never `srv.Dial` / the OS). Exit readiness (`exitRouted`: `ExitReady`, `exitReady`, `DialExit`)
+  asks tsnet's `UseNetstackForIP` (see the iOS gotcha on `Bridge.call`) and also requires that the exit node itself routes the address (`exitPeerRoutes`: by the last netmap's AllowedIPs it has a
+  /0 for it and no other peer a more specific route); otherwise an approved public subnet route looked like a ready exit node. The chain resolves names behind an exit node (proxy hostname too) with
   1.1.1.1 through it (`exitDial`). The helper's `state.exit` is `nodeExit{}` (whichever node runs now); commands
   `tailnetExitNodes`, `tailnetSetExit`, `tailnetStart{exitNode}`. tsnet's netstack gets the same TCP buffer caps as the
   WireGuard one (`netstackCapped`, tested). The pref is owned by `TunnelController`: `startUpstream` sets it for an EXIT
@@ -83,6 +86,10 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   built or whose gate is closed = refused. Rule traffic is counted in `rulesUp/Down`, subtracted from usage like tailnet
   bytes (rule-chain proxy traffic isn't attributed to a provider), kept out of `conns`/`connFails` and the default
   chain's `closeConns`, but counted in `socksAccepted` (engine-stall check). Rule edits don't rebuild the active chain.
+  Entries are normalized (`normalizeMatch`: iOS `Rule.normalizeMatch`, Android `data/Rules.kt`, Chrome `core/rules.ts`
+  on load; shared vector `rules.json` → normalize) in the editor (Android shows dropped ones in red) and again in
+  `rulePlan()` (bad entries and empty rules skipped); the relay's skipped entries show as `TunnelStatus.rulesSkipped`
+  on the iOS Rules page.
 - Site rules (Android): `data/Rules.kt` (`rulePlan()`, `RuleMatcher`; shared vector `shared/test-vectors/rules.json`,
   also run by Swift and by Go's matcher test) and `vpn/RuleRunner.kt` (the relays' `RuleRoute`; one gate and one
   check proxy per rule chain, no rotation). Both relays (`LocalSocksServer`, proxy-only `LocalHttpProxy`) ask it after
@@ -91,10 +98,13 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   never the active chain). Rule bytes are counted apart (`rules.up/down`, out of usage, kept across rotations). While
   any rule applies, UDP ASSOCIATE is refused (no target to match). Rule chains sharing the active VPN are rebuilt after
   every active rebuild (`apply(activeRebuilt)`); the exit-node pref is the rule chains' while the active chain has none.
+  `RuleRunner.prime` sets the matcher synchronously at connect, before the relays accept.
 - Import / share (Android): `data/Imports.kt` (`Importer.classify`, `ChainShare`, `shareChain` / `importChain`, as iOS;
   shared vector `chain-links.json`), `ui/ImportSection.kt` (Settings → Import, `ShareChainDialog` with a zxing QR, the
   chain chips' ⋮ → Share…). `resproxy://chain` links open MainActivity (intent filter) → `IncomingImport` → Import page.
   No in-app QR scanner (the camera app opens the link); no `.conf` file association (Choose a file).
+  Both apps: a chain link's WireGuard profile replaces only a hop that names an imported profile (iOS
+  `ChainShare.usedProfile`), never a Mullvad hop; the iOS preview shows the profile's endpoint and the chain's tailnet setting.
 - Pause (Android, Dec 2026): Home → Pause (5 / 15 / 60 min) or the notification's Resume; `vpn/Pause.kt` keeps the end
   in `files/paused_until` (not settings, not backups). `connectLocked` re-enters it while it lasts (keep-alive, Always-on,
   restarts), as iOS: phase `PAUSED` (not `isActive`), `status.pausedUntil`, tailnet-only VPN when the tailnet is on, else
@@ -110,6 +120,7 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   `TailnetNode.sendChain` → bridge `tailnetSendShare`; `ShareChainView`). The link may carry a WireGuard key: never log
   it. `cmd/tailnettest` puts all nodes under one user and has `share <ip> <link>` on stdin plus a :47331 receiver.
   Only peers whose OS is `android` are offered (iOS can't receive, computers have only the extension).
+  Connections from the node's own addresses are never an own device (`fromSelf`; WhoIs `StableID == Self.ID`; push too).
 - **Config push** (Dec 2026, `shared/FORMAT.md` → Config push): Settings → Backup & transfer → Push to other devices
   sends everything (applied as a backup import: replaces, disconnects; the receiver keeps its tailnet name / switch) or
   chosen parts (`PushPart`: providers, VPN, reputation, tailnet auth key + server, chains, rules, DNS, protection,
@@ -119,6 +130,9 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   = discovery by probing peers, WhoIs `own` flag, no extra crypto; `push_test.go`), JNI `nativeAcceptPushes /
   TakePushes / PushTargets / SendPush`, iOS bridge `tailnetAcceptPushes / …`. LAN and Bluetooth: in the app process,
   X25519 with the sender's key committed first, a 6-digit code typed on the sender before anything secret is sent,
+  then a confirm code shown on the sender (Android `PushKeys.confirm`, iOS `PushCrypto.confirm`, vector `confirm`) that
+  the receiver's user types before it replies `ok` or shows the preview (3 tries, ~3 min; wrong / cancel / timeout =
+  error frame, payload discarded, a failed session; iOS `LanCodeSheet` confirm stage, `LanPushSend.Phase.confirming`),
   AES-GCM (vector `push-lan.json`), or **QR pairing** (Dec 2026, `push-qr.json`): the receiver shows a
   `resproxy://push?…` QR code with a per-window X25519 key + 16-byte secret (memory only), its Wi-Fi `host:port`s and
   whether it advertises over Bluetooth; the sender sends one `qr` frame sealed to that key, no code. Android has no
@@ -150,7 +164,19 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   tailnet auth key travels only in a push with the Tailnet part (never in a backup). LAN and Bluetooth stop a window
   after 5 sessions that got the receiver's key without a payload (`PushReceiver.MAX_FAILED`, `Push.maxFailedSessions`;
   a QR frame that doesn't decrypt isn't counted).
-  Discovery probes dial with `srv.Dial` directly, so refused probes don't count as node dial failures (the watchdog).
+  The preview shows the transport, the peer address, "(name not verified)" for LAN / Bluetooth senders, and warnings
+  (Android `PushMerge.warnings(payload, current)`, iOS `Push.warnings`): gateway overrides, active-chain hop changes,
+  DIRECT rules, DNS addresses / default DNS, the tailnet control server, VPN. The LAN listener accepts only on Wi-Fi /
+  Ethernet (iOS also AWDL; `NWChannel.startIncoming` prohibits cellular / loopback). `resproxy://push` links keep only
+  private / link-local IPv4 addresses (iOS `PushQrLink.lanAddress`); a link opened from outside the app (iOS
+  `AppModel.pushLinkExternal`) preselects nothing, asks before sending (naming parts, name and addresses) and is used
+  once (cleared after one send or on leaving the page). A QR window accepts each sender key once (replay; iOS
+  `PushQrWindow.accept`). Android's `Frames.read` has a total deadline. Tailnet side: the listener takes at most 4
+  connections at a time (`pushMaxConns`); a full queue drops the oldest non-own push, never an own one for another
+  device's; the window is judged by the wall clock when a sender connects (`windowOpen`), since the Go timer stands
+  still in sleep.
+  Discovery probes dial with `netstackDial` directly (not `dialPeer`), so refused probes don't count as node dial
+  failures (the watchdog).
   Tested: Go two-node, Android LAN receive on the emulator and iOS LAN receive in the simulator against an independent
   sender, unit tests (Android: code and QR sessions over TCP loopback and in-memory streams). Not yet on devices:
   Android ↔ iOS sessions, Bonjour on real Wi-Fi, tailnet push end to end, anything Bluetooth (neither the emulator nor
@@ -217,6 +243,13 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   TCP, https:// DoH, tls://host[:port] DoT, certificate checked for host) resolved through the chain, cached by TTL; else the last hop resolves (proxy, the VPN's DNS inside
   its netstack, 1.1.1.1 over TCP through an exit node, the OS when direct). Not yet: VPN after an exit node, exit node
   after a VPN (`unsupported`). The helper's `chain` command starts any chain (iOS); `start` stays [VPN?, proxy] (Chrome).
+  Target failures: when the last hop isn't a proxy (VPN, exit node, direct), `chain.Dial` turns refused, reset, no
+  route to host and an answered NXDOMAIN into `RefusedError` (`asTarget` in `targeterr.go`); a DNS server the chain
+  can't reach stays a hop failure (`hopError`). Target hosts are checked (`ValidTargetHost`: non-empty, ≤ 255 bytes, no
+  control characters or spaces) before anything is dialled. Chain DNS lookups are coalesced per name and capped at 8
+  in flight; once any server answered "no such host" the result is NXDOMAIN. `SetProxy` drops the resolver's idle DoH /
+  DoT connections. Specs from the apps go through `chain.ParseSpec`: a request without `"hops"` is an error,
+  `"hops": []` = direct (`chain`, `ruleChain`, Android `nativeStart` / `nativeRuleChain`).
 
 ## Providers and proxy types
 
@@ -226,11 +259,15 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
 - One `Account` per provider: residential login + `proxies` (ISP / mobile `StaticProxy` entries, encrypted with the
   account; added by paste, "Load from file" (text or CSV export, same parser) or the provider's API) + API tokens.
   All of it travels in backups; each device keeps its own `proxyId` on import. Settings only hold the selection (`provider`, `proxyType`, `proxyId`).
+  Pasted proxy lines accept bracketed IPv6, `@` in passwords and `user:pass:host:port` (shared vector `providers.json` → paste).
 - Static proxies are used verbatim (no targeting, no sessions). New IP: ISP → next proxy of the account; mobile → GET its
   `rotateUrl` and re-check after ~15 s. `keepIp` (default ISP) disables every automatic change (auto-rotate, the dead
   exit-node switch); every UI asks twice before New IP and picking another IP, Android also before switching product or
   (residential) location. Android's notification "New IP…" opens the app when the IP is kept. IPRoyal's API rotation
   link (`apid…/4g/rotate-ip/{key}`) is sent as a POST with `apiToken2` (Android, Chrome; iOS still a plain GET).
+  Change-IP links are judged by the parsed URL, never by substrings: the IPRoyal API token goes only with an IPRoyal
+  proxy and only to `https://apid.iproyal.com/v1/reseller/orders/4g/rotate-ip/…` (Android `Providers.isIproyalRotateUrl`);
+  iOS parses the host (`URLComponents`) and adds `format=json` only for `changeip.mobileproxy.space`.
 - Balances (`provider/Providers.kt`, Chrome `core/providers.ts` + `background/balances.ts`, iOS `Providers.swift`):
   IPRoyal residential traffic (`resi-api /v1/me`), IPRoyal ISP / mobile order expiry (`apid` orders, `apiToken2`),
   Geonode traffic left (`data.bandwidth.data.default`, matched to the dashboard by the user; low-traffic alert as IPRoyal), mobileproxy.space proxies + expiry + money (also imports its proxies). Fetched about hourly
@@ -258,7 +295,12 @@ apps → TUN → hev → LocalSocksServer (no upstream) → tailnet SOCKS5 front
   stays across rebuilds and which dials every CONNECT through `internal/chain` (the same engine as iOS). Its replies:
   1–8 = the last hop couldn't reach the target (`SocksRefusedException`, a target failure), 0x81 = proxy login refused
   (`ProxyAuthException`), 0x80 = a hop failed (`ChainException`, text from the engine's status): only 0x80/0x81 count
-  against the chain's health. Hostnames the first hop needs (VPN endpoint, or the proxy without a VPN) are resolved in
+  against the chain's health. The front refuses an empty login, and a SOCKS domain with control characters gets reply
+  4. It closes the upstream side with the client: a replaced chain closes both, and once one direction ends the other
+  gets 30 s to drain. The relay itself wants a random SOCKS5 login per start (`LocalLogin`, written into hev's config;
+  only method 2, 15 s handshake timeout), so other apps on the phone can't use it; the app's own check proxies
+  (`httpProxy`, rule-chain check proxies) want a random token (`LocalProxyAuth`, sent preemptively by OkHttp, 407
+  without it). Proxy-only's system proxy can't (apps send no credentials). Hostnames the first hop needs (VPN endpoint, or the proxy without a VPN) are resolved in
   Kotlin (`Resolver`, DoH fallback) on every build and repair; behind the VPN its DNS resolves the proxy's. The proxy
   handshake time (`proxyPingMs`), VPN handshakes and ping come from the engine. UDP ASSOCIATE is passed through only to
   a SOCKS5 proxy that is the whole chain (`Upstream.udpEndpoint`; the engine is TCP only).
@@ -269,7 +311,8 @@ apps → TUN → hev → LocalSocksServer (no upstream) → tailnet SOCKS5 front
   reputation and Mullvad API sockets go direct. With `ONLY_SELECTED` split mode the app simply isn't in the
   allowed list.
 - Proxy-only mode: a system HTTP proxy points at `LocalHttpProxy`; apps that ignore it hit an unread TUN and
-  are blocked.
+  are blocked. The system proxy and the TUN are set up before any upstream I/O (the proxy starts with no upstream and
+  refuses); upstream rebuilds swap its `upstream` and keep its port and the TUN.
 - `LocalHttpProxy` is also how the app does its own exit-IP checks and probes through the proxy.
 - **Tailnet** (`vpn/TailnetController.kt`, `net/Tailnet.kt`, Go `internal/tailnet`): ResProxy's own Tailscale node,
   tsnet in `libwgbridge.so` (userspace netstack, no TUN). The service runs while ResProxy is on (`wasConnected`), and
@@ -288,7 +331,8 @@ apps → TUN → hev → LocalSocksServer (no upstream) → tailnet SOCKS5 front
   `LocalHttpProxy`) ask `TailnetController.route()` first, before the gate, the fake-IP / LAN checks and relay health:
   matching targets (100.64/10, fd7a:115c:a1e0::/48, names under the MagicDNS suffix, bare peer names) go to the Go
   SOCKS5 front, which dials **only known peers** (never tsnet's `Server.Loopback`/`UserDial`: those send non-tailnet
-  addresses straight out of the app, past the proxy). While enabled but not running, tailnet IPs get reply 4. Tailnet
+  addresses straight out of the app, past the proxy). While enabled but not running, tailnet IPs, names under the last
+  MagicDNS suffix and the last peers' bare names get reply 4 (`Tailnet.Down(suffix, names)`). Tailnet
   sockets are exempt from `closeConnections()` (rotations don't drop SSH sessions) and counted apart from proxy usage
   (`counters()` subtracts them from hev's totals). Inbound: TCP to the node's IPs goes to the TUN address (only
   services bound to all interfaces accept, like with the Tailscale app) or, for `loopbackPorts`, 127.0.0.1. The
@@ -311,15 +355,47 @@ tabs → Chrome proxy (PAC) → resproxy-helper 127.0.0.1 (token auth) → [Wire
 - `background/tunnel.ts` is the `ProxyVpnService` counterpart (connect, gate, check + auto-rotate, health + repair,
   live settings). Runtime state lives in `chrome.storage.session` so it survives service-worker restarts; the UI reads
   the status from there.
+- `Tunnel.resume(trigger)`: `startup` (onStartup), `installed` (onInstalled: install, update, reload), `wake` (script
+  evaluation). A browser start and an extension reload both clear `chrome.storage.session`. With an empty session,
+  `wake` does nothing and the event decides from `wasConnected`: after a reload or update, reconnect; after a browser
+  start, reconnect only with auto-connect. Decision and cleanup run under the lock. `connect(user)`: only the popup's
+  Connect passes `true`; then a setup problem (no account, unsupported chain, helper missing, unreadable secrets,
+  another extension holding the proxy) turns ResProxy off with the reason. Every other connect (resume, repair,
+  reconnect) goes to PROXY_DOWN with the dead PAC and the gate closed, and retries (Android's `proxyJustTurnedOn`);
+  with the kill switch off it disconnects. Prefs apply live: `useHelper` rebuilds the upstream, `webRtcProtection`
+  is applied at once.
+- `loadSecrets` throws `SecretsUnreadableError` when the encrypted blob can't be decrypted (never "no accounts");
+  `updateSecrets` won't overwrite it, except for a backup import or Settings → Backup → Clear saved accounts.
+- Pages never get secrets. The `state` message masks passwords, API tokens / keys, change-IP links and WireGuard
+  Private/PresharedKey lines (`core/mask.ts`: `••••••••` + a 4-hex fingerprint); the save messages swap an unchanged
+  placeholder back to the stored value. New secret fields must be added to the mask lists.
+- Chains: Chrome builds only [PROXY] and [VPN, PROXY] (`chromeChainProblem` in `core/models.ts`). Any other active
+  chain (exit node, direct, VPN only) is refused at connect and on rebuilds, never flattened. The popup has a Chain
+  select (2+ chains, or an unsupported active one) that marks the others "(phone only)". Rules are only stored.
 - The PAC is set before any upstream I/O (first a dead `127.0.0.1:9` target) and only cleared on disconnect / kill
-  switch off. It only does string matching (no `dnsResolve`), so evaluating it can't leak DNS.
-- The traffic gate is declarativeNetRequest **session** rules: tab page loads redirect to `blocked.html` (which
-  continues to the page once the gate opens), other tab requests are blocked; requests with `tabId -1` (the
-  extension's own checks) pass. LAN and split-excluded sites get allow rules.
+  switch off. It only does string matching (no `dnsResolve`), so evaluating it can't leak DNS. It always sends the
+  extension's own check hosts (`CHECK_HOSTS` in `core/reputation.ts`: probe, IP echo, reputation APIs, DoH; subdomains
+  included) to the proxy, before the LAN and split checks, so split tunnelling never makes the check see the real IP.
+- Another extension taking the proxy settings (`chrome.proxy.settings.onChange` + every health tick): PROXY_DOWN with
+  a message, gate closed with the kill switch, and a repair re-applies the PAC once control returns.
+- Incognito: the worker checks `chrome.extension.isAllowedIncognitoAccess()` at connect. Without it, incognito windows
+  go direct: `status.incognitoDirect`, a popup warning and a link to the extension's page.
+- The traffic gate is declarativeNetRequest **session** rules (`gateRules()` in `background/browser.ts`, ids 1–20):
+  tab page loads redirect to `blocked.html`, and every other request is blocked, with or without a tab (a site's
+  service worker, prefetch). Only this extension's own requests pass (priority-3 allow `{initiatorDomains: [extension
+  id], tabIds: [-1]}`). LAN (with LAN bypass) and split-excluded sites get allow rules for all resource types, page
+  loads included. LAN regexes match whole hosts only (`…(:port)?([/?#]|$)`), and only the bare `fritz.box`. A site's
+  service worker can still answer navigations from its cache (no network); extensions can't stop that.
+- `blocked.html` is web-accessible with `use_dynamic_url` (web pages can't fetch or open it; the DNR redirect still
+  works). It keeps the hash byte for byte (`location.hash.slice(1)`, never decoded) and goes on by itself only after it
+  has seen the gate closed. Opened any other way, it offers a link.
 - Helper mode is used when the helper is installed (and `prefs.useHelper`), and is required for VPN chaining and
   SOCKS5 with a password. Without it IPRoyal/Geonode silently use their HTTP gateway. The helper also does the
   extension's direct API calls (`fetch`, like Android's sockets outside the VPN), system-resolver DNSBL lookups,
-  ICMP pings and byte counting; it exits when Chrome closes the native port.
+  ICMP pings and byte counting; it exits when Chrome closes the native port. Its `fetch` answers at most `max` bytes
+  (default 256 KiB, never above 900 KiB, beyond that code `tooLarge`); the native-messaging writer replaces any reply
+  over 1 MiB with a `tooLarge` error for that id, because Chrome drops a host whose message is bigger. The local proxy
+  refuses an empty token.
 - Reputation and IP-echo requests from the worker go through Chrome's proxy (so through the exit IP); with the
   helper, reputation APIs go direct first.
 
@@ -335,11 +411,17 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 
 - The tunnel extension links `cmd/resproxy-helper` built with `GOOS=ios -buildmode=c-archive` (`bridge_ios.go`
   exports `ResProxyCall(json)`): the same commands the Chrome extension sends over native messaging, plus `socks`
-  (SOCKS5 front for hev, random user/pass) and `gate`. The iOS build starts with the gate closed; the Chrome helper's
-  gate is always open. `fetch` with `proxy: true` goes through the exit IP, ungated (the tunnel's own checks).
+  (SOCKS5 front for hev, random user/pass) and `gate`. The iOS build's gate starts closed and closes again whenever
+  the upstream stops and at the start of every `start` / `chain`, so a new chain carries traffic only after the tunnel
+  opens the gate for it; the Chrome helper's gate is always open. Lifecycle commands (`start chain upstream stop socks
+  gate closeConns rules ruleChain ruleChainStop ruleGate`) run one at a time in arrival order (`lifecycleCmds` in
+  `main.go`, plus `state.life`); other commands run concurrently. The SOCKS front and the local proxy refuse empty
+  credentials or token. `fetch` with `proxy: true` goes through the exit IP, ungated (the tunnel's own checks).
 - `Tunnel/TunnelController.swift` is the `ProxyVpnService` port (connect, gate, check + auto-rotate, health + repair,
   live settings via a Darwin notification, path monitor for network switches). hev reads/writes the utun fd directly
   (`TunFd.c` finds it). The extension's own sockets (Go, Mullvad API, reputation, DNSBL) never go through its tunnel.
+  Teardown closes the relay's gate (`gate {open:false}`) before `stop`; `Bridge.call` sends `gate` / `ruleGate` on a
+  serial queue. A failed exit-IP lookup blocks traffic unless warn only.
 - Network settings are applied (traffic captured) before any upstream I/O; reapplying them keeps the same utun, so
   reconnects/repairs don't leak. Kill switch on also sets `includeAllNetworks` on the VPN configuration; LAN bypass
   sets `excludeLocalNetworks` plus excluded routes, and the relay connects private IPs / local names directly.
@@ -352,7 +434,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   `tunnel engine …` repairs, hev's thread ending by itself (`Hev.died`) and full reconnects restart hev.
 - App ↔ tunnel: settings JSON in the App Group (`group.dev.resproxy`), secrets in the Keychain (access group
   `$(AppIdentifierPrefix)dev.resproxy.shared`), commands and status via `sendProviderMessage` (`TunnelMessage`),
-  last status / usage as files in the App Group.
+  last status / usage as files in the App Group. `SharedStore.updateSettings` holds a `flock` on `settings.lock` in
+  the App Group across processes and never overwrites a `settings.json` it can't read.
 - ISP / mobile: as on Android (New IP per type, mobile change-IP link with a 15 s wait inside the check task, kept IPs).
   The tunnel refreshes balances about hourly and posts low-balance notifications; balance calls and the change-IP GET
   go direct (not through the VPN chain). No dead exit-node session switch on iOS.
@@ -376,33 +459,44 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   before the fake-IP check, the gate, LAN and the upstream: 100.64/10, fd7a:115c:a1e0::/48, MagicDNS and bare peer
   names go to `Node.Dial` (known peers only). Those connections live in `tailnetConns`: never closed by `closeConns`,
   rotations, gate changes or `setUpstream`, counted apart (`tailnetUp/Down` in `status`, subtracted from usage).
-  Starting / enabled but not running: `tailnetDown` answers reply 4 (never the proxy). `TailnetNode` has its own lock,
+  Starting / enabled but not running: `tailnetDown` answers reply 4 (never the proxy), also for names:
+  `*.<MagicDNS suffix>` and the devices' bare names, from the bridge command `tailnetNames {suffix, names}` (the tunnel
+  sends `Tailnet.downNames` from the saved `tailnet.json` at start and on tailnet changes) and from what the node last
+  had in this process (`Node.Names()`, kept across start / stop / status). Bare names are only for this tailnet's own
+  devices (under its MagicDNS suffix, not shared in: `ShareeNode`); on a clash the first by sorted DNS name wins (both
+  apps). `TailnetNode` has its own lock,
   debounced restarts on settings (1.5 s), the crash marker `tailnet_starting` in the App Group (cleared after 60 s or by
   a node that ran; present at the next start = wait 2 / 4 / 8 min and try again, the count kept in the marker, off
   with a message after 3 crashes in a row), retries a start that failed (5 s doubling to 2 min, at once after a network
   switch; before, "Couldn't start" stayed until the tailnet was turned off and on), and publishes `tailnet.json`.
   Dial watchdog: the node reports dials to known devices that failed since the last one that worked (`dialFails`,
-  `dialError`, `dialFailingAt` in its status); `TailnetNode.watchDials` logs them and, after ≥3 failures to ≥2 different addresses over ≥45 s,
+  `dialError`, `dialFailingAt` in its status; a peer that refuses or resets counts as a working dial; dials to an
+  unknown target refresh the peer table at most once a second, one at a time, an IP literal only when the table is
+  older than 3 s); `TailnetNode.watchDials` logs them and, after ≥3 failures to ≥2 different addresses over ≥45 s,
   dumps the node's log tail into diag.log and restarts the node once per run of failures (at most every 10 min; seen:
   tailnet hung after several Wi-Fi ↔ cellular switches until turned off and on). Within 3 min of a network switch it
   restarts after ≥3 failures over 15 s, even to one address (a camera behind a subnet router). Android has the status fields, no watchdog yet.
   The node runs while the tunnel runs and `tailnet.enabled` (per chain, see Chains); Disconnect stops it with
   everything else (the old tailnet-only mode, `connectTailnetOnly` / `startTailnetOnly` / `mode: tailnet`, is gone;
   `tailnetOnly` now means the light Direct tunnel or a pause). With the kill switch on, `includeAllNetworks` is off for
-  a pause and light Direct (`saveManager(proxy:)`, `VpnSwitch.lightChanged`). Secrets: auth key and node-state key (hex AES-256) in the shared Keychain,
+  a pause and light Direct (`saveManager(proxy:)`, `VpnSwitch.lightChanged`). Secrets: auth key and node-state key (hex AES-256) in the shared Keychain
+  (`tailnetStateKey()` throws while the Keychain is unreadable and creates a key only when none exists),
   node state encrypted in the App Group's `tailnet/`; `tailnet_joined` holds the name once it ran logged in (setup UI
   until then); `clearTailnet()` on "Remove this phone". None of it in backups. App: `TailnetView.swift` (setup with auth
   key or browser, joined view, Advanced) and the Home card; status comes with every `TunnelReply` (`tailnet`).
 - **Subnet routes** (`tailnet.acceptRoutes`, default on; Android too, see its tailnet bullet): the node sets tsnet's `RouteAll` pref on
-  every start (both ways; tsnet's default is per OS). Peers' primary routes (no exit-node /0, nothing inside 100.64/10,
-  fd7a::/48 or 198.18/15) are in the status (`routes`, per peer too); `IsTailnetHost` / `resolve` accept addresses in
-  them, so the relay sends e.g. 192.168.1.2 to the node before the LAN check. `dialPeer` dials a routed address only
-  if tsnet's `UserDialPlan` says it goes through the tailnet: otherwise tsnet falls back to an OS socket, past the proxy.
+  every start (both ways; tsnet's default is per OS). Peers' primary routes are in the status (`routes`, per peer too)
+  if they are private unicast prefixes (`subnetRoute`): inside 10/8, 172.16/12, 192.168/16 or fc00::/7, not /0, not
+  overlapping 100.64/10, fd7a:115c:a1e0::/48 or 198.18/15; public, loopback, link-local and multicast routes are refused
+  (`acceptPublicRoutes`, off, no setting yet). `IsTailnetHost` / `resolve` accept addresses in
+  them, so the relay sends e.g. 192.168.1.2 to the node before the LAN check. Peers (tailnet IPs and routed addresses
+  alike) are dialled only through `netstackDial`: it requires tsnet's `UseNetstackForIP`, then calls `NetstackDialTCP`,
+  never `srv.Dial`, which falls back to an OS socket for an address no peer routes, out past the proxy.
   The tunnel routes them in: tailnet-only adds them to `includedRoutes`; proxy mode with LAN bypass carves them out of
   the excluded private ranges (`Tailnet.excluding`, `Cidr.subtracting`) and includes them. Route changes reapply the
   network settings (same utun, hev keeps running). A route that covers the network the iPhone is on (its en*
   interfaces' subnets, `localNetworks()`, `Tailnet.routesOffLocal`, re-checked on every path update and 3 s later) is
-  left out of the tunnel: at home, a subnet router sharing the home LAN pulled the LAN into the tunnel and broke the
+  left out of the tunnel (only the local network's part of it; a local network wider than a route keeps the route): at home, a subnet router sharing the home LAN pulled the LAN into the tunnel and broke the
   Apple Watch (its link through the iPhone, `terminusd` on utunN, failed with "No route to host": no weather, no Watch
   apps' internet) plus AirPlay and other local UDP. Android doesn't do this yet (there the LAN still goes through the
   subnet router at home).
@@ -433,12 +527,15 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   node and so the RPC itself: the phone is unreachable until turned on locally. It also publishes the active
   provider's location catalog (`Tailnet.controlLocations`, only when it changes or a new node runs), served read-only
   as `GET /v1/locations` and `/v1/locations/CC`. Never serialize whole settings, profiles, accounts or raw errors.
-- Roles are read/control. Pins are checked on TLS, every request and queued dispatch. Receipts are volatile:
+- Roles are read/control. Pins are checked on TLS, every request and queued dispatch with one rule (`Policy.roleOf`):
+  the first entry with the pin decides, and an unknown role pairs nothing. Receipts are capped at 64 per client and
+  1024 in all. `pair-control.py` writes only after it read the policy completely; only a missing file counts as "no
+  policy". tsnet's login URL is redacted from the node's log (`redactAuthURL`). Receipts are volatile:
   ten-minute deduplication, 30-second queued expiry, new instanceId on listener restart. `dispatched` means
   submitted to Android, never a checked connection. Phone behaviour a poller sees: docs/CONTROL-API.md.
 - Protocol/provisioning: `docs/CONTROL-API.md`; control-center prompt: `docs/CONTROL-CENTER-HANDOFF.md`. Go tests
   include mTLS/role/revocation/queue and an HTTPS exchange between two tsnet nodes. Race checks:
-  `CGO_ENABLED=1 go test -race ./internal/control ./internal/tailnet`. Tested on the emulator against
+  `CGO_ENABLED=1 go test -race ./internal/... ./cmd/resproxy-helper/...` (passes). Tested on the emulator against
   `cmd/tailnettest` (pair, switch on, status / locations / recheck over mTLS, switch off = refused). Not on iOS (the Go code is linked there but
   never enabled).
 
@@ -463,6 +560,13 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
    or exit node's IP from here): the gate still waits for the check, then opens whatever the verdict, with
    `ipWarning` in the status. A chain without a proxy doesn't wait at all: the gate opens once the probe went
    through the chain and the IP is checked in the background (iOS and Android).
+   Every platform's gate ignores a check that began before the last block (gate generation: Android / iOS / Chrome
+   `gateGen`; every `blockTraffic()` bumps it, `allowTraffic(ip, gen)` / iOS `allowTraffic(_:gen:)` opens only if no
+   block happened since). Android: `repair()` closes the gate before rebuilding, the check after it reopens it; the
+   check uses what was built (`profile.proxy`, `warnOnly`), not live settings, and changing Block / Warn only,
+   `recheckOnConnect` or `rotateThreshold` re-checks (`Keys.check`). Chrome direct mode can't drop open connections
+   (open tunnels and WebSockets survive a gate close or rotation; extensions can't close Chrome's sockets, only new
+   requests are blocked); helper mode closes them (`closeConns`).
 4. **Kill switch** on (default): failures put the tunnel into `PROXY_DOWN` with traffic blocked, and it keeps
    retrying. Off: traffic goes direct while it keeps retrying. It doesn't apply to the light Direct tunnel (nothing
    there is meant to go through a proxy).
@@ -474,11 +578,15 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
    it fires, i.e. when the process died), `KeepAliveJob` (JobScheduler, every 15 min, persisted, plus a one-shot after
    `onDestroy`), boot / update, opening the app and unlocking the phone (`USER_PRESENT` → `kick`) restart or hurry it. A failed reconnect keeps the old TUN
    open with the kill switch (traffic blocked, not direct). `onRevoke` with the permission still granted reconnects.
+   A killed tunnel is restarted whenever `wasConnected` (alarm, job, app opened), whatever "Reconnect automatically"
+   says; that setting only gates boot / app update (`KeepAlive.shouldStart`). Disconnect from the notification needs
+   the phone unlocked (`setAuthenticationRequired`), the QS tile uses `unlockAndRun`.
    Everything is written to the diagnostics log (`data/DiagLog.kt`, `files/diag.log`, Settings → Diagnostics),
    including why the previous process ended (`ApplicationExitInfo`).
    iOS: once the tunnel is up, `fail()` no longer stops it: PROXY_DOWN "… — retrying" and `scheduleRetry()` reconnects
    with backoff (5 s … 2 min) in its own task. With the kill switch off, `onProxyFailure` stops the plumbing and
-   reapplies the network settings without routes or DNS (`capture: false`, traffic direct) until the reconnect.
+   reapplies the network settings without routes or DNS (`capture: false`, traffic direct) until the reconnect; it
+   releases traffic in a task under the lock, only for the same `connGen`.
    Only a failure before the tunnel is up (no account, interface setup) goes back to iOS as a start error.
 6. **Never fall back to an unchained connection** when the selected VPN can't be set up (`chainBroken`).
    That would show the real IP to the proxy.
@@ -492,8 +600,12 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
    out of Mullvad" until the user taps Log in.
 8. Secrets (accounts, VPN profiles, Mullvad, API keys, tailnet auth key) are stored encrypted with Keystore AES-GCM
    (`data/SecretStore.kt`). The tailnet node state (node key) is an AES-GCM file (`files/tailnet/state.enc`) whose key
-   is in `TailnetRepository`; like Mullvad devices it is per install and never in a backup. The tailnet auth key is
-   never in a backup either; only a config push with the Tailnet part sends it (to a device the user accepts it on). Backups are PBKDF2 + AES-GCM (`data/Backup.kt`, prefix `resproxy-backup-v1:`).
+   is in `TailnetRepository`; like Mullvad devices it is per install and never in a backup. It is written atomically
+   (tmp file synced, renamed, folder synced), then copied to `state.enc.bak`; a damaged file is restored from the copy,
+   an empty one with no copy starts fresh, one that doesn't decrypt is an error. The tailnet auth key is
+   never in a backup either; only a config push with the Tailnet part sends it (to a device the user accepts it on). Backups are PBKDF2 + AES-GCM (`data/Backup.kt`, prefix `resproxy-backup-v1:`);
+   a backup with PBKDF2 `iter` outside 1…1,000,000 is refused before deriving (Android, iOS: "This backup uses settings
+   this app doesn't support").
 9. Never show the proxy password, the API keys or the backup passphrase in UI or logs (including the extension's
    Diagnostics log in `chrome.storage.session`).
 10. Chrome: secrets are AES-GCM encrypted with a non-extractable key in IndexedDB (`background/store.ts`); only the
@@ -521,7 +633,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 
 | Path | What |
 |---|---|
-| `src/core/` | Platform-neutral ports of the Kotlin logic: `models` (settings, normalization, sessions, `PROVIDER_INFO`), `backup`, `presets`, `providers` (proxy lists, provider API parsing, alerts), `locations`, `reputation` (parsers, DNSBL, verdict), `vpn` (wg-quick parser, Mullvad API/relays), `pac` |
+| `src/core/` | Platform-neutral ports of the Kotlin logic: `models` (settings, normalization, sessions, `PROVIDER_INFO`), `backup`, `presets`, `providers` (proxy lists, provider API parsing, alerts), `locations`, `reputation` (parsers, DNSBL, verdict), `vpn` (wg-quick parser, Mullvad API/relays), `pac`, `net` (IPv4 / IPv6 / host name checks), `rules` (`normalizeMatch`), `mask` (page-facing secret placeholders) |
 | `src/background/` | `main.ts` (listeners, message API, catalogs, backup), `tunnel.ts` (controller), `browser.ts` (PAC, DNR gate, WebRTC, badge), `helper.ts` (native messaging client), `balances.ts` (hourly balances, alerts; `chrome.storage.local` keys `balances` / `balanceAlerted`), `store.ts`, `log.ts` |
 | `src/ui/` | `popup.tsx` (home), `options.tsx` (settings pages), `pickers.tsx` (location, VPN), `components.tsx`, `blocked.ts` |
 | `src/shared/protocol.ts` | Status type and the page ↔ worker message API |
@@ -558,7 +670,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 | `App/DnsViews.swift` | Settings → DNS (default DNS, saved servers: presets or custom, swipe to delete with the chains that use it), `DnsServerEditor`, `DnsPicker` (default or a chain: Default / Automatic / ordered saved servers) |
 | `App/ImportViews.swift` | Settings → Import (QR scanner, paste, file; preview then save a VPN profile / add proxies / add a chain / open the backup import), `ShareChainView` (chain strip → Share…: link + QR, VPN profile only when ticked), `onOpenURL` for `resproxy://` links and `.conf` files (`AppModel.incoming`). Core: `ResProxyCore/Imports.swift` (`Importer.classify`, `ChainShare`, `shareChain` / `importChain`) |
 | `App/TailnetView.swift` | Tailnet page (setup: auth key or browser sign-in, then "Add this iPhone"; joined: on/off, finish sign-in, expiry, subnet routes, Advanced = name / coordination server, remove, then devices last: own devices, and the Mullvad add-on's nodes (`TailnetPeer.mullvad`, Go `Peer.Mullvad` = has a location) on their own searchable page) and `TailnetHomeCard` |
-| `Shared/` | Compiled into the app and the widget: `VpnSwitch` (connect / disconnect / pause / chain switch, the one copy of the on-demand, includeAllNetworks and tailnet-only rules; only the app creates the VPN configuration) and `Intents.swift` (App Intents, `LiveActivityIntent` so iOS runs them in the app's process; `ChainEntity`) |
+| `Shared/` | Compiled into the app and the widget: `VpnSwitch` (connect / disconnect / pause / chain switch, the one copy of the on-demand, includeAllNetworks and tailnet-only rules; only the app creates the VPN configuration) and `Intents.swift` (App Intents, `LiveActivityIntent` so iOS runs them in the app's process; `ChainEntity`). Disconnect, the on / off toggle (`SetProxyIntent`, so also turning on from Control Center while locked), Pause and Use a chain require an unlocked phone (`authenticationPolicy = .requiresAuthentication`); Turn on doesn't |
 | `Widget/` | Widget extension: home / lock screen widget (status, on / off, pause, up to three chains) and iOS 18 Control Center controls (on / off toggle, Pause 15 min). Reads `status.json` / `settings.json` only (no Keychain); the tunnel reloads timelines and controls when phase, chain, IP or pause change (`reloadWidgets`). `App/Shortcuts.swift`: `AppShortcutsProvider` and `NewIpIntent` (asks twice, app only) |
 | `scripts/gen-project.py` | Writes `ResProxy.xcodeproj` (no XcodeGen). Re-run after adding/removing files; don't hand-edit the pbxproj. On Windows it writes CRLF (convert to LF) and stamps the version with the commit count |
 | `scripts/build-native.sh` | Builds `build/native/<sdk>/libhev.a` + `libresproxy.a` (Go) and headers; the tunnel target runs it as a build phase |
@@ -622,7 +734,11 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   `--zip` adds the release zip, `--watch` rebuilds). End-to-end: build, then
   `CHROMIUM=$LOCALAPPDATA/ms-playwright/chromium-1228/chrome-win64/chrome.exe node test/e2e.mjs` (Playwright's
   open-source Chromium; branded Chrome ignores `--load-extension`). For `--helper`, build the helper and run
-  `resproxy-helper install` first, `uninstall` afterwards.
+  `resproxy-helper install` first, `uninstall` afterwards. Real-browser gate test without Go or internet:
+  `node build.mjs && BROWSER=<Chromium or Brave executable> node test/browser-gate.mjs` (fake local proxy, temp
+  profile, headless): the gate (service workers, LAN, anchored regexes), blocked.html (dynamic URL, exact continue
+  URL), masked `state`, reconnecting after an extension reload. On the Mac:
+  `BROWSER="/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"`.
 - Regenerate backup vectors after a format change: `WRITE_VECTORS=1` for both `npm test` and
   `./gradlew testDebugUnitTest --tests '*writeAndroidVector'`.
 - iOS opens all three backup vectors and writes `backup-ios.txt`; Android and Chrome open it.
@@ -666,6 +782,9 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 
 ## Gotchas learned the hard way
 
+- Dec 2026 audit: `docs/audit-2026-12/REPORT.md` lists the findings; each fixed one is guarded by a test (Go
+  `*hardening_test.go`, `dns_fix_test.go`, `target_test.go`, `front_fix_test.go`; Swift `SecurityTests.swift`; Chrome
+  `test/hardening.test.ts`, `test/tunnel.test.ts`, `test/browser-gate.mjs`; Android `AuditFixesTest.kt`).
 - **Android 17 blocks app traffic between Android users** (loopback and the device's own IP both time out).
   Cross-profile sync over local sockets is impossible. Moving data between profiles is manual (encrypted
   backup file).
@@ -778,6 +897,14 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   `NOT_VPN` + `INTERNET` `NetworkRequest` and treat "new network after a loss" as a switch.
 - Reputation reports are cached per IP for 1 h, and a sticky session keeps the same IP. When API keys change
   (saved as you type), the service clears the cache and re-checks, otherwise new sources never show up.
+- Verdicts (Android, iOS): CLEAN needs a risk source that answered (IPAPI_IS, PROXYCHECK, ABUSEIPDB, IPQS,
+  SCAMALYTICS), else UNKNOWN (unless something found the IP worse). Each DNSBL also gets its zone's test entry
+  `2.0.0.127.<zone>` (iOS `Dnsbl.controlName`): answers outside 127/8, a missing control answer or a refused query =
+  failed source. The IP echo must be exactly one IP (`parseEcho`: Android `ReputationRepository`, iOS `Reputation`).
+  Android: ip-api.com is http-only for free, so it is asked through the exit proxy, never directly with the real IP
+  while a proxy exists; the relay's failure text in diag.log has the target replaced by `‹site›` (`RelayHealth.redact`).
+- IP literals (Android): never `InetAddress.getByName` on a string that might be a name (it does DNS, and
+  `x:y.example.com` passed the old `contains(':')` checks). Use `net/IpLiteral.kt` (`parse` / `isLiteral` / `address`).
 - Compose settings text fields keep local state (`TextSetting` / `NumberField`), because DataStore writes are
   async and binding straight to them drops typed characters.
 - Backup import must run in `appScope` and write accounts last: saving accounts swaps the first-run UI out
@@ -810,6 +937,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   netmap" means peers: the self node's name and DNS config are there from the saved state before any peer. iOS logs
   `tailnet: devices N s after start` and tailscale's own lines when > 3 s. Light Direct has no health loop: its
   `lightLoop` restarts hev when its thread ended by itself (every 5 s).
+- `Hev` keeps a per-start generation and semaphore: a hev thread that outlives `stop()` can't mark the next one dead.
 - tsnet in the extension: `netns.SetDisableBindConnToInterface(true)` (`tailnet_ios.go`). Otherwise tailscale binds its
   sockets to the "default route" interface, which is our own utun while the proxy runs, and loops into the tunnel.
 - **`Bridge.call` arguments must not be named `id` or `cmd`**: they are the request envelope's, and `Bridge.call` set
@@ -839,10 +967,14 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 - **Chrome caches proxy credentials per proxy host** and keeps sending them preemptively: a new session's
   password/username would never be used, and a wrong password goes unnoticed while the cached one works. Clearing the
   proxy origin's cookies (`browsingData.remove({origins}, {cookies})`) also clears its HTTP auth cache and makes
-  Chrome open new connections; that's done on every credential change in direct mode. Side effect: cookies of the
+  Chrome open new connections. Direct mode remembers the last proxy credentials per host (`proxyAuthKey` in
+  `chrome.storage.local`) and clears the cache whenever they differ, also across disconnects. Side effect: cookies of the
   provider's site (e.g. an iproyal.com dashboard login) go too. Helper mode avoids all of this (constant token).
-- declarativeNetRequest rejects a `regexFilter` whose compiled form exceeds 2 KB: keep LAN patterns as several small
-  rules. Write them with `String.raw` (in a plain string `'\.'` is just `.`).
+- declarativeNetRequest rejects a `regexFilter` whose *compiled* RE2 program exceeds 2 KB (connect then throws). Three
+  strict 0–255 octet groups already exceed it: keep IP patterns loose (`[0-9]{1,3}`) and anchored, split over several
+  small rules. Write them with `String.raw` (in a plain string `'\.'` is just `.`).
+- `chrome.runtime.reload()` leaves an extension loaded with `--load-extension` disabled in headless Brave. Tests reload
+  through `chrome.developerPrivate.reload` on chrome://extensions (developer mode on), as the extensions page does.
 - Native messaging replies carry `ok` (success flag); never use `ok` as a field name in a reply payload (the helper's
   status uses `conns` / `connFails`).
 - Count relay bytes as they flow (`countWriter`), not when a tunnel closes: Chrome keeps tunnels open for minutes.
@@ -860,7 +992,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   browser, "forbidden" = extension ID not in `allowed_origins`, "failed to start" = binary missing/blocked).
   A Brave that was already running when the helper got registered kept answering "host not found" (a fresh Brave
   found it): restart the browser after `resproxy-helper install`. The helper logs every start to
-  `%LOCALAPPDATA%/ResProxy/helper.log` (`os.UserCacheDir()/ResProxy`), which tells whether the browser launches it.
+  `%LOCALAPPDATA%/ResProxy/helper.log` (`os.UserCacheDir()/ResProxy`, mode 0600, no CONNECT hosts), which tells
+  whether the browser launches it.
 - An unpacked extension's pages load fresh from disk but its service worker keeps running the old code until the
   extension is reloaded: the sidebar's version (from the manifest the worker loaded) shows which one runs.
 
