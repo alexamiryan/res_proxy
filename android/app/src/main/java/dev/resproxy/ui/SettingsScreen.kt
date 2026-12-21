@@ -163,6 +163,14 @@ fun SettingsScreen(onBack: () -> Unit, onAccount: (Provider) -> Unit, onPage: (S
             }
             Hint("Requires Tailnet to be on and a paired controller. Off by default. Saved in backups; removing this phone from the tailnet turns it off.")
         }
+        // As on iOS: the version (0.1.<commit count>, the release's number) at the bottom of the hub.
+        Text(
+            "ResProxy ${dev.resproxy.BuildConfig.VERSION_NAME}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 16.dp),
+        )
     }
 }
 
