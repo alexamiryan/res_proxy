@@ -243,7 +243,14 @@ fun AppSettings.mirrorLegacy(): AppSettings {
  * A save: legacy edits (code that still sets provider, location, VPN) go into the active chain unless the chains
  * themselves changed; then the legacy fields mirror the active chain.
  */
-fun AppSettings.reconcile(before: AppSettings): AppSettings {
+fun AppSettings.reconcile(before: AppSettings): AppSettings = reconcileChains(before).let { s ->
+    // Another place (a chain switch, a pushed or edited chain, the pickers) or back to residential: that place's
+    // remembered session, or none (the service makes one). The previous place's session must never follow along: it
+    // would be saved under the new place and the place's own IP lost. The same place keeps its session (New IP).
+    if (s.proxyType == ProxyType.RESIDENTIAL && (s.sessionKey != before.sessionKey || before.proxyType != ProxyType.RESIDENTIAL)) s.restoreSession() else s
+}
+
+private fun AppSettings.reconcileChains(before: AppSettings): AppSettings {
     if (chains != before.chains || activeChain != before.activeChain) return normalizeChains()
     val i = chains.indexOfFirst { it.id == activeChain }
     if (i < 0) return normalizeChains()

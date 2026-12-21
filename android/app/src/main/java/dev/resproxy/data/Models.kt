@@ -295,6 +295,23 @@ data class AppSettings(
     fun restoreSession(now: Long = System.currentTimeMillis()): AppSettings =
         copy(sessionId = sessions[sessionKey]?.takeIf { !it.expired(now) }?.id.orEmpty())
 
+    /**
+     * Sessions for other places than the active one (site-rule chains): [places] is session key → lifetime. A place's
+     * live session is kept, a missing or expired one is made with [newId]; the active [sessionId] and every other
+     * entry stay as they are. Returns the settings to save (this very object when nothing was missing) and each
+     * place's session id.
+     */
+    fun withPlaceSessions(places: Map<String, Int>, now: Long = System.currentTimeMillis(), newId: () -> String): Pair<AppSettings, Map<String, String>> {
+        var map = sessions
+        val ids = mutableMapOf<String, String>()
+        for ((key, lifetime) in places) {
+            val have = map[key]?.takeIf { !it.expired(now) }
+            val e = have ?: SavedSession(newId(), now, lifetime).also { map = map + (key to it) }
+            ids[key] = e.id
+        }
+        return (if (map === sessions) this else copy(sessions = map)) to ids
+    }
+
     companion object {
         const val SCHEMA = 4
     }

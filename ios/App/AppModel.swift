@@ -479,11 +479,7 @@ final class AppModel: ObservableObject {
     /// A copy of `id` (or of the active chain) under a new name, selected.
     func addChain(copying id: String? = nil, name: String? = nil) {
         updateSettings { s in
-            let src = s.chains.first { $0.id == (id ?? s.activeChain) } ?? s.chain
-            var n = 1
-            while s.chains.contains(where: { $0.name == "Chain \(s.chains.count + n)" }) { n += 1 }
-            let c = Chain(name: name ?? (id == nil ? "Chain \(s.chains.count + n)" : src.name + " copy"), hops: src.hops, dns: src.dns,
-                          badIpAction: src.badIpAction)
+            let c = s.chainCopy(of: id, name: name)
             s.chains.append(c)
             s.activeChain = c.id
         }

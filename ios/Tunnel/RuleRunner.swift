@@ -16,6 +16,12 @@ final class RuleRunner {
     private var plan = RulePlan()
     private var checks: [String: Task<Void, Never>] = [:]
     private var states: [String: RuleChainStatus] = [:]
+    /// What decides a rule chain's verdict (threshold, checks on / off, each chain's Block / Warn only) when its IP was
+    /// last checked: a change checks again, without rebuilding the chains.
+    private var builtDecision = ""
+    /// Which check of a chain may write its state and open its gate (the latest one started for it).
+    private var attempt: [String: Int] = [:]
+    private var attemptSeq = 0
     /// Bumped by `stop()`: an `apply` suspended at an await when the tunnel tore down must not build anything after.
     private var gen = 0
 
@@ -38,7 +44,17 @@ final class RuleRunner {
         }
         let table: [[String: Any]] = next.rules.map { ["match": $0.match, "target": $0.target] }
         let key = keyOf(table, specs, errors)
-        guard g == gen, force || key != builtKey else { return }
+        let decision = "\(s.rotateThreshold.rawValue)|\(s.recheckOnConnect)|" + next.chains.map { "\($0.id):\($0.warnOnly)" }.joined(separator: ",")
+        guard g == gen else { return }
+        if !force && key == builtKey {
+            if decision != builtDecision {
+                builtDecision = decision
+                plan = next
+                await recheck(next.chains, g)
+            }
+            return
+        }
+        builtDecision = decision
         let first = builtKey == nil
         plan = next
         builtKey = key
@@ -48,6 +64,7 @@ final class RuleRunner {
         if next.rules.isEmpty {
             await stop()
             builtKey = key
+            builtDecision = decision
             return
         }
         if first || force { log.info("rules: \(next.rules.count) rule(s), \(next.chains.count) other chain(s)") } else { log.info("rules changed") }
@@ -61,23 +78,25 @@ final class RuleRunner {
             tc.update { $0.rulesSkipped = n > 0 ? n : nil }
         } catch { log.warning("rules: \(error.localizedDescription)") }
         // Chains no longer used: stop them. All others are rebuilt (cheap; their IP is checked again).
-        for id in states.keys where specs[id] == nil && errors[id] == nil {
-            checks[id]?.cancel(); checks[id] = nil
+        for id in Array(states.keys) where specs[id] == nil && errors[id] == nil {
+            checks[id]?.cancel(); checks[id] = nil; attempt[id] = nil
+            states[id] = nil
             _ = try? await Bridge.call("ruleChainStop", ["chain": id])
         }
-        var nextStates: [String: RuleChainStatus] = [:]
+        // Every state is in `states` before its check starts: a check that finished while the next chain was still
+        // starting found no entry (or one that was replaced afterwards) and its chain stayed on "Checking its IP…".
         let names = Dictionary(uniqueKeysWithValues: s.chains.map { ($0.id, $0.name) })
         for (id, why) in errors {
-            checks[id]?.cancel(); checks[id] = nil
+            checks[id]?.cancel(); checks[id] = nil; attempt[id] = nil
             _ = try? await Bridge.call("ruleChainStop", ["chain": id])
             var st = RuleChainStatus(id: id, name: names[id] ?? id)
             st.message = why + " — its sites are blocked"
-            nextStates[id] = st
+            states[id] = st
             log.warning("rules: chain “\(st.name)”: \(why)")
         }
         for c in next.chains {
             guard var args = specs[c.id] else { continue }
-            checks[c.id]?.cancel(); checks[c.id] = nil
+            checks[c.id]?.cancel(); checks[c.id] = nil; attempt[c.id] = nil
             var st = RuleChainStatus(id: c.id, name: c.name)
             args["chain"] = c.id
             guard g == gen else { return }
@@ -85,16 +104,40 @@ final class RuleRunner {
                 _ = try await Bridge.call("ruleChain", args)
                 guard g == gen else { _ = try? await Bridge.call("ruleChainStop", ["chain": c.id]); return }
                 st.message = "Checking its IP…"
-                let chain = c
-                checks[c.id] = Task { [weak self] in await self?.checkLoop(chain) }
+                states[c.id] = st
+                startCheck(c)
             } catch {
                 st.message = "Couldn't start: \(error.localizedDescription) — its sites are blocked"
                 log.warning("rules: chain “\(c.name)”: \(error.localizedDescription)")
+                states[c.id] = st
             }
-            nextStates[c.id] = st
         }
         guard g == gen else { return }
-        states = nextStates
+        publish()
+    }
+
+    private func startCheck(_ c: Chain) {
+        checks[c.id]?.cancel()
+        attemptSeq += 1
+        let a = attemptSeq
+        attempt[c.id] = a
+        checks[c.id] = Task { [weak self] in await self?.checkLoop(c, a) }
+    }
+
+    /// The threshold, checks on / off or a chain's Block / Warn only changed: the running rule chains' IPs are judged
+    /// again (their gates closed meanwhile; reports are cached, so it is quick). Chains and sessions stay as they are.
+    private func recheck(_ chains: [Chain], _ g: Int) async {
+        log.info("rules: IP check settings changed, re-checking")
+        for c in chains where checks[c.id] != nil {
+            guard var st = states[c.id] else { continue }
+            checks[c.id]?.cancel(); attempt[c.id] = nil
+            _ = try? await Bridge.call("ruleGate", ["chain": c.id, "open": false])
+            guard g == gen else { return }
+            st.open = false
+            st.message = "Checking its IP…"
+            states[c.id] = st
+            startCheck(c)
+        }
         publish()
     }
 
@@ -107,6 +150,8 @@ final class RuleRunner {
         builtKey = nil
         plan = RulePlan()
         states = [:]
+        attempt = [:]
+        builtDecision = ""
         tc.update { $0.rulesSkipped = nil }
         publish()
     }
@@ -146,13 +191,16 @@ final class RuleRunner {
                     throw UserError("No \(h.provider.label) \(h.proxyType.shortLabel) account or proxy")
                 }
                 if h.proxyType == .RESIDENTIAL && v.connection.sticky {
-                    v = v.restoreSession()
-                    if v.sessionId.isEmpty {
-                        // A new session for this place, remembered like the active chain's (so its IP stays).
-                        v = v.withSession(Presets.newSessionId())
-                        let sessions = v.sessions
-                        store.updateSettings(notify: false) { $0.sessions = sessions }
+                    // This place's session, remembered like the active chain's (so its IP stays). Decided against the
+                    // settings as they are now and saved only when the place had none: writing the map of an old
+                    // copy dropped the other places' sessions, and every apply then made new ones.
+                    let place = [v.sessionKey: v.effectiveLifetime]
+                    var cur = store.settings()
+                    var ids = cur.placeSessions(place) { Presets.newSessionId() }
+                    if cur.sessions != store.settings().sessions {
+                        store.updateSettings(notify: false) { ids = $0.placeSessions(place) { Presets.newSessionId() } }
                     }
+                    v.sessionId = ids[v.sessionKey] ?? ""
                 }
                 hops.append(["kind": "PROXY", "proxy": Bridge.endpointJSON(try tc.endpoint(Profile(account: acc, settings: v)))])
             }
@@ -164,7 +212,7 @@ final class RuleRunner {
     }
 
     /// Checks the chain's exit IP until it has a verdict; the gate opens if it passes or the chain only warns.
-    private func checkLoop(_ c: Chain) async {
+    private func checkLoop(_ c: Chain, _ a: Int) async {
         while !Task.isCancelled {
             let s = store.settings()
             let warnOnly = c.warnOnly
@@ -174,7 +222,7 @@ final class RuleRunner {
                 if Task.isCancelled { return }
                 st.exitIp = ip
                 let report = await tc.check(ip, force: false)
-                if Task.isCancelled { return }
+                if Task.isCancelled || attempt[c.id] != a { return }
                 st.verdict = report.verdict
                 let passed = report.verdict != .UNKNOWN && report.verdict.severity < s.rotateThreshold.severity
                 if passed || warnOnly || !s.recheckOnConnect {
@@ -183,7 +231,7 @@ final class RuleRunner {
                         : (report.verdict == .UNKNOWN ? "No reputation source answered" : "IP is \(report.verdict.word)") + " (warn only)"
                     _ = try? await Bridge.call("ruleGate", ["chain": c.id, "open": true])
                     log.info("rules: chain “\(c.name)” exit IP \(ip) \(report.verdict.rawValue): traffic allowed")
-                    finish(st)
+                    finish(st, a)
                     return
                 }
                 st.open = false
@@ -193,28 +241,29 @@ final class RuleRunner {
                     // No rotation for rule chains: blocked until the user changes the chain (New IP works on the active one).
                     st.message = "IP \(ip) is \(report.verdict.word) — its sites are blocked. Make it the active chain to get a new IP."
                     log.info("rules: chain “\(c.name)” exit IP \(ip) is \(report.verdict.word): blocked")
-                    finish(st)
+                    finish(st, a)
                     return
                 }
             } catch {
-                if Task.isCancelled { return }
+                if Task.isCancelled || attempt[c.id] != a { return }
                 if warnOnly {
                     st.open = true
                     st.message = "Couldn't check the IP (\(error.localizedDescription))"
                     _ = try? await Bridge.call("ruleGate", ["chain": c.id, "open": true])
-                    finish(st)
+                    finish(st, a)
                     return
                 }
                 st.open = false
                 st.message = "Couldn't check the IP (\(error.localizedDescription)) — its sites are blocked, retrying"
             }
-            finish(st)
+            finish(st, a)
             try? await Task.sleep(nanoseconds: 60_000_000_000)
         }
     }
 
-    private func finish(_ st: RuleChainStatus) {
-        guard states[st.id] != nil else { return }
+    private func finish(_ st: RuleChainStatus, _ a: Int) {
+        // Only the chain's latest check: one from an earlier build (or before a re-check) must not replace its state.
+        guard attempt[st.id] == a, states[st.id] != nil else { return }
         states[st.id] = st
         publish()
     }

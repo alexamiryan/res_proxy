@@ -6,7 +6,7 @@
 import { type Account, type Provider, PROVIDER_LABEL } from '../core/models'
 import { geonodeAuth } from '../core/locations'
 import {
-  type Balance, GEONODE_USAGE_URL, IPROYAL_ME_URL, IPROYAL_ORDERS_URL, ProviderApiError, applyOrderExpiry, dueAlerts, hasBalanceApi,
+  type Balance, GEONODE_USAGE_URL, IPROYAL_ME_URL, IPROYAL_ORDERS_URL, ProviderApiError, apiIdentity, applyOrderExpiry, dueAlerts, hasBalanceApi,
   mergeRemote, mobileproxyUrl, nextAlerts, parseGeonodeTrafficLeft, parseIpRoyalMe, parseIpRoyalOrders, parseMobileproxyBalance,
   parseMobileproxyList, soonestOrder,
 } from '../core/providers'
@@ -27,27 +27,61 @@ export async function loadBalances(): Promise<Balances> {
   return (balances ?? {}) as Balances
 }
 
-const inflight = new Map<Provider, Promise<Balance>>()
+/** Fetches under way, each for the account (its [apiIdentity]) it was started with. */
+const inflight = new Map<Provider, { id: string; p: Promise<Balance> }>()
 
-/** Refreshes every provider with API access (stale ones only unless [force]), then shows due alerts. */
+/**
+ * Refreshes every provider with API access (stale ones only unless [force]), then shows due alerts. An answer is only
+ * kept for the account it was fetched with: when the account was edited or replaced meanwhile (another login, a
+ * backup import), the figures saved for the provider stay as they are (the new account's, or none).
+ */
 export async function refreshBalances(apiFetch: ApiFetch, force: boolean): Promise<Balances> {
   const secrets = await loadSecrets()
   const prev = await loadBalances()
-  const next: Balances = {}
+  const got: Balances = {}
+  const ids: Partial<Record<Provider, string>> = {}
   await Promise.all((Object.values(secrets.accounts) as Account[]).filter(hasBalanceApi).map(async (a) => {
+    const id = apiIdentity(a)
+    ids[a.provider] = id
     const old = prev[a.provider]
     const age = old ? Date.now() - old.fetchedAt : Infinity
-    if (old && age < (force ? MIN_GAP_MS : MAX_AGE_MS)) { next[a.provider] = old; return }
-    let p = inflight.get(a.provider)
-    if (!p) {
-      p = fetchBalance(apiFetch, a, old).finally(() => inflight.delete(a.provider))
-      inflight.set(a.provider, p)
+    if (old && age < (force ? MIN_GAP_MS : MAX_AGE_MS)) { got[a.provider] = old; return }
+    let f = inflight.get(a.provider)
+    if (!f || f.id !== id) {
+      const p = fetchBalance(apiFetch, a, old).finally(() => { if (inflight.get(a.provider)?.p === p) inflight.delete(a.provider) })
+      f = { id, p }
+      inflight.set(a.provider, f)
     }
-    next[a.provider] = await p
+    got[a.provider] = await f.p
   }))
+  // The accounts and the saved figures as they are now, not as they were when the fetches started.
+  const [now, cur] = await Promise.all([loadSecrets(), loadBalances()])
+  const next: Balances = {}
+  for (const a of (Object.values(now.accounts) as Account[]).filter(hasBalanceApi)) {
+    const mine = ids[a.provider] === apiIdentity(a) ? got[a.provider] : undefined
+    const b = mine ?? cur[a.provider]
+    if (b) next[a.provider] = b
+  }
   await chrome.storage.local.set({ balances: next })
   await checkAlerts(next)
   return next
+}
+
+/**
+ * Accounts were saved: a provider whose account is another one now (login, password or API tokens changed, removed,
+ * replaced by a backup) loses its saved figures and its fetch under way. They were the earlier account's, and a
+ * refresh within the next seconds would have shown them again.
+ */
+export async function accountsChanged(before: Partial<Record<Provider, Account>>, after: Partial<Record<Provider, Account>>) {
+  const changed = ([...new Set([...Object.keys(before), ...Object.keys(after)])] as Provider[])
+    .filter((p) => apiIdentity(before[p]) !== apiIdentity(after[p]))
+  if (!changed.length) return
+  for (const p of changed) inflight.delete(p)
+  const cur = await loadBalances()
+  if (!changed.some((p) => cur[p])) return
+  const next = { ...cur }
+  for (const p of changed) delete next[p]
+  await chrome.storage.local.set({ balances: next })
 }
 
 /** Notifies once per low condition; a condition that's no longer due (value recovered) is re-armed. */
@@ -73,6 +107,7 @@ async function apiText(apiFetch: ApiFetch, provider: Provider, url: string, head
  * like a recovery (which would re-arm an alert).
  */
 async function fetchBalance(apiFetch: ApiFetch, a: Account, old: Balance | undefined): Promise<Balance> {
+  const id = apiIdentity(a)
   const b: Balance = { ...old, provider: a.provider, fetchedAt: Date.now(), error: undefined }
   const errors: string[] = []
   const part = async (f: () => Promise<void>) => {
@@ -89,7 +124,7 @@ async function fetchBalance(apiFetch: ApiFetch, a: Account, old: Balance | undef
         const orders = parseIpRoyalOrders(await apiText(apiFetch, a.provider, IPROYAL_ORDERS_URL, { 'X-Access-Token': a.apiToken2.trim() }))
         b.ispExpiry = soonestOrder(orders, 'ISP') || undefined
         b.mobileExpiry = soonestOrder(orders, 'MOBILE') || undefined
-        await updateProxies(a.provider, (list) => applyOrderExpiry(list, orders))
+        await updateProxies(a.provider, id, (list) => applyOrderExpiry(list, orders))
       })
     }
   } else if (a.provider === 'GEONODE') {
@@ -111,7 +146,7 @@ async function fetchBalance(apiFetch: ApiFetch, a: Account, old: Balance | undef
       const exp = list.map((p) => p.expiresAt).filter((t) => t > 0)
       b.mobileExpiry = exp.length ? Math.min(...exp) : undefined
       // Hourly: only the expiry of proxies already imported ("Refresh from provider" imports new ones).
-      await updateProxies(a.provider, (cur) => {
+      await updateProxies(a.provider, id, (cur) => {
         let changed = false
         const out = cur.map((p) => {
           const f = p.remoteId ? list.find((x) => x.remoteId === p.remoteId) : undefined
@@ -130,13 +165,17 @@ async function fetchBalance(apiFetch: ApiFetch, a: Account, old: Balance | undef
   return b
 }
 
-/** Rewrites an account's proxy list in the worker (never from a page's stale copy); [fn] returns null for no change. */
-async function updateProxies(provider: Provider, fn: (list: Account['proxies']) => Account['proxies'] | null) {
+/**
+ * Rewrites an account's proxy list in the worker (never from a page's stale copy); [fn] returns null for no change.
+ * Only while the account is still the one ([id], its [apiIdentity]) the answer was fetched with: checked inside the
+ * save, so an answer for an earlier account never lands in its successor's list.
+ */
+async function updateProxies(provider: Provider, id: string, fn: (list: Account['proxies']) => Account['proxies'] | null) {
   const cur = (await loadSecrets()).accounts[provider]
-  if (!cur || !fn(cur.proxies)) return
+  if (!cur || apiIdentity(cur) !== id || !fn(cur.proxies)) return
   await updateSecrets((x) => {
     const a = x.accounts[provider]
-    const list = a ? fn(a.proxies) : null
+    const list = a && apiIdentity(a) === id ? fn(a.proxies) : null
     return a && list ? { ...x, accounts: { ...x.accounts, [provider]: { ...a, proxies: list } } } : x
   })
 }
@@ -146,11 +185,16 @@ export async function importProxies(apiFetch: ApiFetch, provider: Provider): Pro
   const a = (await loadSecrets()).accounts[provider]
   if (provider !== 'MOBILEPROXY') throw new Error(`${PROVIDER_LABEL[provider]} can't list proxies`)
   if (!a?.apiToken.trim()) throw new Error('Enter your mobileproxy.space API token first')
+  const id = apiIdentity(a)
   const list = parseMobileproxyList(await apiText(apiFetch, provider, mobileproxyUrl('get_my_proxy'), { Authorization: `Bearer ${a.apiToken.trim()}` }))
+  let stale = false
   await updateSecrets((x) => {
     const cur = x.accounts[provider]
-    return cur ? { ...x, accounts: { ...x.accounts, [provider]: { ...cur, proxies: mergeRemote(cur.proxies, list) } } } : x
+    // The account was changed while the list was on its way: it is the earlier account's.
+    stale = !cur || apiIdentity(cur) !== id
+    return cur && !stale ? { ...x, accounts: { ...x.accounts, [provider]: { ...cur, proxies: mergeRemote(cur.proxies, list) } } } : x
   })
+  if (stale) throw new Error('The account was changed meanwhile. Refresh again.')
   log.info(`imported ${list.length} proxies from ${PROVIDER_LABEL[provider]}`)
   return list.length
 }

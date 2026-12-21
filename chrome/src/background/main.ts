@@ -7,7 +7,7 @@ import {
   emptyApiKeys, normStaticProxy, restoreSession, vpnExitImported,
 } from '../core/models'
 import { mergePasted, parseProxyList } from '../core/providers'
-import { BALANCE_ALARM, checkAlerts, importProxies, loadBalances, refreshBalances } from './balances'
+import { BALANCE_ALARM, accountsChanged, checkAlerts, importProxies, loadBalances, refreshBalances } from './balances'
 import { normalizeMullvad as normMv } from '../core/vpn'
 import { open as openBackup, seal } from '../core/backup'
 import { type LocationCatalog, CATALOG_MAX_AGE_MS, authError, builtInCatalog, canFetch, catalogRequest, parseCatalog } from '../core/locations'
@@ -177,7 +177,7 @@ async function importBackup(text: string, passphrase: string) {
   if (shared && own?.number === mullvadNumber && own.device && own.device.id !== shared.id) {
     await tunnel.removeMullvadDevice(own.device.id, mullvadNumber).catch((e) => log.warn('remove old Mullvad device', e))
   }
-  await updateSecrets((x) => ({
+  await saveSecrets((x) => ({
     accounts: Object.fromEntries(b.accounts.map((a) => [a.provider, a])),
     apiKeys: b.apiKeys,
     vpnProfiles: b.vpnProfiles.length ? b.vpnProfiles : legacy ? [legacy] : [],
@@ -252,8 +252,19 @@ async function selectProxy(provider: Provider, proxyType: ProxyType, proxyId?: s
   await tunnel.applyLocation()
 }
 
+/**
+ * A save that may change accounts: a provider whose account is another one afterwards loses its saved balance (and
+ * its refresh under way), which belonged to the earlier account.
+ */
+async function saveSecrets(fn: (s: Secrets) => Secrets, replaceUnreadable = false): Promise<Secrets> {
+  const before = await loadSecrets().catch(() => null)
+  const after = await updateSecrets(fn, replaceUnreadable)
+  await accountsChanged(before?.accounts ?? {}, after.accounts).catch((e) => log.warn('balances', e))
+  return after
+}
+
 async function updateAccount(provider: Provider, fn: (a: Account) => Account) {
-  await updateSecrets((x) => ({ ...x, accounts: { ...x.accounts, [provider]: fn(x.accounts[provider] ?? emptyAccount(provider)) } }))
+  await saveSecrets((x) => ({ ...x, accounts: { ...x.accounts, [provider]: fn(x.accounts[provider] ?? emptyAccount(provider)) } }))
 }
 
 async function addProxies(provider: Provider, type: ProxyType, text: string): Promise<number> {
@@ -280,7 +291,7 @@ async function handle(req: Request): Promise<unknown> {
     case 'updateSettings': await updateSettings((s) => ({ ...s, ...req.patch })); return null
     case 'selectProvider': await selectProvider(req.provider); return null
     case 'saveAccount':
-      await updateSecrets((x) => ({ ...x, accounts: { ...x.accounts, [req.account.provider]: unmaskAccountFields(req.account, x.accounts[req.account.provider]) } }))
+      await saveSecrets((x) => ({ ...x, accounts: { ...x.accounts, [req.account.provider]: unmaskAccountFields(req.account, x.accounts[req.account.provider]) } }))
       return null
     case 'patchAccount': {
       const { proxies: _p, provider: _v, ...fields } = req.patch as Partial<Account>
@@ -308,7 +319,7 @@ async function handle(req: Request): Promise<unknown> {
     }
     case 'refreshBalances': return refreshBalances(tunnel.apiFetch, req.force !== false)
     case 'deleteAccount':
-      await updateSecrets((x) => { const a = { ...x.accounts }; delete a[req.provider]; return { ...x, accounts: a } })
+      await saveSecrets((x) => { const a = { ...x.accounts }; delete a[req.provider]; return { ...x, accounts: a } })
       return null
     case 'saveApiKeys': await updateSecrets((x) => ({ ...x, apiKeys: unmaskApiKeys(req.keys, x.apiKeys) })); return null
     case 'saveVpnProfile':
@@ -350,7 +361,7 @@ async function handle(req: Request): Promise<unknown> {
     }
     case 'importBackup': await importBackup(req.text, req.passphrase); return null
     case 'resetSecrets':
-      await updateSecrets(() => ({ accounts: {}, apiKeys: emptyApiKeys(), vpnProfiles: [], mullvad: null }), true)
+      await saveSecrets(() => ({ accounts: {}, apiKeys: emptyApiKeys(), vpnProfiles: [], mullvad: null }), true)
       return null
     case 'openExtensionPage': await chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` }); return null
   }

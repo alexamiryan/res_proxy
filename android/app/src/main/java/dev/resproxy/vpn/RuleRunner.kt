@@ -9,6 +9,7 @@ import dev.resproxy.AppContainer
 import dev.resproxy.data.AppSettings
 import dev.resproxy.data.Chain
 import dev.resproxy.data.DiagLog
+import dev.resproxy.data.Hop
 import dev.resproxy.data.HopKind
 import dev.resproxy.data.Profile
 import dev.resproxy.data.ProxyType
@@ -55,8 +56,18 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
     private val gates = ConcurrentHashMap<String, TrafficGate>()
     private val checks = ConcurrentHashMap<String, Job>()
     private val proxies = ConcurrentHashMap<String, LocalHttpProxy>()
+    /** Read and replaced under [stateLock] (the checks run on their own jobs). */
     private var states = mapOf<String, RuleChainStatus>()
+    private val stateLock = Any()
+    /** Which check of a chain may write its state and open its gate: the latest one started for it. */
+    private val attempt = ConcurrentHashMap<String, Int>()
+    private val attemptSeq = java.util.concurrent.atomic.AtomicInteger()
     private var builtKey: String? = null
+    /**
+     * What decides a rule chain's verdict (threshold, checks on / off, each chain's Block / Warn only) when its IP was
+     * last checked: a change checks again, without rebuilding the chains.
+     */
+    private var builtDecision = ""
     private var plan = RulePlan()
     /** Bumped by [stopNow]. */
     @Volatile private var gen = 0
@@ -100,17 +111,29 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
         // The key is made of what the user set, not of resolved addresses (round-robin DNS would rebuild every time).
         val keySpecs = mutableMapOf<String, Any>()
         val errors = next.refused.toMutableMap()
+        // One sticky session per place, decided once: the same ids go into the key and into the chains.
+        val sessions = placeSessions(next.chains, s)
+        if (g != gen) return@withLock
         for (c in next.chains) {
             try {
-                keySpecs[c.id] = hops(c, s, c.id in next.sharesVpn, resolveNames = false) to s.dnsAddresses(c)
+                keySpecs[c.id] = hops(c, s, c.id in next.sharesVpn, resolveNames = false, sessions) to s.dnsAddresses(c)
             } catch (e: Exception) {
                 errors[c.id] = e.message ?: e.javaClass.simpleName
             }
         }
-        val key = listOf(next.rules, keySpecs, errors, next.sharesVpn, next.chains.map { it.warnOnly }).toString()
+        val key = listOf(next.rules, keySpecs, errors, next.sharesVpn).toString()
+        val decision = listOf(s.rotateThreshold, s.recheckOnConnect, next.chains.map { it.id to it.warnOnly }).toString()
         val force = activeRebuilt && next.sharesVpn.isNotEmpty()
-        if (!force && key == builtKey) return@withLock
         if (g != gen) return@withLock
+        if (!force && key == builtKey) {
+            if (decision != builtDecision) {
+                builtDecision = decision
+                plan = next
+                recheck(next.chains)
+            }
+            return@withLock
+        }
+        builtDecision = decision
         // The rule chains' exit node, while the active chain has none (one exit-node setting per tailnet node);
         // none when no rule needs one.
         if (s.chain.hop(HopKind.EXIT) == null) container.tailnet.useExit(next.exitNode.orEmpty())
@@ -127,33 +150,62 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
         matcher = RuleMatcher(next.rules)
         val names = s.chains.associate { it.id to it.name }
         // Everything is rebuilt (cheap; the IPs are checked again).
-        for (id in states.keys + gates.keys) stopChain(id)
-        val out = mutableMapOf<String, RuleChainStatus>()
+        for (id in synchronized(stateLock) { states.keys } + gates.keys) stopChain(id)
+        // Every state is published before its check starts: a check that finished while the next chain was still
+        // starting found no entry (or one that was replaced afterwards) and its chain stayed on "Checking its IP…".
+        synchronized(stateLock) { states = emptyMap() }
         for (c in next.chains) {
             if (c.id in errors) continue
             var st = RuleChainStatus(c.id, c.name)
             try {
-                val hops = hops(c, s, c.id in next.sharesVpn, resolveNames = true)
+                val hops = hops(c, s, c.id in next.sharesVpn, resolveNames = true, sessions)
                 if (g != gen) return@withLock
                 ChainEngine.ruleChain(c.id, hops, s.dnsAddresses(c), c.id in next.sharesVpn)
                 if (g != gen) { runCatching { ChainEngine.ruleStop(c.id) }; return@withLock }
                 gates[c.id] = TrafficGate()
                 proxies[c.id] = LocalHttpProxy(Upstream(ChainEngine.ruleEndpoint(c.id)), token = dev.resproxy.net.LocalLogin.randomToken(16)).also { it.start() }
                 st = st.copy(message = "Checking its IP…")
-                checks[c.id] = scope.launch { checkLoop(c) }
+                put(st)
+                startCheck(c)
                 if (g != gen) { stopChain(c.id); return@withLock }
             } catch (e: Exception) {
                 st = st.copy(message = "Couldn't start: ${e.message} — its sites are blocked")
                 DiagLog.log("rules: chain “${c.name}”: ${e.message}")
+                put(st)
             }
-            out[c.id] = st
         }
         for ((id, why) in errors) {
             val st = RuleChainStatus(id, names[id] ?: id, message = "$why — its sites are blocked")
-            out[id] = st
+            put(st)
             DiagLog.log("rules: chain “${st.name}”: $why")
         }
-        states = out
+        publish()
+    }
+
+    private fun put(st: RuleChainStatus) = synchronized(stateLock) { states = states + (st.id to st) }
+
+    private fun startCheck(c: Chain) {
+        checks.remove(c.id)?.cancel()
+        val a = attemptSeq.incrementAndGet()
+        attempt[c.id] = a
+        checks[c.id] = scope.launch { checkLoop(c, a) }
+    }
+
+    /**
+     * The threshold, checks on / off or a chain's Block / Warn only changed: the running rule chains' IPs are judged
+     * again (their gates closed meanwhile; reports are cached, so it is quick). Chains and sessions stay as they are.
+     */
+    private fun recheck(chains: List<Chain>) {
+        DiagLog.log("rules: IP check settings changed, re-checking")
+        for (c in chains) {
+            val gate = gates[c.id] ?: continue
+            checks.remove(c.id)?.cancel()
+            attempt.remove(c.id)
+            gate.close()
+            val st = synchronized(stateLock) { states[c.id] } ?: RuleChainStatus(c.id, c.name)
+            put(st.copy(open = false, message = "Checking its IP…"))
+            startCheck(c)
+        }
         publish()
     }
 
@@ -163,8 +215,9 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
         matcher = null
         (gates.keys + checks.keys + proxies.keys).toSet().forEach { stopChain(it) }
         runCatching { ChainEngine.ruleStop("") }
-        states = emptyMap()
+        synchronized(stateLock) { states = emptyMap() }
         builtKey = null
+        builtDecision = ""
         plan = RulePlan()
         TunnelState.update { it.copy(ruleChains = null) }
     }
@@ -173,30 +226,60 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
         matcher = null
         (gates.keys + checks.keys + proxies.keys).toSet().forEach { stopChain(it) }
         runCatching { ChainEngine.ruleStop("") }
-        states = emptyMap()
+        synchronized(stateLock) { states = emptyMap() }
         TunnelState.update { it.copy(ruleChains = null) }
     }
 
     private fun stopChain(id: String) {
         checks.remove(id)?.cancel()
+        attempt.remove(id)
         gates.remove(id)?.close()
         proxies.remove(id)?.stop()
         runCatching { ChainEngine.ruleStop(id) }
     }
 
     private fun publish() {
-        val list = states.values.sortedBy { it.name }
+        val list = synchronized(stateLock) { states.values.sortedBy { it.name } }
         TunnelState.update { it.copy(ruleChains = list.ifEmpty { null }) }
     }
 
-    private fun finish(st: RuleChainStatus) {
-        if (st.id !in states) return
-        states = states + (st.id to st)
+    /**
+     * A check's result, only from the chain's latest check [a]: one from an earlier build (or before a re-check) must
+     * neither replace the state nor open the gate of the chain that replaced it. [open] opens the gate with it.
+     */
+    private fun finish(st: RuleChainStatus, a: Int, open: Boolean = false): Boolean {
+        synchronized(stateLock) {
+            if (attempt[st.id] != a || st.id !in states) return false
+            if (open) gates[st.id]?.open()
+            states = states + (st.id to st)
+        }
         publish()
+        return true
+    }
+
+    private fun place(s: AppSettings, h: Hop) = s.copy(provider = h.provider, proxyType = h.proxyType, proxyId = h.proxyId, location = h.location)
+    private fun sticky(v: AppSettings) = v.proxyType == ProxyType.RESIDENTIAL && v.connection.sticky
+
+    /**
+     * The sticky session of every place the rule chains use (session key → id), remembered like the active chain's
+     * so each place keeps its IP. Decided against the settings as they are now, in one save, and only saved when a
+     * place had none: writing each place from one old copy dropped the others' sessions, and every apply then made
+     * new ones (new IPs, a rebuild each time).
+     */
+    private suspend fun placeSessions(chains: List<Chain>, s: AppSettings): Map<String, String> {
+        val places = chains.flatMap { it.hops }.filter { it.hopKind == HopKind.PROXY }.map { place(s, it) }.filter { sticky(it) }
+            .associate { it.sessionKey to it.effectiveLifetime }
+        if (places.isEmpty()) return emptyMap()
+        val cur = container.settings.current()
+        val (next, ids) = cur.withPlaceSessions(places) { Presets.newSessionId() }
+        if (next === cur) return ids // every place has its session: nothing to save
+        var out = ids
+        container.settings.update { cur -> cur.withPlaceSessions(places) { Presets.newSessionId() }.also { out = it.second }.first }
+        return out
     }
 
     /** The engine hops for [c]; with [resolveNames] the first hop's hostname is resolved (on this side, DoH fallback). */
-    private suspend fun hops(c: Chain, s: AppSettings, sharesVpn: Boolean, resolveNames: Boolean): List<ChainEngine.Hop> {
+    private suspend fun hops(c: Chain, s: AppSettings, sharesVpn: Boolean, resolveNames: Boolean, sessions: Map<String, String>): List<ChainEngine.Hop> {
         val out = mutableListOf<ChainEngine.Hop>()
         val first = c.hops.firstOrNull()?.hopKind
         val resolve = { h: String -> if (resolveNames) Resolver.resolve(h).hostAddress ?: h else h }
@@ -207,18 +290,9 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
                 ChainEngine.Hop.Vpn(cfg.toWgQuick(if (first == HopKind.VPN) resolve else { x -> x }))
             }
             HopKind.PROXY -> {
-                var v = s.copy(provider = h.provider, proxyType = h.proxyType, proxyId = h.proxyId, location = h.location)
+                val v = place(s, h).let { it.copy(sessionId = if (sticky(it)) sessions[it.sessionKey].orEmpty() else it.sessionId) }
                 val acc = container.accounts.get(h.provider)?.takeIf { it.ready(h.proxyType) }
                     ?: error("No ${h.provider.label} ${h.proxyType.label} account or proxy")
-                if (h.proxyType == ProxyType.RESIDENTIAL && v.connection.sticky) {
-                    v = v.restoreSession()
-                    if (v.sessionId.isEmpty()) {
-                        // A new session for this place, remembered like the active chain's (so its IP stays).
-                        v = v.withSession(Presets.newSessionId())
-                        val sessions = v.sessions
-                        container.settings.update { it.copy(sessions = sessions) }
-                    }
-                }
                 val ep = Presets.build(Profile.from(acc, v, v.sessionId))
                 out += ChainEngine.Hop.Proxy(if (first == HopKind.PROXY) ep.copy(host = resolve(ep.host)) else ep)
             }
@@ -228,10 +302,10 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
     }
 
     /** Checks the chain's exit IP until it has a verdict; the gate opens if it passes or the chain only warns. */
-    private suspend fun checkLoop(c: Chain) {
+    private suspend fun checkLoop(c: Chain, a: Int) {
         while (scope.isActive) {
             val s = container.settings.current()
-            var st = states[c.id] ?: RuleChainStatus(c.id, c.name)
+            var st = synchronized(stateLock) { states[c.id] } ?: RuleChainStatus(c.id, c.name)
             val port = proxies[c.id]?.port ?: return
             try {
                 val ip = container.reputation.exitIp(port).ip
@@ -240,28 +314,26 @@ class RuleRunner(private val container: AppContainer, private val scope: Corouti
                 st = st.copy(verdict = report.verdict)
                 val passed = report.verdict != Verdict.UNKNOWN && report.verdict.severity < s.rotateThreshold.severity
                 if (passed || c.warnOnly || !s.recheckOnConnect) {
-                    gates[c.id]?.open()
                     val w = if (report.verdict == Verdict.UNKNOWN) "No reputation source answered" else "IP is ${report.verdict.name.lowercase()}"
-                    finish(st.copy(open = true, message = if (passed || !s.recheckOnConnect) null else "$w (warn only)"))
-                    DiagLog.log("rules: chain “${c.name}” exit IP $ip ${report.verdict}: traffic allowed")
+                    if (finish(st.copy(open = true, message = if (passed || !s.recheckOnConnect) null else "$w (warn only)"), a, open = true))
+                        DiagLog.log("rules: chain “${c.name}” exit IP $ip ${report.verdict}: traffic allowed")
                     return
                 }
                 if (report.verdict != Verdict.UNKNOWN) {
                     // No rotation for rule chains: blocked until the user changes the chain.
-                    finish(st.copy(open = false, message = "IP $ip is ${report.verdict.name.lowercase()} — its sites are blocked. Make it the active chain to get a new IP."))
+                    finish(st.copy(open = false, message = "IP $ip is ${report.verdict.name.lowercase()} — its sites are blocked. Make it the active chain to get a new IP."), a)
                     DiagLog.log("rules: chain “${c.name}” exit IP $ip is ${report.verdict}: blocked")
                     return
                 }
-                finish(st.copy(open = false, message = "No reputation source answered — its sites are blocked, retrying"))
+                finish(st.copy(open = false, message = "No reputation source answered — its sites are blocked, retrying"), a)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (c.warnOnly) {
-                    gates[c.id]?.open()
-                    finish(st.copy(open = true, message = "Couldn't check the IP (${e.message})"))
+                    finish(st.copy(open = true, message = "Couldn't check the IP (${e.message})"), a, open = true)
                     return
                 }
-                finish(st.copy(open = false, message = "Couldn't check the IP (${e.message}) — its sites are blocked, retrying"))
+                finish(st.copy(open = false, message = "Couldn't check the IP (${e.message}) — its sites are blocked, retrying"), a)
             }
             delay(60_000)
         }

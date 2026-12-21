@@ -314,6 +314,15 @@ export interface Balance {
 }
 
 /** Whether the provider's API can tell anything about [a]. */
+/**
+ * What a provider's API answers depend on: everything of the account but its proxy list. Compared in memory only (it
+ * holds the credentials: never stored, never logged) to tell whether an answer still belongs to the saved account.
+ */
+export function apiIdentity(a: Account | undefined): string {
+  if (!a) return ''
+  return [a.provider, a.username, a.password, a.apiToken, a.apiLogin, a.apiPassword, a.apiToken2].join('\u0001')
+}
+
 export function hasBalanceApi(a: Account | undefined): boolean {
   if (!a) return false
   if (a.provider === 'IPROYAL') return !!(a.apiToken.trim() || a.apiToken2.trim())

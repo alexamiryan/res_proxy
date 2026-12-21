@@ -370,4 +370,108 @@ final class ImportsTests: XCTestCase {
         XCTAssertEqual(r.chains.first { $0.id == id2 }!.name, "Work 3")
         XCTAssertEqual(r.chains.first { $0.id == id2 }!.hops[0].vpn, "wg:" + profiles[0].id)
     }
+
+    // MARK: reliability review (docs/reliability-review-9881a9d.md)
+
+    /// Two residential chains in different places, A active.
+    private func twoPlaces() -> AppSettings {
+        var s = AppSettings()
+        s.chains = [Chain(id: "a", name: "A", hops: [.proxy(.IPROYAL, location: Location(country: "us"))]),
+                    Chain(id: "b", name: "B", hops: [.proxy(.IPROYAL, location: Location(country: "de"))])]
+        s.activeChain = "a"
+        s.reconcile(before: AppSettings())
+        return s
+    }
+
+    private func switched(_ s: AppSettings, to id: String) -> AppSettings {
+        var n = s
+        n.activeChain = id
+        n.reconcile(before: s)
+        return n
+    }
+
+    /// R1: a chain switch never carries the old place's session id to the new place.
+    func testChainSwitchRestoresThePlacesSession() {
+        var a = twoPlaces().withSession("sessA")
+        XCTAssertEqual(a.sessionKey, "IPROYAL|us||")
+        // B has no session yet: none (the tunnel makes one), not A's.
+        var b = switched(a, to: "b")
+        XCTAssertEqual(b.sessionKey, "IPROYAL|de||")
+        XCTAssertEqual(b.sessionId, "")
+        b = b.withSession("sessB")
+        XCTAssertEqual(b.sessions["IPROYAL|de||"]?.id, "sessB")
+        XCTAssertEqual(b.sessions["IPROYAL|us||"]?.id, "sessA", "A's session is still remembered for A")
+        // Back to A: its own session.
+        a = switched(b, to: "a")
+        XCTAssertEqual(a.sessionId, "sessA")
+        // B again: its own.
+        XCTAssertEqual(switched(a, to: "b").sessionId, "sessB")
+        // An expired session for the new place isn't used.
+        var old = a
+        old.sessions["IPROYAL|de||"] = SavedSession(id: "stale", createdAt: 0, lifetimeMinutes: 1)
+        XCTAssertEqual(switched(old, to: "b").sessionId, "")
+    }
+
+    /// R1: a save that doesn't change the place keeps the session (also one just made by New IP).
+    func testSameplaceSaveKeepsTheSession() {
+        let a = twoPlaces().withSession("sessA")
+        var n = a
+        n.connection.sticky.toggle(); n.connection.sticky.toggle(); n.recheckOnConnect.toggle()
+        n.reconcile(before: a)
+        XCTAssertEqual(n.sessionId, "sessA")
+        var r = a.withSession("fresh")
+        r.reconcile(before: a)
+        XCTAssertEqual(r.sessionId, "fresh")
+        // An ISP chain and back: the residential place's session returns.
+        var s = a
+        s.chains.append(Chain(id: "i", name: "ISP", hops: [.proxy(.IPROYAL, .ISP, proxyId: "p1")]))
+        s.reconcile(before: a)
+        let isp = switched(s, to: "i")
+        XCTAssertEqual(switched(isp, to: "a").sessionId, "sessA")
+    }
+
+    /// R2: sessions for several rule-chain places are made in one go; none replaces the active one or another's.
+    func testPlaceSessionsKeepsEveryPlace() {
+        var s = twoPlaces().withSession("sessA", now: 1_000)
+        var made = 0
+        let ids = s.placeSessions(["IPROYAL|de||": 60, "GEONODE|fr||": 60], now: 1_000) { made += 1; return "new\(made)" }
+        XCTAssertEqual(made, 2)
+        XCTAssertEqual(Set(ids.values).count, 2)
+        XCTAssertEqual(s.sessionId, "sessA")
+        XCTAssertEqual(s.sessions["IPROYAL|us||"]?.id, "sessA")
+        XCTAssertEqual(s.sessions["IPROYAL|de||"]?.id, ids["IPROYAL|de||"])
+        XCTAssertEqual(s.sessions["GEONODE|fr||"]?.id, ids["GEONODE|fr||"])
+        // Again: the same ids, nothing made, nothing changed.
+        let before = s
+        let again = s.placeSessions(["IPROYAL|de||": 60, "GEONODE|fr||": 60], now: 2_000) { made += 1; return "x" }
+        XCTAssertEqual(again, ids)
+        XCTAssertEqual(made, 2)
+        XCTAssertEqual(s, before)
+        // An expired place gets a new one.
+        let later = s.placeSessions(["IPROYAL|de||": 60], now: 1_000 + 61 * 60_000) { "renewed" }
+        XCTAssertEqual(later["IPROYAL|de||"], "renewed")
+    }
+
+    /// R6: a duplicate keeps its source's own tailnet setting, whatever the global mirror says.
+    func testDuplicateKeepsTheTailnetSetting() {
+        var s = twoPlaces()
+        s.chains[0].tailnet = true
+        s.chains[1].tailnet = false
+        s.reconcile(before: twoPlaces())
+        XCTAssertTrue(s.tailnet.enabled, "the active chain's")
+        let before = s
+        let c = s.chainCopy(of: "b")
+        XCTAssertEqual(c.name, "B copy")
+        s.chains.append(c)
+        s.activeChain = c.id
+        s.reconcile(before: before)
+        XCTAssertEqual(s.chain.tailnet, false)
+        XCTAssertFalse(s.chain.usesTailnet)
+        XCTAssertFalse(s.tailnet.enabled)
+        // A copy of an exit-node chain still has the tailnet on.
+        var e = s
+        e.chains.append(Chain(id: "e", name: "Exit", hops: [.exit("n1", name: "nas")], tailnet: false))
+        e.reconcile(before: s)
+        XCTAssertTrue(e.chainCopy(of: "e").usesTailnet)
+    }
 }

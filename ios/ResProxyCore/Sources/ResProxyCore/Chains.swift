@@ -387,6 +387,12 @@ extension AppSettings {
     public mutating func reconcile(before: AppSettings) {
         if chains == before.chains && activeChain == before.activeChain { pushLegacy(from: before) }
         normalizeChains()
+        // Another place (a chain switch, a pushed or edited chain, the pickers) or back to residential: that place's
+        // remembered session, or none (the tunnel makes one). The previous place's session must never follow along:
+        // it would be saved under the new place and the place's own IP lost. The same place keeps its session (New IP).
+        if proxyType == .RESIDENTIAL && (sessionKey != before.sessionKey || before.proxyType != .RESIDENTIAL) {
+            self = restoreSession()
+        }
     }
 }
 
@@ -453,5 +459,18 @@ public extension AppSettings {
             plan.rules.append(.init(match: match, target: target))
         }
         return plan
+    }
+}
+
+extension AppSettings {
+    /// A new chain like `id` ("<name> copy"), or like the active one ("Chain N") when nil: hops, DNS, Block / Warn only
+    /// and the source's own tailnet setting. (Left out, the tailnet was filled from the global switch, which can be on
+    /// for another chain: the active one, or one a site rule uses.)
+    public func chainCopy(of id: String? = nil, name: String? = nil) -> Chain {
+        let src = chains.first { $0.id == (id ?? activeChain) } ?? chain
+        var n = 1
+        while chains.contains(where: { $0.name == "Chain \(chains.count + n)" }) { n += 1 }
+        return Chain(name: name ?? (id == nil ? "Chain \(chains.count + n)" : src.name + " copy"), hops: src.hops, dns: src.dns,
+                     badIpAction: src.badIpAction, tailnet: src.tailnet)
     }
 }

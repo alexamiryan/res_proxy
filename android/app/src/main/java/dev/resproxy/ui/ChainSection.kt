@@ -393,7 +393,9 @@ fun AppSettings.addChain(id: String?): AppSettings {
     var n = 1
     while (chains.any { it.name == "Chain ${chains.size + n}" }) n++
     val c = Chain(name = if (id == null) "Chain ${chains.size + n}" else src.name + " copy", hops = src.hops, dns = src.dns,
-        badIpAction = src.badIpAction)
+        // The source's own tailnet setting: left out, it was filled from the global switch, which can be on for
+        // another chain (one a site rule uses).
+        badIpAction = src.badIpAction, tailnet = src.tailnet)
     return copy(chains = chains + c, activeChain = c.id)
 }
 

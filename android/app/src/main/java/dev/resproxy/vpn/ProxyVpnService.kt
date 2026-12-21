@@ -401,6 +401,9 @@ class ProxyVpnService : VpnService() {
                 s.provider, cs.protocol, cs.sticky, cs.lifetimeMinutes, cs.gateways, acc?.username, acc?.password,
                 s.chainEnabled, s.vpnExit, vpn, s.proxyType,
                 s.chain.id, s.chain.hops.map { it.kind + it.exitNode }, s.dnsAddresses(s.chain),
+                // The residential place: a pushed or edited chain can change only that (the pickers apply it through
+                // switchSession, which stores the new keys, so one change is one update).
+                if (s.chain.hop(HopKind.PROXY) != null && s.proxyType == ProxyType.RESIDENTIAL) s.sessionKey else "",
                 // Endpoint only: the hourly balance refresh updates names and expiry dates.
                 s.selectedProxy(acc)?.let { listOf(it.id, it.host, it.httpPort, it.socksPort, it.username, it.password) },
             ).toString(),
@@ -925,7 +928,14 @@ class ProxyVpnService : VpnService() {
 
     /** Re-reads the profile (credentials, gateway, protocol) and restarts the upstream. */
     private suspend fun rebuild(restartEngine: Boolean = false): Boolean {
+        val s0 = container.settings.current()
+        if (s0.connection.sticky && s0.proxyType == ProxyType.RESIDENTIAL && s0.chain.hop(HopKind.PROXY) != null && s0.sessionId.isEmpty()) {
+            // A place without a remembered session (another chain, a pushed place): never a sticky profile without one
+            // (every connection would get a new IP).
+            container.settings.update { if (it.sessionId.isEmpty()) it.withSession(Presets.newSessionId()) else it }
+        }
         val p = container.connectionProfile() ?: return false
+        if (p.sessionId.isNotEmpty()) TunnelState.update { it.copy(sessionId = p.sessionId) }
         val label = container.settings.current().location.label
         profile = p
         TunnelState.update { it.copy(profileName = displayName(p, label)) }

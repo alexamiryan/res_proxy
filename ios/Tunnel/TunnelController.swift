@@ -118,7 +118,11 @@ final class TunnelController {
     /// What the running tunnel was built from; a change while connected rebuilds the affected part.
     private struct Keys: Equatable { var tun: String; var upstream: String }
     private var builtWith: Keys?
-    private var builtBadIpAction: BadIpAction = .BLOCK
+    /// What decides a verdict (Block / Warn only, the threshold, checks on or off) when the IP was last checked.
+    private var builtCheck = ""
+    private func checkKey(_ s: AppSettings) -> String {
+        "\((s.chain.badIpAction ?? .BLOCK).rawValue)|\(s.rotateThreshold.rawValue)|\(s.recheckOnConnect)"
+    }
 
     init(provider: NEPacketTunnelProvider) {
         self.provider = provider
@@ -644,7 +648,10 @@ final class TunnelController {
                        cs.gateway(s.provider).map { "\($0.host):\($0.port)" } ?? "", acc?.username ?? "", acc?.password ?? "",
                        "\(s.chainEnabled)", s.vpnExit, vpn, s.proxyType.rawValue, st, s.activeChain,
                        s.chain.hops.map(\.kind.rawValue).joined(separator: ">"), s.chain.hop(.EXIT)?.exitNode ?? "",
-                       s.dnsAddresses(s.chain).joined(separator: ",")].joined(separator: "\u{1}"))
+                       s.dnsAddresses(s.chain).joined(separator: ","),
+                       // The residential place: a pushed or edited chain can change only that (the pickers apply it
+                       // themselves and store the new keys, so one change is one update).
+                       s.chain.hop(.PROXY) != nil && s.proxyType == .RESIDENTIAL ? s.sessionKey : ""].joined(separator: "\u{1}"))
     }
 
     /// Settings saved by the app (debounced, so typing in a field rebuilds once).
@@ -683,12 +690,13 @@ final class TunnelController {
         }
         guard let built = builtWith, status.isActive else { return }
         if upstreamUp { await rules.apply() }
-        let action = store.settings().chain.badIpAction ?? .BLOCK
-        if action != builtBadIpAction {
-            builtBadIpAction = action
-            // Warn only ↔ block decides whether the current IP's traffic goes through: check again now.
+        let check = checkKey(store.settings())
+        if check != builtCheck {
+            builtCheck = check
+            // Warn only ↔ block, the threshold and checks on / off decide whether the current IP's traffic goes
+            // through: check again now.
             if built.upstream == keys().upstream && built.tun == keys().tun {
-                log.info("bad-IP action is now \(action.rawValue), re-checking")
+                log.info("IP check settings changed, re-checking")
                 launchCheck(force: false)
                 return
             }
@@ -761,7 +769,7 @@ final class TunnelController {
             let hops = chain.hops.map(\.kind.rawValue)
             log.info("connect: chain “\(chain.name)” [\(hops.isEmpty ? "direct" : hops.joined(separator: " → "))]\(p.map { ", " + displayName($0, s) } ?? ""), VPN \(s.chainEnabled ? s.vpnExit : "off"), DNS \(s.dnsAddresses(chain).isEmpty ? "auto" : s.dnsAddresses(chain).joined(separator: ", ")), kill switch \(s.killSwitch ? "on" : "off")\(s.ipLocked ? ", IP kept" : "")\(chain.warnOnly ? ", bad IPs warn only" : "")")
             builtWith = keys()
-            builtBadIpAction = chain.badIpAction ?? .BLOCK
+            builtCheck = checkKey(s)
             status = TunnelStatus(phase: .CONNECTING)
             update {
                 $0.profileId = p.map(profileKey) ?? "chain:" + chain.id

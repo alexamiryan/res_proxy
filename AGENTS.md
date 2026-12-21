@@ -182,6 +182,12 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   Android ↔ iOS sessions, Bonjour on real Wi-Fi, tailnet push end to end, anything Bluetooth (neither the emulator nor
   the simulator has it), QR pairing. LAN can't reach other Android users of the same phone (Android 17); whether the
   tailnet does between them is untested.
+- Rule runners (both), reliability review of 9881a9d (`docs/reliability-review-9881a9d.md`): a chain's state is in
+  `states` before its check starts, and a check's result counts only while it is that chain's latest check (`attempt`;
+  Android opens the gate inside `finish`); `rotateThreshold`, `recheckOnConnect` and each chain's Block / Warn only
+  are a separate key (`builtDecision`): a change closes the rule gates and checks again without rebuilding. Rule
+  chains' sticky sessions are made per place in one save (iOS `placeSessions`, Android `withPlaceSessions`, never
+  `withSession`, which sets the active `sessionId` and replaced the others' entries).
 - Rule runners (both): `stop` / `stopNow` bump a generation; an `apply` that was suspended across a teardown stops
   (and undoes what it just built) instead of leaving rule chains running. Android's rebuild key is made of the
   unresolved hops (round-robin proxy DNS mustn't rebuild them). Both set the exit-node pref to the plan's exit node
@@ -240,7 +246,9 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
 - Engine (Go, `internal/chain`): `Spec{hops, dns}` → `Build(spec, Env{OS, Exit})` → `Chain.Dial`. Hops are set up
   in order and never skipped: a hop that can't be built is an error, a hop that goes away makes dials fail (the OS
   dialer is only for the first hop's own connections; `TestExitChainFailsClosed`). Names: custom DNS (IP / ip:port over
-  TCP, https:// DoH, tls://host[:port] DoT, certificate checked for host) resolved through the chain, cached by TTL; else the last hop resolves (proxy, the VPN's DNS inside
+  TCP, https:// DoH, tls://host[:port] DoT, certificate checked for host) resolved through the chain, cached by TTL (the smallest of the answer's A / AAAA / CNAME
+  TTLs, 5 s … 300 s; a coalesced lookup runs on its own 30 s context, not the first caller's, each waiter leaves with
+  its own context and a lookup nobody waits for is cancelled: `dns_flight_test.go`); else the last hop resolves (proxy, the VPN's DNS inside
   its netstack, 1.1.1.1 over TCP through an exit node, the OS when direct). Not yet: VPN after an exit node, exit node
   after a VPN (`unsupported`). The helper's `chain` command starts any chain (iOS); `start` stays [VPN?, proxy] (Chrome).
   Target failures: when the last hop isn't a proxy (VPN, exit node, direct), `chain.Dial` turns refused, reset, no
@@ -268,6 +276,11 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   Change-IP links are judged by the parsed URL, never by substrings: the IPRoyal API token goes only with an IPRoyal
   proxy and only to `https://apid.iproyal.com/v1/reseller/orders/4g/rotate-ip/…` (Android `Providers.isIproyalRotateUrl`);
   iOS parses the host (`URLComponents`) and adds `format=json` only for `changeip.mobileproxy.space`.
+- Chrome balances belong to the account they were fetched with (`apiIdentity` in `core/providers.ts`: everything but the
+  proxy list, compared in memory only, never stored or logged): `refreshBalances` shares a fetch only for the same
+  account and drops an answer whose account changed meanwhile, proxy expiry / `importProxies` re-check inside the
+  save, and every account save goes through `saveSecrets` (`main.ts`) → `accountsChanged`, which removes a changed
+  provider's saved figures (`test/balances.test.ts`).
 - Balances (`provider/Providers.kt`, Chrome `core/providers.ts` + `background/balances.ts`, iOS `Providers.swift`):
   IPRoyal residential traffic (`resi-api /v1/me`), IPRoyal ISP / mobile order expiry (`apid` orders, `apiToken2`),
   Geonode traffic left (`data.bandwidth.data.default`, matched to the dashboard by the user; low-traffic alert as IPRoyal), mobileproxy.space proxies + expiry + money (also imports its proxies). Fetched about hourly
@@ -803,6 +816,12 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   migrated the old 1440 default to 7 days.
 - Android's `/system/bin/ping` (iputils) has no `-4`/`-6` flags; IPv6 uses `ping6`. It works from the app
   sandbox, and because the app is excluded from its own VPN, it measures the real path even while connected.
+- `reconcile` (iOS, Android) restores the place's session whenever a save changes the residential `sessionKey` (a
+  chain switch, an edited hop, a pushed chain): none remembered = "" and the tunnel makes one (Android `rebuild()`
+  too). Before, a chain switch took the old place's id along and saved it under the new place. The upstream rebuild
+  keys (`keys().upstream` on both) include that key, so a place changed by a partial push rebuilds. iOS re-checks the
+  active IP when the threshold or `recheckOnConnect` changes (`builtCheck`), as Android's `Keys.check`. Duplicate
+  copies the chain's own `tailnet` (iOS `chainCopy`, Android `addChain`).
 - Sticky sessions are remembered per provider + location (`AppSettings.sessions`, `withSession` /
   `restoreSession`), so switching provider or location and back keeps the same exit IP until the session's
   lifetime ends (Geonode: 24 h). Only "New IP" and auto-rotate make a new session. Changing the VPN keeps the

@@ -474,6 +474,20 @@ public struct AppSettings: Codable, Equatable, Sendable {
         return s
     }
 
+    /// Sessions for other places than the active one (site-rule chains): `places` is session key → lifetime. A place's
+    /// live session is kept, a missing or expired one is made with `newId`; the active `sessionId` and every other
+    /// entry stay as they are. Returns each place's session id.
+    public mutating func placeSessions(_ places: [String: Int], now: Int64 = nowMs(), newId: () -> String) -> [String: String] {
+        var ids: [String: String] = [:]
+        for (key, lifetime) in places.sorted(by: { $0.key < $1.key }) {
+            if let x = sessions[key], !x.expired(now) { ids[key] = x.id; continue }
+            let e = SavedSession(id: newId(), createdAt: now, lifetimeMinutes: lifetime)
+            sessions[key] = e
+            ids[key] = e.id
+        }
+        return ids
+    }
+
     public func savedLocation(_ p: Provider) -> Location? { savedLocations[p.rawValue] }
 
     /// Switches provider, saving the current location and restoring the new provider's.

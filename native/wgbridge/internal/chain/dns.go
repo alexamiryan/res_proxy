@@ -29,10 +29,19 @@ type resolver struct {
 	dialAuto func(ctx context.Context, target string) (net.Conn, error)
 	doh      *http.Client
 
+	now func() time.Time // tests; nil = time.Now
+
 	mu     sync.Mutex
 	cache  map[string]cached
 	flight map[string]*flight
 	sem    chan struct{}
+}
+
+func (r *resolver) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
 }
 
 type cached struct {
@@ -96,41 +105,73 @@ func newResolver(servers []string, dialIP, dialAuto func(ctx context.Context, ta
 func (r *resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	r.mu.Lock()
-	if c, ok := r.cache[host]; ok && time.Now().Before(c.until) {
+	if c, ok := r.cache[host]; ok && r.clock().Before(c.until) {
 		r.mu.Unlock()
 		return c.addrs, nil
 	}
 	// One lookup per name at a time: apps open many connections to a name at once, and every one of them used to send
 	// its own queries on connections of their own through the chain (the burst that killed the iOS extension).
-	if f := r.flight[host]; f != nil {
-		r.mu.Unlock()
-		select {
-		case <-f.done:
-			return f.addrs, f.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	f := r.flight[host]
+	if f == nil {
+		// The lookup runs on a context of its own, not the first caller's: when that caller gave up (an app closing
+		// one of its connections), everyone else waiting for the name got its "context canceled". It ends when it
+		// has an answer, after lookupTimeout, or when nobody waits for it any more.
+		fctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
+		f = &flight{done: make(chan struct{}), cancel: cancel}
+		if r.flight == nil {
+			r.flight = map[string]*flight{}
 		}
+		r.flight[host] = f
+		go func() {
+			f.addrs, f.err = r.lookupNow(fctx, host)
+			cancel()
+			r.mu.Lock()
+			if r.flight[host] == f {
+				delete(r.flight, host)
+			}
+			r.mu.Unlock()
+			close(f.done)
+		}()
 	}
-	f := &flight{done: make(chan struct{})}
-	if r.flight == nil {
-		r.flight = map[string]*flight{}
+	f.waiters++
+	r.mu.Unlock()
+	select {
+	case <-f.done:
+		return f.addrs, f.err
+	case <-ctx.Done():
+		r.mu.Lock()
+		f.waiters--
+		if f.waiters == 0 {
+			// Nobody is left: stop it, and let the next caller start a fresh one instead of joining a cancelled one.
+			if r.flight[host] == f {
+				delete(r.flight, host)
+			}
+			f.cancel()
+		}
+		r.mu.Unlock()
+		return nil, ctx.Err()
 	}
-	r.flight[host] = f
-	r.mu.Unlock()
-	f.addrs, f.err = r.lookupNow(ctx, host)
-	r.mu.Lock()
-	delete(r.flight, host)
-	r.mu.Unlock()
-	close(f.done)
-	return f.addrs, f.err
 }
 
 // flight is a lookup in progress; others asking for the same name wait for it.
 type flight struct {
-	done  chan struct{}
-	addrs []netip.Addr
-	err   error
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int // guarded by resolver.mu
+	addrs   []netip.Addr
+	err     error
 }
+
+// lookupTimeout bounds a shared lookup whatever its callers' deadlines are (every query has its own, shorter one).
+const lookupTimeout = 30 * time.Second
+
+// Cached answers live for their TTL, at most maxTTL; never shorter than minTTL, so a burst of connections to a name
+// with a zero or tiny TTL doesn't send a query each through the chain (each is a connection through every hop). The
+// floor used to be 30 s: a service that moved to another address kept failing on the old one for that long.
+const (
+	minTTL = 5
+	maxTTL = 300
+)
 
 // maxLookups bounds the different names looked up at once per resolver (each holds a connection through the chain).
 const maxLookups = 8
@@ -165,12 +206,12 @@ func (r *resolver) lookupNow(ctx context.Context, host string) ([]netip.Addr, er
 			}
 		}
 		if len(addrs) > 0 {
-			ttl = max(30, min(ttl, 300))
+			ttl = max(minTTL, min(ttl, maxTTL))
 			r.mu.Lock()
 			if len(r.cache) > 2000 {
 				r.cache = map[string]cached{}
 			}
-			r.cache[host] = cached{addrs, time.Now().Add(time.Duration(ttl) * time.Second)}
+			r.cache[host] = cached{addrs, r.clock().Add(time.Duration(ttl) * time.Second)}
 			r.mu.Unlock()
 			return addrs, nil
 		}
@@ -268,6 +309,8 @@ func (r *resolver) query(ctx context.Context, server, host string, t dnsmessage.
 			out = append(out, netip.AddrFrom4(b.A))
 		case *dnsmessage.AAAAResource:
 			out = append(out, netip.AddrFrom16(b.AAAA))
+		case *dnsmessage.CNAMEResource:
+			// The alias decides how long the answer holds too: a short alias in front of a long address record.
 		default:
 			continue
 		}
