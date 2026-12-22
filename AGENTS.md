@@ -327,6 +327,10 @@ Bug hunt of 22 Dec 2026 (`docs/bughunt-2026-12-22.md`), rules that follow from i
 - Android UI: start jobs with `rememberSafeScope()` (`ui/SafeScope.kt`), never `rememberCoroutineScope()`: an exception in
   that one ends the process and the VPN with it. Effects that read secrets use `orNull`.
 - Android proxy-only mode sets a DNS server that nothing answers on purpose (without one apps ask the network's).
+- Android process start (`App.onCreate`, `AppContainer`) must stay light: Android kills a process whose service hasn't
+  started in 20 s, VPN included, and right after an app update the code runs uncompiled on a busy phone (seen on a Pixel 2
+  XL: megabytes of cached location JSON parsed on the main thread; the dead man's alarm brought it back ~50 s later).
+  Read big files when they are needed, off the main thread (`ProviderLocations.load`, `LocationCacheTest`).
 - Light DNS (Android `DnsLimiter`): 32 lookups in flight, SERVFAIL beyond; idle associations are closed.
 - Go: `chain.AcceptLoop` for every listener; `WG.Stop` waits for running dials; proxy dials are bounded (20 s); split-DNS
   servers on tailnet addresses only through the tailnet (`dialSplit`); `rules` drops connections whose route changed

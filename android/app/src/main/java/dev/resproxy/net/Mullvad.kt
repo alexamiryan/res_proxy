@@ -65,9 +65,17 @@ class MullvadClient(
     private val http = OkHttpClient.Builder().dns(Resolver).callTimeout(30, TimeUnit.SECONDS).build()
     private val jsonType = "application/json".toMediaType()
 
-    private val _relays = MutableStateFlow(loadCache()?.relays.orEmpty())
-    val relays: StateFlow<List<MullvadRelay>> = _relays.asStateFlow()
-    @Volatile private var fetchedAt = loadCache()?.fetchedAt ?: 0L
+    private val _relays: MutableStateFlow<List<MullvadRelay>>
+    val relays: StateFlow<List<MullvadRelay>>
+    @Volatile private var fetchedAt: Long
+
+    init {
+        val cached = loadCache()
+        _relays = MutableStateFlow(cached?.relays.orEmpty())
+        relays = _relays.asStateFlow()
+        fetchedAt = cached?.fetchedAt ?: 0L
+    }
+
     /** Background refreshes: one at a time, and not again for a while after a failure. */
     private val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val refreshing = AtomicBoolean(false)

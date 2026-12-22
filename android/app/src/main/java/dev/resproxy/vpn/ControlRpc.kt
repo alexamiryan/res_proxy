@@ -76,7 +76,7 @@ internal class ControlRpc(private val context: Context) {
                         })
                         put("tailnetState", c.tailnet.ui.value.status?.state ?: "Starting")
                     }.toString()
-                    val catalog = runCatching { c.locations(s.provider).catalog.value }.getOrNull()
+                    val catalog = runCatching { c.locations(s.provider).also { it.load() }.catalog.value }.getOrNull()
                     val locationsKey = catalog?.let { "${s.provider.name}:${it.source}:${it.fetchedAt}:${it.countries.size}" } ?: "${s.provider.name}:none"
                     if (locationsKey != publishedLocations) {
                         Tailnet.controlLocations(locationsJson(s.provider, catalog))

@@ -8,6 +8,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -50,14 +52,35 @@ data class LocationCatalog(
 /**
  * A provider's targetable countries / states / cities, fetched from its API and cached for a day.
  * Without usable credentials it falls back to ISO countries + US states (cities become free text).
+ *
+ * Creating one reads nothing: the cached lists are megabytes of JSON, and parsing them while the process started (on the
+ * main thread) took so long after an app update that Android killed it as not responding, VPN included. [load] reads
+ * the cache when something needs the list; the tunnel never does.
  */
 class ProviderLocations(private val provider: Provider, private val cacheFile: File) {
 
-    private val http = OkHttpClient.Builder().dns(Resolver).callTimeout(30, TimeUnit.SECONDS).build()
+    private val http by lazy { OkHttpClient.Builder().dns(Resolver).callTimeout(30, TimeUnit.SECONDS).build() }
     private val listSerializer = ListSerializer(Place.serializer())
 
-    private val _catalog = MutableStateFlow(loadCache() ?: builtIn())
+    private val _catalog = MutableStateFlow(LocationCatalog(emptyList(), CatalogSource.BUILT_IN, loading = true))
+    /** Empty and `loading` until [load] or [refresh] ran. */
     val catalog: StateFlow<LocationCatalog> = _catalog.asStateFlow()
+    private val loadLock = Mutex()
+    private var loaded = false
+
+    /** Reads the cached list (or the built-in one), once, off the calling thread. */
+    suspend fun load() = loadLock.withLock {
+        if (loaded) return@withLock
+        _catalog.value = withContext(Dispatchers.IO) { loadCache() ?: builtIn() }
+        loaded = true
+    }
+
+    /** The built-in list; the cache is read again when an account that can fetch comes back. */
+    private suspend fun useBuiltIn() = loadLock.withLock {
+        loaded = false
+        val cur = _catalog.value
+        if (cur.source != CatalogSource.BUILT_IN || cur.countries.isEmpty()) _catalog.value = withContext(Dispatchers.IO) { builtIn() }
+    }
 
     /** Whether [account] has what this provider's location API needs. */
     fun canFetch(account: Account?) = when (provider) {
@@ -69,10 +92,8 @@ class ProviderLocations(private val provider: Provider, private val cacheFile: F
 
     /** Refreshes from the API when possible and the cache is older than a day (or [force]). */
     suspend fun refresh(account: Account?, force: Boolean = false) {
-        if (!canFetch(account)) {
-            if (_catalog.value.source != CatalogSource.BUILT_IN) _catalog.value = builtIn()
-            return
-        }
+        if (!canFetch(account)) return useBuiltIn()
+        load()
         val cur = _catalog.value
         if (!force && cur.source != CatalogSource.BUILT_IN && System.currentTimeMillis() - cur.fetchedAt < DAY_MS) return
         _catalog.update { it.copy(loading = true, error = null) }
