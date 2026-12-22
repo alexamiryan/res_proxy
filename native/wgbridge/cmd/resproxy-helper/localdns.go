@@ -8,9 +8,12 @@ package main
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -96,29 +99,61 @@ func withID(a, q []byte) []byte {
 	return out
 }
 
-func (s *state) serveDNSUDP(c net.Conn, br *bufio.Reader, h dnsHandler) {
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+// dnsIdle: an association with nothing left to answer ends after this. iOS asks every name from a new port, so nearly
+// all are used once; hev would keep each for a minute (it ends its side when ours closes, and opens a new one if the
+// app does send again).
+const dnsIdle = 2 * time.Second
+
+// maxDNSAssocs: associations open at once; more are refused (apps ask again).
+const maxDNSAssocs = 256
+
+// dnsDatagram: the longest datagram taken (SOCKS5 header + query; the tunnel's MTU is 1500).
+const dnsDatagram = 2048
+
+// serveDNSUDP answers one association's DNS queries. There is one per lookup, so what it holds counts: with a 64 KB
+// buffer kept for hev's minute, a few hundred lookups took the iOS extension past its ~50 MB limit and iOS killed it.
+func (s *state) serveDNSUDP(c net.Conn, h dnsHandler) {
+	if s.dnsAssocs.Add(1) > maxDNSAssocs {
+		s.dnsAssocs.Add(-1)
+		socksReply(c, 1)
+		return
+	}
+	defer s.dnsAssocs.Add(-1)
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		socksReply(c, 1)
 		return
 	}
 	defer pc.Close()
-	a := pc.LocalAddr().(*net.UDPAddr)
 	rep := []byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}
-	binary.BigEndian.PutUint16(rep[8:], uint16(a.Port))
+	binary.BigEndian.PutUint16(rep[8:], uint16(pc.LocalAddr().(*net.UDPAddr).Port))
 	if _, err := c.Write(rep); err != nil {
 		return
 	}
 	c.SetDeadline(time.Time{})
-	// The association lasts as long as its TCP connection.
-	go func() { io.Copy(io.Discard, br); pc.Close() }()
-	buf := make([]byte, 65535)
+	// The association lasts at most as long as its TCP connection (nothing is sent on that; not io.Copy, which holds
+	// 8 KB while it waits).
+	go func() {
+		var b [16]byte
+		for {
+			if _, err := c.Read(b[:]); err != nil {
+				pc.Close()
+				return
+			}
+		}
+	}()
+	var pending atomic.Int32
+	buf := make([]byte, dnsDatagram)
 	for {
-		n, from, err := pc.ReadFrom(buf)
+		pc.SetReadDeadline(time.Now().Add(dnsIdle))
+		n, from, err := pc.ReadFromUDPAddrPort(buf)
 		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) && pending.Load() > 0 {
+				continue // still being answered
+			}
 			return
 		}
-		if u, ok := from.(*net.UDPAddr); !ok || !u.IP.IsLoopback() {
+		if n == len(buf) || !from.Addr().IsLoopback() {
 			continue
 		}
 		hdrLen, port, ok := socksUDPHeader(buf[:n])
@@ -127,9 +162,11 @@ func (s *state) serveDNSUDP(c net.Conn, br *bufio.Reader, h dnsHandler) {
 		}
 		hdr := append([]byte(nil), buf[:hdrLen]...)
 		q := append([]byte(nil), buf[hdrLen:n]...)
+		pending.Add(1)
 		go func() {
+			defer pending.Add(-1)
 			if ans := h(q); ans != nil {
-				pc.WriteTo(append(hdr, ans...), from)
+				pc.WriteToUDPAddrPort(append(hdr, ans...), from)
 			}
 		}()
 	}

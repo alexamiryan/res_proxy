@@ -234,6 +234,11 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   per host, `resolver.doh` in `internal/chain/dns.go`), the relay's DNS handler coalesces identical questions and
   answers SERVFAIL beyond 32 in flight (`limitDNS`, `localdns.go`), and a network switch drops the forwarder's idle DoH
   connections (`DNSForwarder.CloseIdle`).
+  **Every lookup is its own UDP association** (iOS asks from a new port each time) and hev keeps one for 60 s: with a
+  64 KB buffer and two goroutines each, 170 lookups cost 16 MB and 400 took the process to 60 MB; six kills in a day on the
+  iPhone (22 Dec 2026). `serveDNSUDP` now holds ~2 KB, ends an association 2 s after its last answer (`dnsIdle`; hev ends
+  its side when the control connection closes) and takes at most 256 (`dnsmem_test.go`). Anything kept per
+  association or per connection in the relay counts on iOS: no big buffers, no `io.Copy` just to notice a close.
 - Custom DNS / exit-node DNS: a lookup the DNS server answered (NXDOMAIN, an error code) is a target failure
   (`RefusedError`, reply 4); a server the chain can't reach is a hop failure (`lookupError`, reply 0x80), so a dead
   hop gets repaired instead of looking like dead sites.
@@ -1021,7 +1026,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 - Network extensions are killed above ~50 MB. `bridge_ios.go` caps the Go heap (`SetMemoryLimit` 24 MB); WireGuard
   chaining runs a gVisor netstack in that budget. With the tailnet too (proxy + Mullvad chain + tsnet, Dec 2026, iPhone
   17 Pro Max) the extension sat at 16–17 MB idle, peak 26 MB under load. `TunnelController.memoryLoop` samples
-  `phys_footprint` every second and logs the peak with Go's `mem` stats every minute. A multi-GB upload through the
+  `phys_footprint` every second and logs the peak with Go's `mem` stats every minute. From 40 MB it also logs what
+  the goroutines are (`memory high: …`, bridge command `memTop`, at most every 5 min). A multi-GB upload through the
   Mullvad chain got it killed at 48 MB (Go heap 33 MB, past the soft limit): gVisor's per-connection TCP buffers grow
   to 4 MB each. The iOS bridge caps them (`chain.NetstackLimits` in `internal/chain/netstack_tune.go`, send 256 KB / receive 512 KB, set
   through the unexported stack field, guarded by `TestTuneNetstack`), and the relay's copy buffers are pooled.

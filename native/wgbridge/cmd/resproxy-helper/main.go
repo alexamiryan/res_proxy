@@ -349,6 +349,9 @@ func (s *server) dispatch(req request) (map[string]any, error) {
 		// The active chain only: the SOCKS front stays (and refuses), so do rule chains and tailnet connections.
 		st.stopUpstream()
 		return nil, nil
+	case "memTop":
+		// What the goroutines are, for the log when memory is high.
+		return map[string]any{"top": goroutineTop(6)}, nil
 	case "mem":
 		// Go's side of the iOS extension's memory (killed above ~50 MB): heap in use, total from the OS.
 		var m runtime.MemStats

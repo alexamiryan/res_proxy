@@ -609,13 +609,20 @@ final class TunnelController {
     /// Footprint every second (peak kept), a line every minute, in both modes.
     private func memoryLoop() async {
         var tick = 0
+        var highAt = -300
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             let mb = memoryFootprintMB()
             memoryPeak = max(memoryPeak, mb)
             RunRecord.alive(mb: mb, peak: memoryPeak)
             tick += 1
-            if tick % 60 == 0 { await logMemory() }
+            // iOS kills the extension at ~50 MB and leaves no report: say what is running while it still can be said.
+            if mb >= 40, tick - highAt >= 300 {
+                highAt = tick
+                let top = (try? await Bridge.call("memTop"))?["top"] as? String
+                log.warning("memory high: \(mb) MB; goroutines: \(top ?? "?")")
+                await logMemory()
+            } else if tick % 60 == 0 { await logMemory() }
         }
     }
 

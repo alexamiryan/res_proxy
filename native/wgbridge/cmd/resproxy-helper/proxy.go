@@ -39,6 +39,8 @@ type state struct {
 	rules   ruleState    // site rules (rules.go)
 	// dns: iOS light Direct tunnel with tailnet DNS: answers apps' DNS sent to localDNSAddr (localdns.go); nil = off.
 	dns atomic.Pointer[dnsHandler]
+	// dnsAssocs: UDP associations of the local DNS server open now (maxDNSAssocs).
+	dnsAssocs atomic.Int32
 	// Local DNS server (localdns.go): queries answered, failed (SERVFAIL), the last failure.
 	dnsN, dnsFail, dnsPublic atomic.Int64
 	dnsErr                   atomic.Pointer[string]

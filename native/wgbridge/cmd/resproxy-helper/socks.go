@@ -232,7 +232,7 @@ func (s *state) serveSocks(ss *socksServer, c net.Conn) {
 	port := binary.BigEndian.Uint16(pb[:])
 	if h := s.dns.Load(); h != nil {
 		if req[1] == 3 {
-			s.serveDNSUDP(c, br, *h)
+			s.serveDNSUDP(c, *h)
 			return
 		}
 		if req[1] == 1 && host == localDNSAddr && port == 53 {
