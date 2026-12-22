@@ -83,6 +83,12 @@ internal object DnsMessage {
         return out.toByteArray()
     }
 
+    /** SERVFAIL for [query] (null when it isn't one): the app asks again instead of waiting. */
+    fun servFail(query: ByteArray): ByteArray? {
+        val q = question(query) ?: return null
+        return response(query, q, emptyList(), nxdomain = false).also { it[2] = (it[2].toInt() and 0x04.inv()).toByte(); it[3] = 0x82.toByte() }
+    }
+
     /** [answer] with the ID of [query], in case the resolver used its own. */
     fun withId(answer: ByteArray, query: ByteArray): ByteArray {
         if (answer.size < 2) return answer
@@ -90,6 +96,47 @@ internal object DnsMessage {
     }
 
     private fun u16(m: ByteArray, i: Int) = (m[i].toInt() and 0xff shl 8) or (m[i + 1].toInt() and 0xff)
+}
+
+/**
+ * Keeps a burst of DNS queries from taking a thread each (as `limitDNS` in the iOS relay, localdns.go): each may wait
+ * seconds, and apps and Android resend meanwhile. A question already being asked (another ID) gets the first one's
+ * answer, without a thread; new questions beyond [max] at once get SERVFAIL.
+ */
+internal class DnsLimiter(private val max: Int = 32) {
+    private class Waiter(val query: ByteArray, val reply: (ByteArray) -> Unit)
+
+    private val inFlight = HashMap<String, MutableList<Waiter>>()
+
+    /** Answers [query] with [answer] run through [run] (false = it couldn't start); no answer, no [reply]. */
+    fun submit(query: ByteArray, run: (() -> Unit) -> Boolean, answer: (ByteArray) -> ByteArray?, reply: (ByteArray) -> Unit) {
+        if (query.size < 12) return // no DNS header
+        val key = String(query, 2, query.size - 2, Charsets.ISO_8859_1) // everything but the ID
+        val me = Waiter(query, reply)
+        val full = synchronized(inFlight) {
+            val same = inFlight[key]
+            if (same != null) {
+                if (same.size < MAX_WAITERS) same += me
+                return
+            }
+            (inFlight.size >= max).also { if (!it) inFlight[key] = mutableListOf(me) }
+        }
+        val started = !full && run {
+            val a = try { answer(query) } catch (e: Throwable) { null }
+            finish(key) { w -> a?.let { DnsMessage.withId(it, w.query) } }
+        }
+        if (full) DnsMessage.servFail(query)?.let { runCatching { reply(it) } }
+        else if (!started) finish(key) { w -> DnsMessage.servFail(w.query) }
+    }
+
+    private fun finish(key: String, answer: (Waiter) -> ByteArray?) {
+        val waiters = synchronized(inFlight) { inFlight.remove(key) }.orEmpty()
+        for (w in waiters) runCatching { answer(w)?.let(w.reply) }
+    }
+
+    private companion object {
+        const val MAX_WAITERS = 64
+    }
 }
 
 /**

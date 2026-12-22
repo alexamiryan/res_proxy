@@ -46,6 +46,8 @@ data class TunnelStatus(
     val ruleChains: List<RuleChainStatus>? = null,
     /** Apps' traffic is held back: the exit IP hasn't passed the reputation check (yet). */
     val trafficBlocked: Boolean = true,
+    /** PROXY_DOWN with the kill switch off: no TUN is held, apps go out with the phone's own IP while it retries. */
+    val direct: Boolean = false,
     /**
      * CONNECTED as the light Direct VPN (`AppSettings.directLight`): only the tailnet goes through it, apps use the phone's
      * own network and IP (checked, warn only). No gate, health loop or traffic counters.
@@ -88,6 +90,11 @@ object TunnelController {
 
     fun rotate(ctx: Context) = send(ctx, ProxyVpnService.ACTION_ROTATE)
     fun recheck(ctx: Context) = send(ctx, ProxyVpnService.ACTION_RECHECK)
+
+    /** Rebuilds the whole tunnel (TUN, engine, relay, chain, checks) without letting traffic out unchecked. */
+    fun restart(ctx: Context) {
+        if (TunnelState.status.value.isActive) send(ctx, ProxyVpnService.ACTION_RESTART)
+    }
 
     /** Re-targets a running tunnel to the location now in settings; no-op when disconnected. */
     fun applyLocation(ctx: Context) {

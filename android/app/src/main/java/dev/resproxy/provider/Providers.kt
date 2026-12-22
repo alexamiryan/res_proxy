@@ -163,6 +163,27 @@ object Providers {
         return kept + fresh.map { f -> byRemote[f.remoteId]?.let { f.copy(id = it.id) } ?: f }
     }
 
+    /**
+     * What the API changed between [before] and [after] (the list a fetch started from and its result), applied to
+     * [current], the list as it is now: proxies the user added, edited or removed while the fetch ran stay so (F13).
+     */
+    fun applyFetched(current: List<StaticProxy>, before: List<StaticProxy>, after: List<StaticProxy>): List<StaticProxy> {
+        val old = before.associateBy { it.id }
+        val new = after.associateBy { it.id }
+        val kept = current.mapNotNull { p ->
+            val n = new[p.id]
+            when {
+                p.id !in old -> p
+                n == null -> null // gone at the provider
+                p.remoteId.isNotEmpty() && p == old[p.id] -> n
+                else -> p.copy(expiresAt = n.expiresAt) // edited meanwhile, or pasted: the API only knows its expiry
+            }
+        }
+        val ids = current.map { it.id }.toSet()
+        val remote = current.filter { it.remoteId.isNotEmpty() }.map { it.type to it.remoteId }.toSet()
+        return kept + after.filter { it.id !in old && it.id !in ids && (it.type to it.remoteId) !in remote }
+    }
+
     // endregion
 
     // region API answers

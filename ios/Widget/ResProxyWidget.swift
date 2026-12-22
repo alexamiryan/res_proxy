@@ -80,7 +80,7 @@ struct ProxyEntry: TimelineEntry {
         case .CONNECTING: return "Connecting…"
         case .CONNECTED: return light ? "Direct" : blocked ? "Traffic blocked" : "Connected"
         case .ROTATING: return "New IP…"
-        case .PROXY_DOWN: return "Down · blocked"
+        case .PROXY_DOWN: return blocked ? "Down · blocked" : "Down · direct"
         case .ERROR: return "Failed"
         case .PAUSED: return "Paused · real IP"
         }

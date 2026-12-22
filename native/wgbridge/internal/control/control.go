@@ -152,6 +152,12 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Write(body)
 		return
 	}
+	// The body before the lock: a client that sends it slowly must not hold up everyone else (nor the node's shutdown).
+	var raw []byte
+	var bodyErr error
+	if r.Method == "POST" {
+		raw, bodyErr = io.ReadAll(http.MaxBytesReader(w, r.Body, 2048))
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
@@ -203,8 +209,7 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 415, "expected_json")
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2048))
-	if err != nil {
+	if bodyErr != nil {
 		fail(w, 413, "body_too_large")
 		return
 	}

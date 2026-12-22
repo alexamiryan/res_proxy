@@ -39,8 +39,31 @@ struct HomeView: View {
             VStack(spacing: 0) {
                 Spacer().frame(height: 16)
                 PowerButton(color: stateColor, busy: phase == .CONNECTING || phase == .ROTATING) { tapPower() }
+                    .overlay(alignment: .bottomTrailing) {
+                        if active {
+                            // Restarts the whole tunnel in the extension; traffic stays blocked until the new IP is checked.
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                model.restartTunnel()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .frame(width: 44, height: 44)
+                                    .background(Circle().fill(Color(.secondarySystemGroupedBackground)))
+                                    .overlay(Circle().stroke(Color.secondary.opacity(0.25)))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color.accentColor)
+                            .accessibilityLabel("Restart tunnel")
+                            .offset(x: 40)
+                        }
+                    }
                 Spacer().frame(height: 16)
                 Text(phaseLabel).font(.title2.weight(.semibold)).multilineTextAlignment(.center)
+                if let age = stale {
+                    Text("No answer from the tunnel for \(age) s: what's shown may be out of date.")
+                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 4)
+                }
                 if phase == .PAUSED, let until = st.pausedUntil {
                     let d = Date(timeIntervalSince1970: Double(until) / 1000)
                     Text("Apps use your real IP. The proxy comes back at \(d.formatted(date: .omitted, time: .shortened)) (in \(Text(d, style: .relative))). Tap the button to resume now.")
@@ -137,7 +160,11 @@ struct HomeView: View {
 
     // MARK: power
 
+    /// The VPN is on but the tunnel stopped answering status polls (AppModel.statusAge).
+    private var stale: Int? { active ? model.statusAge : nil }
+
     private var stateColor: Color {
+        if stale != nil { return Brand.pending }
         switch phase {
         case .CONNECTED: return st.trafficBlocked ? Brand.pending : Brand.connected
         case .CONNECTING, .ROTATING: return Brand.pending
@@ -148,15 +175,20 @@ struct HomeView: View {
     }
 
     private var phaseLabel: String {
+        if stale != nil { return "Tunnel status unavailable" }
         switch phase {
         case .DISCONNECTED: return "Not connected"
         case .TAILNET_ONLY: return "Proxy off · tailnet on"
         case .CONNECTING: return "Connecting…"
         case .CONNECTED:
-            if st.light == true { return model.settings.tailnet.enabled ? "Direct · tailnet on" : "Direct" }
+            if st.light == true {
+                // The node runs only with the chain's tailnet on; "on" once it's logged in and running.
+                guard model.settings.tailnet.enabled else { return "Direct" }
+                return model.tailnet.status?.running == true ? "Direct · tailnet on" : "Direct · tailnet connecting"
+            }
             return !st.trafficBlocked ? "Connected" : st.checking ? "Checking IP · traffic blocked" : "Traffic blocked"
         case .ROTATING: return "Getting a new IP…"
-        case .PROXY_DOWN: return hasProxy ? "Proxy down · traffic blocked" : "Connection down · traffic blocked"
+        case .PROXY_DOWN: return (hasProxy ? "Proxy down" : "Connection down") + (st.trafficBlocked ? " · traffic blocked" : " · traffic goes direct")
         case .ERROR: return "Connection failed"
         case .PAUSED: return "Paused · traffic goes direct"
         }

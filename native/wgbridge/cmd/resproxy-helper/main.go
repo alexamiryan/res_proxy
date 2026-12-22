@@ -122,7 +122,7 @@ type server struct {
 
 // lifecycleCmds start, stop or reconfigure what carries traffic. They run one at a time in the order they arrived (a
 // "stop" sent before a "start" must not run after it); everything else (status, fetch, …) runs concurrently.
-var lifecycleCmds = map[string]bool{"start": true, "chain": true, "upstream": true, "stop": true, "socks": true,
+var lifecycleCmds = map[string]bool{"start": true, "chain": true, "upstream": true, "stop": true, "stopChain": true, "socks": true,
 	"gate": true, "closeConns": true, "rules": true, "ruleChain": true, "ruleChainStop": true, "ruleGate": true}
 
 func serve(in io.Reader, out io.Writer) {
@@ -344,6 +344,10 @@ func (s *server) dispatch(req request) (map[string]any, error) {
 		return nil, nil
 	case "stop":
 		st.stopAll()
+		return nil, nil
+	case "stopChain":
+		// The active chain only: the SOCKS front stays (and refuses), so do rule chains and tailnet connections.
+		st.stopUpstream()
 		return nil, nil
 	case "mem":
 		// Go's side of the iOS extension's memory (killed above ~50 MB): heap in use, total from the OS.

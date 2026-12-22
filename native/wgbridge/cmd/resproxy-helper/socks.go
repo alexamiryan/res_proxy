@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"resproxy/wgbridge/internal/chain"
 )
 
 // gate: closed until the exit IP passed the reputation check. While closed, new connections wait up to
@@ -113,15 +115,7 @@ func (s *state) startSocks(user, pass string, lanDirect bool) (int, error) {
 	s.mu.Lock()
 	s.socks = ss
 	s.mu.Unlock()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go s.serveSocks(ss, c)
-		}
-	}()
+	go chain.AcceptLoop(ln, func(c net.Conn) { s.serveSocks(ss, c) })
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
@@ -142,6 +136,7 @@ func (ss *socksServer) closeConns() {
 func (s *state) setGate(open bool) {
 	s.gate.set(open)
 	if !open {
+		s.drops.Add(1)
 		s.mu.Lock()
 		ss := s.socks
 		s.mu.Unlock()
@@ -285,10 +280,14 @@ func (s *state) serveSocks(ss *socksServer, c net.Conn) {
 	}
 	var up net.Conn
 	var err error
+	// LAN-direct flows don't go through the chain: their outcome says nothing about it.
+	f := s.newFlow(host)
 	if ss.lanDirect.Load() && isLanTarget(host) {
 		up, err = dialLan(host, int(port))
 		if errors.Is(err, errNotLan) {
 			up, err = s.dialTarget(target)
+		} else {
+			f = nil
 		}
 	} else {
 		up, err = s.dialTarget(target)
@@ -313,7 +312,7 @@ func (s *state) serveSocks(ss *socksServer, c net.Conn) {
 	if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
 		return
 	}
-	s.pipe(c, br, up)
+	s.pipe(c, br, up, f)
 }
 
 // ---------- LAN targets (bypassLan): private addresses and local names go direct ----------

@@ -23,7 +23,7 @@ import (
 func goStr(env *C.JNIEnv, s C.jstring) string {
 	c := C.rp_get(env, s)
 	defer C.rp_rel(env, s, c)
-	return C.GoString(c)
+	return jniutf.Standard(C.GoString(c))
 }
 
 func jStr(env *C.JNIEnv, s string) C.jstring {

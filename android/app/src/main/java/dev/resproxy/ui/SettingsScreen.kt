@@ -49,7 +49,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -85,7 +84,7 @@ fun SettingsScreen(onBack: () -> Unit, onAccount: (Provider) -> Unit, onPage: (S
     val profiles by c.vpn.profiles.collectAsState(initial = emptyList())
     val mullvad by c.vpn.mullvad.collectAsState(initial = null)
     val balances by c.balances.balances.collectAsState(initial = emptyMap())
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val s = settings ?: return
 
     Page("Settings", onBack) {
@@ -178,7 +177,7 @@ fun SettingsScreen(onBack: () -> Unit, onAccount: (Provider) -> Unit, onPage: (S
 fun SettingsPageScreen(page: SettingsPage, onBack: () -> Unit, onPage: (SettingsPage) -> Unit = {}) {
     val ctx = LocalContext.current
     val c = ctx.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val settings by c.settings.settings.collectAsState(initial = null)
     var pickingApps by remember { mutableStateOf(false) }
     val s = settings ?: return
@@ -295,14 +294,17 @@ private fun Page(title: String, onBack: () -> Unit, content: @Composable ColumnS
 @Composable
 private fun ReputationSettings(s: AppSettings, update: ((AppSettings) -> AppSettings) -> Unit) {
     val c = LocalContext.current.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     var keys by remember { mutableStateOf<ApiKeys?>(null) }
-    LaunchedEffect(Unit) { keys = c.settings.currentKeys() }
+    var keysError by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        try { keys = c.settings.currentKeys() } catch (e: dev.resproxy.data.SecretsUnreadableException) { keysError = e.message }
+    }
     // Save as you type (debounced); the running tunnel re-checks the IP when keys change.
     LaunchedEffect(keys) {
         val k = keys ?: return@LaunchedEffect
         delay(800)
-        if (k != c.settings.currentKeys()) c.settings.setKeys(k)
+        orNull("API keys") { if (k != c.settings.currentKeys()) c.settings.setKeys(k) }
     }
 
     SettingsGroup {
@@ -326,6 +328,7 @@ private fun ReputationSettings(s: AppSettings, update: ((AppSettings) -> AppSett
     }
     SettingsGroup("API keys") {
         Hint("ipapi.is, proxycheck.io, ip-api.com and DNS blacklists work without keys. Keys raise limits and add AbuseIPDB, IPQualityScore and Scamalytics.")
+        keysError?.let { Hint(it) }
         keys?.let { k ->
             fun edit(f: (ApiKeys) -> ApiKeys) { keys = f(k) }
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -350,7 +353,7 @@ private fun ReputationSettings(s: AppSettings, update: ((AppSettings) -> AppSett
 @Composable
 private fun UsageSettings() {
     val c = LocalContext.current.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val accounts by c.accounts.accounts.collectAsState(initial = emptyMap())
     val usage by c.stats.totals.collectAsState(initial = emptyMap())
     SettingsGroup {

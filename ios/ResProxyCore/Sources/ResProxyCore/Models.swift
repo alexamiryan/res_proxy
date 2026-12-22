@@ -488,6 +488,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         return ids
     }
 
+    /// A new session for another place than the active one (a site-rule chain whose exit died). Not for the place the
+    /// active chain uses: that chain switches its own session. False when nothing changed.
+    public mutating func renewPlaceSession(_ place: String, lifetime: Int, now: Int64 = nowMs(), newId: () -> String) -> Bool {
+        if chain.hop(.PROXY) != nil && proxyType == .RESIDENTIAL && sessionKey == place { return false }
+        sessions[place] = SavedSession(id: newId(), createdAt: now, lifetimeMinutes: lifetime)
+        return true
+    }
+
     public func savedLocation(_ p: Provider) -> Location? { savedLocations[p.rawValue] }
 
     /// Switches provider, saving the current location and restoring the new provider's.

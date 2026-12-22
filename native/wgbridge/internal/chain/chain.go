@@ -134,7 +134,7 @@ func Build(spec Spec, env Env) (*Chain, error) {
 				c.wg = wg
 			}
 			// The proxy's hostname (and, with the VPN last, every name) is resolved by the VPN's DNS, inside it.
-			c.base = wg.Net.DialContext
+			c.base = wg.Dial
 		case KindProxy:
 			if h.Proxy == nil || h.Proxy.Host == "" || h.Proxy.Port == 0 {
 				return fail(errors.New("proxy host or port is empty"))
@@ -258,6 +258,11 @@ func (c *Chain) dial(ctx context.Context, target string) (net.Conn, error) {
 			if err != nil {
 				return nil, lookupError(host, err)
 			}
+			if tr, ok := c.res.(*tailnetResolver); ok && tr.isSplit(host) {
+				if conn, ok, err := tr.dialSplit(ctx, host, addrs, port); ok {
+					return conn, err
+				}
+			}
 			var last error
 			for _, a := range addrs {
 				conn, err := c.dialIP(ctx, net.JoinHostPort(a.String(), port))
@@ -277,6 +282,8 @@ func (c *Chain) dial(ctx context.Context, target string) (net.Conn, error) {
 
 // dialAuto dials target letting the last layer resolve a name (proxy, VPN DNS, OS).
 func (c *Chain) dialAuto(ctx context.Context, target string) (net.Conn, error) {
+	ctx, cancel := bounded(ctx)
+	defer cancel()
 	c.mu.Lock()
 	p := c.proxy
 	c.mu.Unlock()

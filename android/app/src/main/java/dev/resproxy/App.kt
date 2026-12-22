@@ -48,7 +48,10 @@ private val Context.dataStore by preferencesDataStore("resproxy")
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
-    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** A failed job here (e.g. a write with the disk full) must not end the process: the VPN runs in it. */
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, e ->
+        dev.resproxy.data.DiagLog.log("background job failed", e)
+    })
     private val secrets = SecretStore()
     val accounts = AccountRepository(context.dataStore, secrets)
     val settings = SettingsRepository(context.dataStore, secrets)
@@ -78,7 +81,7 @@ class AppContainer(context: Context) {
     suspend fun exportBackup(shareMullvadDevice: Boolean = false) = BackupPayload(
         createdAt = System.currentTimeMillis(),
         settings = settings.current().copy(wasConnected = false, sessionId = ""),
-        accounts = accounts.accounts.first().values.toList(),
+        accounts = accounts.all().values.toList(),
         apiKeys = settings.currentKeys(),
         vpnProfiles = vpn.profiles(),
         mullvadNumber = vpn.mullvad()?.number.orEmpty(),
@@ -88,22 +91,24 @@ class AppContainer(context: Context) {
     /**
      * Replaces accounts, settings, API keys and the VPN chain with [b]. Runs in [appScope] so it
      * completes even if the calling screen goes away (saving accounts swaps the first-run UI out).
-     * Accounts are written last for the same reason.
+     * Accounts are written last for the same reason. The one place that replaces secrets that can't be read.
      */
     suspend fun importBackup(b: BackupPayload) = appScope.async {
         // Backups from before VPN profiles carry a single `chain`.
         val legacy = b.chain?.takeIf { b.vpnProfiles.isEmpty() && it.config.isNotBlank() }?.let { VpnProfile(name = it.name, config = it.config) }
-        vpn.saveProfiles(b.vpnProfiles.ifEmpty { listOfNotNull(legacy) })
+        vpn.saveProfiles(b.vpnProfiles.ifEmpty { listOfNotNull(legacy) }, overwrite = true)
+        // Another number, or none, replaces an account that can't be read.
+        if (runCatching { vpn.mullvad() }.isFailure) vpn.saveMullvad(null, overwrite = true)
         setMullvadNumber(b.mullvadNumber)
         b.mullvadDevice?.let { adoptMullvadDevice(b.mullvadNumber, it) }
-        settings.setKeys(b.apiKeys)
+        settings.setKeys(b.apiKeys, overwrite = true)
         settings.update { cur ->
             val exit = if (legacy != null && b.settings.vpnExit.isEmpty()) VpnExit.imported(legacy.id) else b.settings.vpnExit
             // Older backups: one chain from the legacy fields; then this install's picks go into the active chain.
             val imported = if (b.settings.schema < 4) b.settings.copy(chains = emptyList()).normalizeChains() else b.settings.normalizeChains()
             imported.copy(wasConnected = false, sessionId = "", vpnExit = exit, proxyId = importedProxyId(cur, b)).reconcile(imported)
         }
-        accounts.replaceAll(b.accounts)
+        accounts.replaceAll(b.accounts, overwrite = true)
         b.accounts.forEach { acc -> locationCatalogs[acc.provider]?.let { appScope.launch { it.refresh(acc, force = true) } } }
         appScope.launch { refreshBalances(force = true) }
     }.await()
@@ -135,7 +140,7 @@ class AppContainer(context: Context) {
         if (dev.resproxy.data.PushPart.TAILNET in parts && p.tailnetAuthKey.isNotEmpty()) tailnetSecrets.setAuthKey(p.tailnetAuthKey)
         settings.update { cur -> dev.resproxy.data.PushMerge.settings(cur, p) }
         if (dev.resproxy.data.PushPart.PROVIDERS in parts) {
-            val merged = dev.resproxy.data.PushMerge.accounts(accounts.accounts.first().values.toList(), b.accounts)
+            val merged = dev.resproxy.data.PushMerge.accounts(accounts.all().values.toList(), b.accounts)
             // This device's ISP / mobile pick stays while it still names one of its proxies.
             settings.update { s ->
                 val acc = merged.firstOrNull { it.provider == s.provider }
@@ -274,8 +279,7 @@ class AppContainer(context: Context) {
             if (!force && now - (known[a.provider]?.fetchedAt ?: 0) < BALANCE_EVERY_MS) continue
             val (b, updated) = kotlinx.coroutines.withContext(Dispatchers.IO) { dev.resproxy.provider.Providers.fetch(a, now) }
             balances.save(b.keepingFrom(known[a.provider]))
-            // Re-read: the user may have edited the account meanwhile; only the proxy list is the API's to change.
-            if (updated.proxies != a.proxies) accounts.get(a.provider)?.let { cur -> accounts.save(cur.copy(proxies = updated.proxies)) }
+            accounts.applyFetched(a, updated)
         }
         notifyLowBalances()
     }

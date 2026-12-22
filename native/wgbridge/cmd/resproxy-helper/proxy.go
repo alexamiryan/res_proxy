@@ -43,15 +43,18 @@ type state struct {
 	dnsN, dnsFail, dnsPublic atomic.Int64
 	dnsErr                   atomic.Pointer[string]
 
-	conns   sync.Map // net.Conn → struct{}
-	down    atomic.Int64
-	up      atomic.Int64
-	ok      atomic.Int64
-	failed  atomic.Int64
-	rttMs   atomic.Int64 // EWMA × 1000
-	failMu  sync.Mutex
-	fails   []hostFail
-	lastErr atomic.Value
+	conns  sync.Map // net.Conn → struct{}
+	down   atomic.Int64
+	up     atomic.Int64
+	ok     atomic.Int64
+	failed atomic.Int64
+	// Flow outcomes (flows.go): cumulative, never reset.
+	answered, unanswered atomic.Int64
+	drops                atomic.Int64 // bumped whenever we drop connections ourselves (gate, rotation, stop)
+	rttMs                atomic.Int64 // EWMA × 1000
+	failMu               sync.Mutex
+	fails                []hostFail
+	lastErr              atomic.Value
 }
 
 type hostFail struct {
@@ -105,6 +108,10 @@ func (s *state) startChain(spec chain.Spec, token string) (int, error) {
 	s.up.Store(0)
 	s.ok.Store(0)
 	s.failed.Store(0)
+	// Flow outcomes too: the extension takes every counter here as starting from zero at each start (its baseline).
+	// The old chain's flows were dropped (drops bumped), so none of them counts after this.
+	s.answered.Store(0)
+	s.unanswered.Store(0)
 	go s.accept(ln)
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
@@ -131,6 +138,7 @@ func (s *state) setUpstream(up endpoint) error {
 }
 
 func (s *state) closeConns() {
+	s.drops.Add(1)
 	s.conns.Range(func(k, _ any) bool {
 		k.(net.Conn).Close()
 		s.conns.Delete(k)
@@ -152,6 +160,7 @@ func (s *state) stopUpstreamLocked() {
 	if s.gate.holds {
 		s.setGate(false)
 	}
+	s.drops.Add(1)
 	s.mu.Lock()
 	ln, ch, ss := s.ln, s.ch, s.socks
 	s.ln, s.ch = nil, nil
@@ -172,6 +181,7 @@ func (s *state) stopUpstreamLocked() {
 func (s *state) stopAll() {
 	s.life.Lock()
 	defer s.life.Unlock()
+	s.drops.Add(1)
 	s.mu.Lock()
 	ss := s.socks
 	s.socks = nil
@@ -224,6 +234,7 @@ func (s *state) probe() (int, error) {
 func (s *state) status() map[string]any {
 	out := map[string]any{
 		"down": s.down.Load(), "up": s.up.Load(), "conns": s.ok.Load(), "connFails": s.failed.Load(),
+		"answered": s.answered.Load(), "unanswered": s.unanswered.Load(),
 	}
 	if v := s.rttMs.Load(); v > 0 {
 		out["rttMs"] = float64(v) / 1000
@@ -300,15 +311,7 @@ func (s *state) vpnPing(ip string) (int, error) {
 
 // ---------- local proxy ----------
 
-func (s *state) accept(ln net.Listener) {
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		go s.serveConn(c)
-	}
-}
+func (s *state) accept(ln net.Listener) { chain.AcceptLoop(ln, s.serveConn) }
 
 func (s *state) authorized(r *http.Request) bool {
 	h := r.Header.Get("Proxy-Authorization")
@@ -376,12 +379,7 @@ func (s *state) dialTarget(target string) (net.Conn, error) {
 		if !errors.As(err, &refused) {
 			s.failed.Add(1)
 			s.lastErr.Store(err.Error())
-			s.failMu.Lock()
-			s.fails = append(s.fails, hostFail{time.Now(), host})
-			if len(s.fails) > 500 {
-				s.fails = s.fails[250:]
-			}
-			s.failMu.Unlock()
+			s.recordFailedHost(host)
 		}
 		return nil, err
 	}
@@ -406,7 +404,7 @@ func (s *state) tunnel(c net.Conn, br *bufio.Reader, target string) {
 		return
 	}
 	// Bytes the client sent right after the CONNECT (e.g. TLS ClientHello) may sit in br.
-	s.pipe(c, br, up)
+	s.pipe(c, br, up, s.newFlow(hostOf(target)))
 }
 
 func connectFailKind(err error) string {
@@ -441,30 +439,47 @@ func (s *state) forward(c net.Conn, req *http.Request) {
 	req.Header.Del("Proxy-Connection")
 	req.Header.Set("Connection", "close")
 	req.Close = true
-	cw := &countWriter{w: up, n: &s.up}
+	f := s.newFlow(hostOf(target))
+	defer f.closed()
+	cw := &flowWriter{countWriter{w: up, n: &s.up}, f.sent}
 	if err := req.Write(cw); err != nil {
 		return
 	}
-	io.Copy(&countWriter{w: c, n: &s.down}, up)
+	copyPooled(&flowWriter{countWriter{w: c, n: &s.down}, f.got}, up)
 }
 
-func (s *state) pipe(c net.Conn, br *bufio.Reader, up net.Conn) {
-	pipeCounted(c, br, up, &s.up, &s.down)
+// pipe relays a default-chain connection; f (nil = not tracked) gets its outcome.
+func (s *state) pipe(c net.Conn, br *bufio.Reader, up net.Conn, f *flow) {
+	defer f.closed()
+	pipeFlow(c, br, up, &s.up, &s.down, f)
+}
+
+func hostOf(target string) string {
+	if h, _, err := net.SplitHostPort(target); err == nil {
+		return h
+	}
+	return target
 }
 
 // pipeCounted copies both ways, counting the client's upload in upN and its download in downN as the bytes flow
 // (tunnels stay open for minutes), not when they close.
 func pipeCounted(c net.Conn, br *bufio.Reader, up net.Conn, upN, downN *atomic.Int64) {
+	pipeFlow(c, br, up, upN, downN, nil)
+}
+
+func pipeFlow(c net.Conn, br *bufio.Reader, up net.Conn, upN, downN *atomic.Int64, f *flow) {
+	var sent, got func()
+	if f != nil {
+		sent, got = f.sent, f.got
+	}
 	done := make(chan struct{}, 2)
 	go func() {
-		io.Copy(&countWriter{w: up, n: upN}, br)
+		copyPooled(&flowWriter{countWriter{w: up, n: upN}, sent}, br)
 		closeWrite(up)
 		done <- struct{}{}
 	}()
 	go func() {
-		buf := copyBufs.Get().(*[]byte)
-		io.CopyBuffer(&countWriter{w: c, n: downN}, up, *buf)
-		copyBufs.Put(buf)
+		copyPooled(&flowWriter{countWriter{w: c, n: downN}, got}, up)
 		closeWrite(c)
 		done <- struct{}{}
 	}()
@@ -478,6 +493,14 @@ func pipeCounted(c net.Conn, br *bufio.Reader, up net.Conn, upN, downN *atomic.I
 
 // copyBufs: relay copy buffers, shared instead of 32 KB per connection and direction.
 var copyBufs = sync.Pool{New: func() any { b := make([]byte, 16<<10); return &b }}
+
+// copyPooled copies with a pooled buffer. src is wrapped to hide its WriteTo (TCP connections and bufio have one),
+// with which io.CopyBuffer ignores the buffer and allocates its own 32 KB.
+func copyPooled(dst io.Writer, src io.Reader) {
+	buf := copyBufs.Get().(*[]byte)
+	io.CopyBuffer(dst, struct{ io.Reader }{src}, *buf)
+	copyBufs.Put(buf)
+}
 
 type countWriter struct {
 	w io.Writer

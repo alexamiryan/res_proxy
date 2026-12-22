@@ -33,7 +33,6 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +60,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.text.DateFormat
 import java.util.Date
 
@@ -156,7 +156,7 @@ private sealed interface SendState {
 fun PushPage() {
     val ctx = LocalContext.current
     val c = ctx.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     var full by remember { mutableStateOf(true) }
     val parts = remember { mutableStateMapOf<PushPart, Boolean>() }
     val chosen = PushPart.entries.filter { parts[it] == true }.toSet()
@@ -173,7 +173,7 @@ fun PushPage() {
 
     // What this device has for each part (one line each).
     val preview by produceState<Map<PushPart, String>>(emptyMap()) {
-        value = PushMerge.summary(c.buildPush(PushPart.entries.toSet(), full = true)).toMap()
+        value = orNull("push preview") { PushMerge.summary(c.buildPush(PushPart.entries.toSet(), full = true)).toMap() }.orEmpty()
     }
     val lan by remember { c.push.nsd.discover() }.collectAsState(initial = emptyList())
     val tailnetUi by c.tailnet.ui.collectAsState()
@@ -216,7 +216,12 @@ fun PushPage() {
         if (!full && chosen.isEmpty()) return
         states[t.key] = SendState.Sending
         scope.launch {
-            val data = payload() ?: run { states[t.key] = SendState.Failed("Too large to push"); return@launch }
+            val data = try {
+                payload() ?: throw IOException("Too large to push")
+            } catch (e: IOException) { // or accounts that can't be read
+                states[t.key] = SendState.Failed(e.message ?: "Couldn't read this device's setup")
+                return@launch
+            }
             if (t.tailnetAddr != null) {
                 val err = withContext(Dispatchers.IO) { Tailnet.sendPush(t.tailnetAddr, data) }
                 states[t.key] = if (err == null) SendState.Sent else SendState.Failed(err)
@@ -237,7 +242,7 @@ fun PushPage() {
 
     /** Pairing QR code: the addresses it carries, then Bluetooth. Null when it arrived, else why not. */
     suspend fun sendQr(q: PushQr): String? {
-        val data = payload() ?: return "Too large to push"
+        val data = try { payload() } catch (e: IOException) { return e.message } ?: return "Too large to push"
         val addrs = SocketLink.parse(q.addrs)
         var why = if (addrs.isEmpty()) "it has no Wi-Fi address" else null
         val link: PushLink = (if (addrs.isNotEmpty()) runCatching { SocketLink.connect(addrs) }.onFailure { why = it.message }.getOrNull() else null)
@@ -450,7 +455,8 @@ private fun PushPreview(p: IncomingPush) {
     val c = ctx.container
     var busy by remember(p.id) { mutableStateOf(false) }
     val warnings by produceState(emptyList<String>(), p.id) {
-        value = PushMerge.warnings(p.payload, c.vpn.profiles(), c.vpn.mullvad() != null, c.settings.current())
+        value = orNull("push warnings") { PushMerge.warnings(p.payload, c.vpn.profiles(), c.vpn.mullvad() != null, c.settings.current()) }
+            ?: listOf("This device's saved VPN profiles can't be read, so what this push replaces isn't known.")
     }
     val summary = remember(p.id) { PushMerge.summary(p.payload) }
     AlertDialog(

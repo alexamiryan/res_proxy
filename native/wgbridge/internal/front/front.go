@@ -25,6 +25,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -126,15 +127,7 @@ func (f *Front) Close() {
 	f.SetDialer(nil)
 }
 
-func (f *Front) serve() {
-	for {
-		c, err := f.ln.Accept()
-		if err != nil {
-			return
-		}
-		go f.handle(c)
-	}
-}
+func (f *Front) serve() { chain.AcceptLoop(f.ln, f.handle) }
 
 func (f *Front) track(name string, c, up net.Conn, d Dialer) bool {
 	f.mu.Lock()
@@ -167,19 +160,28 @@ func failNamed(err error) byte {
 	return ReplyHop
 }
 
-func (f *Front) fail(err error) byte {
+// fail records a dial's failure. host is the site an app asked for: it is kept out of the text, which the app logs and
+// shows, possibly for another connection's failure.
+func (f *Front) fail(host string, err error) byte {
 	var re *chain.RefusedError
 	if errors.As(err, &re) {
 		return 4
 	}
 	code := chain.ErrorCode(err)
 	f.mu.Lock()
-	f.lastErr, f.code, f.lastAt = err.Error(), code, time.Now()
+	f.lastErr, f.code, f.lastAt = redact(err.Error(), host), code, time.Now()
 	f.mu.Unlock()
 	if code == "auth" {
 		return ReplyAuth
 	}
 	return ReplyHop
+}
+
+func redact(msg, host string) string {
+	if len(host) < 2 {
+		return msg
+	}
+	return strings.ReplaceAll(msg, host, "‹site›")
 }
 
 func reply(c net.Conn, code byte) error {
@@ -212,7 +214,7 @@ func (f *Front) handle(c net.Conn) {
 	cancel()
 	if err != nil {
 		if name == "" {
-			reply(c, f.fail(err))
+			reply(c, f.fail(host, err))
 		} else {
 			reply(c, failNamed(err))
 		}

@@ -259,6 +259,80 @@ round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-on
   DoT connections. Specs from the apps go through `chain.ParseSpec`: a request without `"hops"` is an error,
   `"hops": []` = direct (`chain`, `ruleChain`, Android `nativeStart` / `nativeRuleChain`).
 
+## Health checks and Restart (stability review d5d9c49, `docs/stability-review-d5d9c49.md`)
+
+- **Restart** (Home's small button at the power button on Android / iOS, ↻ next to it in the Chrome popup; shown while
+  on, not while paused): a full reconnect (Android `ACTION_RESTART` → `connect()`, iOS `TunnelCommand.restart` →
+  `TunnelController.restart()` in its own task, Chrome `restart` message → `Tunnel.restart` under the lock), logged
+  `restart: user`. It never unblocks traffic: same TUN / utun / PAC (dead target while rebuilding), gate closed until
+  the new IP passes, and until then failures block as with the kill switch on even when it is off (Android / iOS
+  `restartHold`, Chrome `restarting`: cleared by the gate opening for a checked IP, Disconnect, or the restart landing
+  in light Direct / a pause, which block nothing). The iOS tailnet node keeps running, except for a chain with an exit
+  node: then it is restarted too.
+- Engine readiness is apart from upstream readiness: a probe doesn't go through hev, so it proves nothing about it.
+  Full mode is CONNECTED / "reachable again" only with a working engine (Android `engineReady()`: TUN, relay, live
+  hev; proxy-only: the system proxy. iOS `engineReady`: utun found, hev alive, `hev.socksPort == relayPort`). A hev
+  that didn't start is retried on its own short backoff (Android 5 s … 60 s, reconnect after 4 failures; iOS
+  `ensureEngine` ~5 s) while the status says PROXY_DOWN, blocked. Android `connGen` / iOS `connGen` keep an old health
+  loop or repair from reporting for a newer connection.
+- A dial isn't a working connection. The Go helper's `status` keeps `conns` / `connFails` (dial outcomes) and adds
+  `answered` (first downstream byte) / `unanswered` (sent data, no reply within 20 s or closed without one; all four
+  start at zero with each upstream start, consumers take differences and count a counter that went back from zero;
+  its host goes into `failedHosts`) over default-chain flows (`cmd/resproxy-helper/flows.go`, one outcome per flow;
+  idle, refused, tailnet, rule, LAN-direct flows and flows the relay drops itself count in neither). iOS and Chrome
+  helper mode clear failure streaks only when `answered` grows (Chrome `helperDelta` falls back to `conns` for an old
+  helper). Android's relay does the same in Kotlin: the 20 s no-reply timer starts at a flow's first upload byte
+  (`relayCounted`), and the proxy-only system proxy counts outcomes too (`LocalHttpProxy(health = …)`; check proxies
+  don't).
+- Failure streaks consume each event once, whatever the tick timing: Android `RelayHealth.streak(afterSeq)` (one
+  sequence, monotonic times), Chrome `RequestQueue` + `FailureStreak` (`core/health.ts`). Repair still needs ≥ 3
+  failures on ≥ 2 hosts over 20 s with no success.
+- Engine stall = apps' upload with no new relay connection and no relay bytes for 30 s (> 8 KB of demand, summed
+  across ticks; Android `EngineStall`, iOS ResProxyCore `EngineWatch`); an idle open connection no longer hides it;
+  not with the gate closed (Android: nor with a UDP association); at most one verdict per 2 min on both, since each
+  restarts hev (fake-IP table) and apps' UDP that never reaches the relay can look like demand. An engine that keeps old flows moving but drops new
+  ones is still not detected (that would need a new-flow counter inside hev).
+- One failed periodic probe shows "checking again" and is confirmed after ~8–10 s instead of a full interval; PROXY_DOWN,
+  repairs and rotation still need two.
+- Rule chains that fail to start retry per chain with backoff (5 s … 2 min; Android `RuleRunner.retryDelayMs`, iOS
+  `Backoff`, not for `RuleConfigError`), cancelled by rule changes and teardown; their sites stay refused meanwhile.
+  Android runs retries under the runner's lock; iOS `apply` cancels and awaits retries in flight before rebuilding.
+- iOS app status polling: one poll at a time, 3 s timeout, late replies ignored (`StatusPoll`,
+  `VpnSwitch.send(timeout:)`); after 5 s without a valid reply (not while iOS still reports connecting) Home says "Tunnel status unavailable" instead of the
+  last status. Light Direct with the tailnet off says just "Direct" (both apps; "tailnet connecting" / "on" otherwise).
+- Chrome `log.ts` `flushLog()`: tests call it before removing their fake `chrome`.
+
+Bug hunt of 22 Dec 2026 (`docs/bughunt-2026-12-22.md`), rules that follow from it:
+
+- **A chain change is never a session swap.** What was built is remembered in parts (Android `TunnelKeys(tun, chain,
+  upstream, check)`, iOS `Keys`, Chrome `builtWith` routing / chain / upstream / check); only what was really built may be
+  recorded, with the keys read before building. `switchSession` / `swapUpstream` build the whole chain when the chain part
+  differs, and automatic switches pass the gate generation they were decided at. Android refuses a build whose hops
+  aren't the chain's (`sameHops`). iOS drops the old chain with the bridge command `stopChain`.
+- Repairs, and a failed exit-IP lookup (not with warn only / no proxy), close the gate. After every outage the IP is
+  checked again. While all is well the exit IP is looked at quietly every 5 min (Android `startIpLook`, iOS
+  `exitWatchLoop` / `ExitWatch`, Chrome `ipCheckedAt`); two answers that agree on another IP start a real check. Reports
+  with verdict UNKNOWN are never cached (all platforms).
+- Android "blocked" means a TUN is held: `holdTraffic` builds one after a connect that failed without any;
+  `TunnelStatus.direct` = none is held. With the kill switch off `onProxyFailure` tears down in its own job (callers may hold
+  `lock`). `interruptWaits()` before taking the lock for anything that shouldn't wait for an exit node. Timers use
+  elapsed time.
+- VPN handshake lost: after two repairs without a fresh one the next takes another Mullvad server (Android `LostVpn`, iOS
+  the same; active chain only).
+- Rule chains are watched for as long as they run (every 2 min, sooner after a network switch), rebuilt with backoff, and
+  get a new session when their exit is dead (never for a kept IP or the active chain's place).
+- Android secrets that can't be read throw `SecretsUnreadableException` (`SecretStore`), never "none": use `accounts.all()`
+  where a missing account matters (exports, pushes; the `accounts` flow is for the UI), `accounts.applyFetched` for API
+  results; `overwrite = true` only in the backup import.
+- Android UI: start jobs with `rememberSafeScope()` (`ui/SafeScope.kt`), never `rememberCoroutineScope()`: an exception in
+  that one ends the process and the VPN with it. Effects that read secrets use `orNull`.
+- Android proxy-only mode sets a DNS server that nothing answers on purpose (without one apps ask the network's).
+- Light DNS (Android `DnsLimiter`): 32 lookups in flight, SERVFAIL beyond; idle associations are closed.
+- Go: `chain.AcceptLoop` for every listener; `WG.Stop` waits for running dials; proxy dials are bounded (20 s); split-DNS
+  servers on tailnet addresses only through the tailnet (`dialSplit`); `rules` drops connections whose route changed
+  (`dropRerouted`); `copyPooled` for relays; exit-node and device dials are counted apart (`worstDials`); strings from
+  Java go through `jniutf.Standard`; error texts the apps log have the site replaced by `‹site›`.
+
 ## Providers and proxy types
 
 - `Provider.types` (Android `Models.kt`, Chrome `PROVIDER_INFO`, iOS `Provider.types`) is the one capability table:
@@ -376,7 +450,10 @@ tabs → Chrome proxy (PAC) → resproxy-helper 127.0.0.1 (token auth) → [Wire
   another extension holding the proxy) turns ResProxy off with the reason. Every other connect (resume, repair,
   reconnect) goes to PROXY_DOWN with the dead PAC and the gate closed, and retries (Android's `proxyJustTurnedOn`);
   with the kill switch off it disconnects. Prefs apply live: `useHelper` rebuilds the upstream, `webRtcProtection`
-  is applied at once.
+  is applied at once. A fourth trigger, `late`: an empty session with no event within 10 s (extension switched off and
+  on) decides by itself; `onEnabled` counts as `installed`, `onInstalled` with `chrome_update` is ignored.
+- An unanswered lifecycle command drops the helper process; repeated exits back off to 60 s. `restarting` lives in `rt`
+  (survives a worker restart). `goesDirect` in `core/pac.ts` must mirror the PAC (a test compares them).
 - `loadSecrets` throws `SecretsUnreadableError` when the encrypted blob can't be decrypted (never "no accounts");
   `updateSecrets` won't overwrite it, except for a backup import or Settings → Backup → Clear saved accounts.
 - Pages never get secrets. The `state` message masks passwords, API tokens / keys, change-IP links and WireGuard
@@ -488,7 +565,8 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   older than 3 s); `TailnetNode.watchDials` logs them and, after ≥3 failures to ≥2 different addresses over ≥45 s,
   dumps the node's log tail into diag.log and restarts the node once per run of failures (at most every 10 min; seen:
   tailnet hung after several Wi-Fi ↔ cellular switches until turned off and on). Within 3 min of a network switch it
-  restarts after ≥3 failures over 15 s, even to one address (a camera behind a subnet router). Android has the status fields, no watchdog yet.
+  restarts after ≥3 failures over 15 s, even to one address (a camera behind a subnet router). Android: the same
+  rules in `DialWatch` (`TailnetController`), start retries in `StartBackoff`; the last names are in `files/tailnet_names`.
   The node runs while the tunnel runs and `tailnet.enabled` (per chain, see Chains); Disconnect stops it with
   everything else (the old tailnet-only mode, `connectTailnetOnly` / `startTailnetOnly` / `mode: tailnet`, is gone;
   `tailnetOnly` now means the light Direct tunnel or a pause). With the kill switch on, `includeAllNetworks` is off for
@@ -797,7 +875,9 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 
 - Dec 2026 audit: `docs/audit-2026-12/REPORT.md` lists the findings; each fixed one is guarded by a test (Go
   `*hardening_test.go`, `dns_fix_test.go`, `target_test.go`, `front_fix_test.go`; Swift `SecurityTests.swift`; Chrome
-  `test/hardening.test.ts`, `test/tunnel.test.ts`, `test/browser-gate.mjs`; Android `AuditFixesTest.kt`).
+  `test/hardening.test.ts`, `test/tunnel.test.ts`, `test/browser-gate.mjs`; Android `AuditFixesTest.kt`). The 22 Dec
+  hunt: Go `hunt_fix_test.go`, `redact_test.go`, `exitdial_test.go`, `slowbody_test.go`, `standard_test.go`; Swift
+  `HealthTests.swift`; Chrome `test/hunt-fixes.test.ts`; Android `NetFixesTest`, `ServiceFixesTest`, `SafeScopeTest`.
 - **Android 17 blocks app traffic between Android users** (loopback and the device's own IP both time out).
   Cross-profile sync over local sockets is impossible. Moving data between profiles is manual (encrypted
   backup file).

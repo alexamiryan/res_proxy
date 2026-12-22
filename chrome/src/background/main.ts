@@ -39,11 +39,14 @@ chrome.runtime.onInstalled.addListener((d) => {
   void chrome.alarms.create(BALANCE_ALARM, { periodInMinutes: 60, delayInMinutes: 1 })
   if (d.reason === 'install') void chrome.runtime.openOptionsPage()
   // After an update or reload the worker starts over with empty session storage: a connection that was on comes
-  // back (connect() closes the gate and sets the dead PAC first).
-  void tunnel.resume('installed')
+  // back (connect() closes the gate and sets the dead PAC first). A Chrome update is a browser start: onStartup decides.
+  if (d.reason === 'install' || d.reason === 'update') void tunnel.resume('installed')
 })
+// Switched off and on again in chrome://extensions: neither event above fires (Chrome 155+ has this one; resume()
+// falls back to a timer on older versions).
+chrome.runtime.onEnabled?.addListener(() => { void tunnel.resume('installed') })
 chrome.alarms.onAlarm.addListener((a) => {
-  if (a.name === 'health') { void tunnel.alarm(); void reloadIfRebuilt() }
+  if (a.name === 'health') { void tunnel.alarm().catch((e) => log.warn('health', e)); void reloadIfRebuilt() }
   if (a.name === BALANCE_ALARM) void refreshBalances(tunnel.apiFetch, false).catch((e) => log.warn('balances', e))
 })
 void chrome.alarms.get(BALANCE_ALARM).then((a) => { if (!a) void chrome.alarms.create(BALANCE_ALARM, { periodInMinutes: 60, delayInMinutes: 1 }) })
@@ -88,7 +91,7 @@ chrome.webRequest.onCompleted.addListener((d) => {
   if (d.tabId < 0 || d.fromCache) return
   tunnel.noteRequest(true, safeHost(d.url))
   const len = Number(d.responseHeaders?.find((h) => h.name.toLowerCase() === 'content-length')?.value)
-  if (Number.isFinite(len)) tunnel.noteBytes(len)
+  if (Number.isFinite(len)) tunnel.noteBytes(len, safeHost(d.url))
 }, { urls: ['<all_urls>'] }, ['responseHeaders'])
 
 function safeHost(url: string) { try { return new URL(url).hostname } catch { return '' } }
@@ -118,7 +121,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
       if (k !== lastKeys) { lastKeys = k; tunnel.apiKeysChanged() }
     }, 1000)
   }
-  if (changes.prefs) void tunnel.settingsChanged()
+  if (changes.prefs) void tunnel.settingsChanged().catch((e) => log.error('apply settings', e))
 })
 
 // ---------- location catalogs ----------
@@ -282,6 +285,7 @@ async function handle(req: Request): Promise<unknown> {
     case 'state': return uiState()
     case 'connect': await tunnel.connect(true); return null
     case 'disconnect': await tunnel.disconnect(); return null
+    case 'restart': await tunnel.restart(); return null
     case 'rotate': await tunnel.rotate(); return null
     case 'recheck': tunnel.recheck(); return null
     case 'applyLocation':

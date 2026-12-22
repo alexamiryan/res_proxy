@@ -51,8 +51,20 @@ final class TailnetNode {
 
     /// Reads the settings now (the tunnel starts) and on every change.
     func bind() {
+        ending = false
         Task { await apply() }
         if pollTask == nil { pollTask = Task { [weak self] in await self?.pollLoop() } }
+    }
+
+    /// Set while the tunnel stops: waiting for an exit node ends at once (iOS doesn't wait 25 s for a stop, and turning
+    /// ResProxy on again waits for it).
+    private var ending = false
+
+    /// The node again (the user's Restart with an exit node: a hanging node looks ready and only a restart helps).
+    func restart() async {
+        guard info.enabled else { return }
+        log.info("tailnet: restarting the node")
+        await apply(force: true)
     }
 
     /// Settings saved by the app: debounced (text fields save as you type; every spec change restarts the node).
@@ -179,6 +191,7 @@ final class TailnetNode {
 
     /// The tunnel is being stopped on purpose (iOS or the user): whatever happens next isn't a crash while starting.
     func stopping() {
+        ending = true
         settleTask?.cancel(); settleTask = nil
         try? FileManager.default.removeItem(at: startingMarker)
     }
@@ -480,8 +493,9 @@ final class TailnetNode {
                 }
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
-            if Task.isCancelled { break }
+            if Task.isCancelled || ending { break }
         }
+        if ending { return "ResProxy is being turned off" }
         if info.running { await logExitDebug() }
         if !info.enabled { return "Turn on the tailnet (Settings → Tailnet) to use the exit node “\(name)”" }
         if !info.running { return "The tailnet isn't running" + (info.error.map { ": \($0)" } ?? "") }

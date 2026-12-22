@@ -13,6 +13,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.Collections
 import java.util.concurrent.ExecutorService
@@ -57,17 +58,26 @@ abstract class LoopbackServer(private val name: String) {
                     continue
                 }
                 open += client
-                pool.execute {
+                // Stopping meanwhile, or no thread to be had: this thread mustn't throw, an uncaught exception ends the
+                // process and the VPN with it (F4). Checked after the add: stop() has gone through [open] or will.
+                val taken = running && background {
                     try {
                         client.tcpNoDelay = true
                         // A client that connects and says nothing mustn't hold a thread forever (D1); relays reset it.
                         client.soTimeout = HANDSHAKE_MS
                         handle(client)
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         // Not the message: it can name the site an app connected to (J7).
                         if (running) Log.d(TAG, "$name: ${e.javaClass.simpleName}")
                     } finally {
                         client.closeQuietly(); open -= client
+                    }
+                }
+                if (!taken) {
+                    client.closeQuietly(); open -= client
+                    if (running) {
+                        Log.w(TAG, "$name: no thread for a connection")
+                        runCatching { Thread.sleep(50) }
                     }
                 }
             }
@@ -105,8 +115,51 @@ abstract class LoopbackServer(private val name: String) {
 
     protected abstract fun handle(client: Socket)
 
-    /** Runs [task] on this server's connection pool. */
-    protected fun background(task: () -> Unit) = pool.execute(task)
+    /**
+     * Relays an app's connection through the active chain and gives it one outcome in [health] (S2/S4): a success once
+     * the first reply byte arrives; a failure once the app has sent something and waited [noResponseMs] for a reply
+     * (the timer starts at its first byte sent, or right away when [sentAlready]: a plain HTTP request we forwarded),
+     * or when it closes after sending with no reply. A connection that never sends and never gets anything (a
+     * browser's preconnect) has no outcome.
+     */
+    protected fun relayCounted(
+        client: Socket, remote: Socket, clientIn: InputStream, health: RelayHealth, host: String, noResponseMs: Long,
+        sentAlready: Boolean = false, timer: ScheduledExecutorService = timers,
+    ) {
+        val gotData = AtomicBoolean(false)
+        val counted = AtomicBoolean(false)
+        val upCount = AtomicLong(if (sentAlready) 1 else 0)
+        val watchdog = java.util.concurrent.atomic.AtomicReference<ScheduledFuture<*>?>()
+        val noResponse = Runnable {
+            if (!gotData.get() && upCount.get() > 0 && counted.compareAndSet(false, true)) health.failure(host, "no response")
+        }
+        val arm = { if (!counted.get()) watchdog.set(runCatching { timer.schedule(noResponse, noResponseMs, TimeUnit.MILLISECONDS) }.getOrNull()) }
+        if (sentAlready) arm()
+        try {
+            relay(client, remote, clientIn, upCount = upCount,
+                onFirstDown = { gotData.set(true); if (counted.compareAndSet(false, true)) health.success() },
+                onFirstUp = if (sentAlready) null else arm)
+        } finally {
+            watchdog.get()?.cancel(false)
+        }
+        noResponse.run()
+    }
+
+    /** Runs [task] on this server's connection pool; false when it can't (stopped, or no thread to be had). */
+    protected fun background(task: () -> Unit): Boolean = try {
+        pool.execute(task); true
+    } catch (e: Throwable) { // RejectedExecutionException, OutOfMemoryError (pthread_create failed)
+        false
+    }
+
+    /** Tells the client its connection is open. When it is gone already, [remote] goes too: no relay owns it yet (F10). */
+    protected fun answerOpen(remote: Socket, write: () -> Unit) {
+        try {
+            write()
+        } catch (e: Throwable) {
+            remote.closeQuietly(); throw e
+        }
+    }
 
     /**
      * Bidirectional copy; returns (bytes up, bytes down) once both directions have finished. Once the client is done
@@ -116,14 +169,16 @@ abstract class LoopbackServer(private val name: String) {
     protected fun relay(
         client: Socket, remote: Socket, clientIn: InputStream = client.getInputStream(), upCount: AtomicLong = AtomicLong(),
         upTotal: AtomicLong = bytesUp, downTotal: AtomicLong = bytesDown, onFirstDown: () -> Unit = {},
+        onFirstUp: (() -> Unit)? = null,
     ): Pair<Long, Long> {
         runCatching { client.soTimeout = 0 }
         open += remote
         val reaper = java.util.concurrent.atomic.AtomicReference<ScheduledFuture<*>?>()
         val down = AtomicLong()
         try {
+            if (!running) throw IOException("stopped") // stop() may not have seen remote
             val up = pool.submit {
-                copy(clientIn, remote.getOutputStream(), upTotal, upCount, null)
+                copy(clientIn, remote.getOutputStream(), upTotal, upCount, onFirstUp)
                 runCatching { remote.shutdownOutput() }
                 var seen = down.get()
                 reaper.set(runCatching {
@@ -174,7 +229,10 @@ abstract class LoopbackServer(private val name: String) {
  * What the TUN relay has seen recently: lets the health loop tell "the proxy answers probes" apart
  * from "apps' connections actually work".
  */
-class RelayHealth {
+class RelayHealth(
+    /** Monotonic milliseconds (tests pass a fake clock). */
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+) {
     /** Connections the tunnel engine opened to the relay, whatever became of them. */
     val accepted = AtomicLong()
     /** Connections whose upstream opened and that received data back. */
@@ -188,19 +246,53 @@ class RelayHealth {
      * before the engine restarted. Refused right away, so the app looks the name up again.
      */
     val staleFakeIps = AtomicLong()
+    /** UDP associations open now: their datagrams go past the relay's byte counters (the engine-stall check). */
+    val udpOpen = java.util.concurrent.atomic.AtomicInteger()
     @Volatile var lastOkAt = 0L
     @Volatile var lastFailAt = 0L
     @Volatile var lastError: String? = null
 
-    private val failedHosts = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /**
+     * Every outcome gets the next number of one sequence ([seq]), so a reader can take exactly what happened since it
+     * last looked (S3): the failures that started a streak happened before the poll that noticed them, and a time
+     * window starting at that poll lost them.
+     */
+    private var seqNo = 0L
+    private var lastOkSeq = 0L
+    /** Recent failures: (sequence, monotonic time, host). Bounded. */
+    private val failures = ArrayDeque<Triple<Long, Long, String>>()
 
-    fun success() { ok.incrementAndGet(); lastOkAt = System.currentTimeMillis() }
-    fun failure(host: String, why: String?) {
-        val now = System.currentTimeMillis()
-        failed.incrementAndGet(); lastFailAt = now; lastError = redact(host, why)
-        failedHosts[host] = now
-        if (failedHosts.size > 64) failedHosts.entries.removeIf { now - it.value > 120_000 }
+    val seq: Long get() = synchronized(this) { seqNo }
+
+    fun success() {
+        ok.incrementAndGet(); lastOkAt = System.currentTimeMillis()
+        synchronized(this) { lastOkSeq = ++seqNo }
     }
+
+    fun failure(host: String, why: String?) {
+        failed.incrementAndGet(); lastFailAt = System.currentTimeMillis(); lastError = redact(host, why)
+        val now = clock()
+        synchronized(this) {
+            failures.addLast(Triple(++seqNo, now, host))
+            while (failures.size > MAX_FAILURES) failures.removeFirst()
+        }
+    }
+
+    /** The failures since the last success: how many, on how many different hosts, since when (monotonic ms). */
+    data class Streak(val failures: Int, val hosts: Int, val since: Long, val sinceOk: Boolean)
+
+    /**
+     * The current run of failures with no success after them, counting only events after [afterSeq] (the reader's
+     * reset point, e.g. the gate closing). Null when there is none.
+     */
+    fun streak(afterSeq: Long = 0): Streak? = synchronized(this) {
+        val from = maxOf(afterSeq, lastOkSeq)
+        val f = failures.filter { it.first > from }
+        if (f.isEmpty()) null else Streak(f.size, f.map { it.third }.toSet().size, f.minOf { it.second }, lastOkSeq > afterSeq)
+    }
+
+    /** Monotonic now, for comparing with [Streak.since]. */
+    fun now() = clock()
 
     /**
      * The failure without the app's destination: it goes to diag.log and logcat (J7), which must not become a
@@ -211,11 +303,53 @@ class RelayHealth {
         return if (host.isEmpty()) w else w.replace(host, "‹site›", ignoreCase = true)
     }
 
-    /** Different targets that failed since [since]: one dead website must not look like a dead connection. */
-    fun distinctFailedHosts(since: Long) = failedHosts.count { it.value >= since }
-
     fun summary() = "accepted ${accepted.get()}, ok ${ok.get()}, failed ${failed.get()}, refused ${refused.get()}, " +
         "stale fake IPs ${staleFakeIps.get()}" + (lastError?.let { "; last failure $it" } ?: "")
+
+    companion object {
+        private const val MAX_FAILURES = 128
+    }
+}
+
+/**
+ * The tunnel engine (hev) is alive but apps' new connections no longer reach the relay (S6). Progress is any new relay
+ * connection or any byte through the relay (existing flows: a long download or upload is progress); demand is what
+ * apps wrote into the TUN. Demand without progress for [quietMs] means stalled. An idle open connection no longer
+ * hides it (the old check reset whenever any connection was open), and demand adds up across ticks instead of being
+ * thrown away every 30 s, up to [maxWindowMs]. Open UDP associations bypass the relay's counters: no verdict then.
+ */
+class EngineStall(
+    private val quietMs: Long = 30_000,
+    private val minDemand: Long = 8_000,
+    private val maxWindowMs: Long = 300_000,
+    /** At most one stall verdict per this long (each one restarts the engine). */
+    private val cooldownMs: Long = 120_000,
+) {
+    private var since = -1L
+    private var accepted = 0L
+    private var relayBytes = 0L
+    private var appUp = 0L
+    private var lastStall = Long.MIN_VALUE / 2
+
+    /** Bytes apps sent with nothing reaching the relay, when that is a stall; else null. */
+    fun tick(now: Long, accepted: Long, relayBytes: Long, appUp: Long, udpOpen: Boolean, judge: Boolean): Long? {
+        val progress = accepted != this.accepted || relayBytes != this.relayBytes
+        if (since < 0 || !judge || udpOpen || progress || now - since > maxWindowMs || appUp < this.appUp) {
+            reset(now, accepted, relayBytes, appUp)
+            return null
+        }
+        val demand = appUp - this.appUp
+        if (now - since >= quietMs && demand > minDemand && now - lastStall >= cooldownMs) {
+            lastStall = now
+            reset(now, accepted, relayBytes, appUp)
+            return demand
+        }
+        return null
+    }
+
+    private fun reset(now: Long, accepted: Long, relayBytes: Long, appUp: Long) {
+        since = now; this.accepted = accepted; this.relayBytes = relayBytes; this.appUp = appUp
+    }
 }
 
 /**
@@ -296,7 +430,7 @@ class LocalSocksServer(
             } catch (e: IOException) {
                 out.write(reply((e as? SocksRefusedException)?.code ?: 4)); return
             }
-            out.write(reply(0))
+            answerOpen(remote) { out.write(reply(0)) }
             relayTailnet(client, remote, inp, tailnetUp, tailnetDown)
             return
         }
@@ -315,7 +449,7 @@ class LocalSocksServer(
                 remote.closeQuietly()
                 out.write(reply(5)); return
             }
-            out.write(reply(0))
+            answerOpen(remote) { out.write(reply(0)) }
             relay(client, remote, inp)
             return
         }
@@ -328,7 +462,7 @@ class LocalSocksServer(
             } catch (e: IOException) {
                 out.write(reply((e as? SocksRefusedException)?.code ?: 5)); return
             }
-            out.write(reply(0))
+            answerOpen(remote) { out.write(reply(0)) }
             relayTailnet(client, remote, inp, rr.up, rr.down)
             return
         }
@@ -341,29 +475,15 @@ class LocalSocksServer(
             else health.failure(host, e.message)
             out.write(reply(if (e is SocksRefusedException) e.code else 5)); return
         }
-        out.write(reply(0))
-        // Counted once: as soon as the app has waited noResponseMs for an answer, or when it gives up, whichever comes
-        // first. Apps keep dead connections open for minutes; waiting for them to close hid a dead connection.
-        val gotData = AtomicBoolean(false)
-        val counted = AtomicBoolean(false)
-        val upCount = AtomicLong()
-        val noResponse = Runnable {
-            if (!gotData.get() && upCount.get() > 0 && counted.compareAndSet(false, true)) health.failure(host, "no response")
-        }
-        val watchdog = runCatching { timers.schedule(noResponse, noResponseMs, TimeUnit.MILLISECONDS) }.getOrNull()
-        try {
-            relay(client, remote, inp, upCount = upCount, onFirstDown = { gotData.set(true); if (counted.compareAndSet(false, true)) health.success() })
-        } finally {
-            watchdog?.cancel(false)
-        }
-        noResponse.run()
+        answerOpen(remote) { out.write(reply(0)) }
+        relayCounted(client, remote, inp, health, host, noResponseMs)
     }
 
     private fun udpAssociate(client: Socket, inp: DataInputStream, out: OutputStream) {
         // UDP has no target until the first datagram: with site rules it goes nowhere (apps fall back to TCP), as no
         // rule could be applied to it.
         if (rules() != null) { out.write(reply(7)); return }
-        localDns?.let { return dnsAssociate(client, inp, out, it) }
+        localDns?.let { return dnsAssociate(client, out, it) }
         val up = upstream ?: run { out.write(reply(1)); return }
         if (gate != null && !gate.isOpen) { out.write(reply(2)); return }
         val ep = up.udpEndpoint?.takeIf { it.protocol == Protocol.SOCKS5 } ?: run { out.write(reply(7)); return }
@@ -373,33 +493,48 @@ class LocalSocksServer(
             out.write(reply(7)); return
         }
         val a = relayAddr.address.address
-        out.write(byteArrayOf(5, 0, 0, if (a.size == 4) 1 else 4) + a + byteArrayOf((relayAddr.port shr 8).toByte(), relayAddr.port.toByte()))
-        relay(client, ctrl, inp) // keeps the association alive until either side closes
+        answerOpen(ctrl) {
+            out.write(byteArrayOf(5, 0, 0, if (a.size == 4) 1 else 4) + a + byteArrayOf((relayAddr.port shr 8).toByte(), relayAddr.port.toByte()))
+        }
+        health.udpOpen.incrementAndGet()
+        try {
+            relay(client, ctrl, inp) // keeps the association alive until either side closes
+        } finally {
+            health.udpOpen.decrementAndGet()
+        }
     }
 
-    /** A SOCKS5 UDP association answered locally: datagrams to port 53 get [dns]'s answer, others are dropped. */
-    private fun dnsAssociate(client: Socket, inp: DataInputStream, out: OutputStream, dns: (ByteArray) -> ByteArray?) {
-        runCatching { client.soTimeout = 0 }
+    private val dnsLimiter = DnsLimiter()
+
+    /**
+     * A SOCKS5 UDP association answered locally: datagrams to port 53 get [dns]'s answer, others are dropped. hev opens
+     * one per app socket and keeps it for a minute, so it takes one thread and ends after [DNS_IDLE_MS] without a query
+     * (hev then opens a new one if the app sends again); queries go through [dnsLimiter].
+     */
+    private fun dnsAssociate(client: Socket, out: OutputStream, dns: (ByteArray) -> ByteArray?) {
         val udp = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
         try {
+            udp.soTimeout = 1_000
             out.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, (udp.localPort shr 8).toByte(), udp.localPort.toByte()))
-            background {
-                val buf = ByteArray(65_535)
-                while (!udp.isClosed) {
-                    val p = DatagramPacket(buf, buf.size)
-                    try { udp.receive(p) } catch (_: IOException) { break }
-                    val (header, payload) = socksUdpSplit(buf, p.length) ?: continue
-                    if (header.port != 53) continue
-                    val from = p.socketAddress
-                    background {
-                        val answer = runCatching { dns(payload) }.getOrNull() ?: return@background
-                        val reply = header.bytes + answer
-                        runCatching { udp.send(DatagramPacket(reply, reply.size, from)) }
-                    }
+            val buf = ByteArray(16 * 1024)
+            var lastQuery = System.nanoTime()
+            while (!client.isClosed) { // stop() and closeConnections() close it
+                val p = DatagramPacket(buf, buf.size)
+                try {
+                    udp.receive(p)
+                } catch (_: SocketTimeoutException) {
+                    if (System.nanoTime() - lastQuery > DNS_IDLE_MS * 1_000_000) break
+                    continue
+                }
+                val (header, payload) = socksUdpSplit(buf, p.length) ?: continue
+                if (header.port != 53) continue
+                lastQuery = System.nanoTime()
+                val from = p.socketAddress
+                dnsLimiter.submit(payload, ::background, dns) { answer ->
+                    val reply = header.bytes + answer
+                    udp.send(DatagramPacket(reply, reply.size, from))
                 }
             }
-            // The association lives as long as its TCP connection.
-            while (inp.read() >= 0) Unit
         } finally {
             udp.close()
         }
@@ -429,6 +564,8 @@ class LocalSocksServer(
         const val GATE_WAIT_MS = 8_000L
         /** An app that sent data and got nothing back for this long has a dead connection. */
         const val NO_RESPONSE_MS = 20_000L
+        /** Longer than any answer takes (the tailnet's DNS 4 s, then the network's 5 s). */
+        const val DNS_IDLE_MS = 12_000L
 
         /** hev's fake-IP DNS range (HevConfig mapdns: 198.19.0.0/16). */
         fun isFakeDnsIp(host: String): Boolean {
@@ -474,6 +611,12 @@ class LocalHttpProxy(
      * mode can't: apps don't send credentials to it. The token is found by port ([LocalProxyAuth]).
      */
     private val token: String? = null,
+    /**
+     * Proxy-only's system proxy: apps' requests through the active chain get the same outcomes as the TUN relay's
+     * (S8), so the health loop sees apps that get no answers. Null for the app's own check proxies.
+     */
+    private val health: RelayHealth? = null,
+    private val noResponseMs: Long = LocalSocksServer.NO_RESPONSE_MS,
 ) : LoopbackServer("http-proxy") {
     init { token?.let { LocalProxyAuth.register(port, it) } }
 
@@ -505,11 +648,14 @@ class LocalHttpProxy(
                 rule != null -> openRuleOr502(out, rr, rule, host, port)
                 else -> openOr502(out, host, port)
             }) ?: return
-            out.write("$version 200 Connection established\r\n\r\n".toByteArray())
-            out.flush()
+            answerOpen(remote) {
+                out.write("$version 200 Connection established\r\n\r\n".toByteArray())
+                out.flush()
+            }
             when {
                 tn != null -> relayTailnet(client, remote, inp, tailnetUp, tailnetDown)
                 rule != null -> relayTailnet(client, remote, inp, rr.up, rr.down)
+                health != null -> relayCounted(client, remote, inp, health, host, noResponseMs)
                 else -> relay(client, remote, inp)
             }
             return
@@ -534,10 +680,12 @@ class LocalHttpProxy(
             rule != null -> openRuleOr502(out, rr, rule, uri.host, port)
             else -> openOr502(out, uri.host, port)
         }) ?: return
-        remote.getOutputStream().apply { write(rewritten.toByteArray(Charsets.ISO_8859_1)); flush() }
+        answerOpen(remote) { remote.getOutputStream().apply { write(rewritten.toByteArray(Charsets.ISO_8859_1)); flush() } }
         when {
             tn != null -> relayTailnet(client, remote, inp, tailnetUp, tailnetDown)
             rule != null -> relayTailnet(client, remote, inp, rr.up, rr.down)
+            // The request went out already: the reply timer starts now.
+            health != null -> relayCounted(client, remote, inp, health, uri.host, noResponseMs, sentAlready = true)
             else -> relay(client, remote, inp)
         }
     }
@@ -555,13 +703,20 @@ class LocalHttpProxy(
         null
     }
 
-    private fun openOr502(out: OutputStream, host: String, port: Int): Socket? = try {
+    private fun openOr502(out: OutputStream, host: String, port: Int): Socket? {
+        health?.accepted?.incrementAndGet()
         if (gate != null && !gate.await(LocalSocksServer.GATE_WAIT_MS)) {
             respond(out, 503, "Service Unavailable", "Traffic is blocked until ResProxy finds a clean IP")
-            null
-        } else (upstream ?: throw IOException("ResProxy is reconnecting")).open(host, port)
-    } catch (e: IOException) {
-        respond(out, 502, "Bad Gateway", e.message ?: "upstream error"); null
+            return null
+        }
+        // Reconnecting (no upstream) is a deliberate refusal, not a failure of the chain.
+        val up = upstream ?: run { respond(out, 502, "Bad Gateway", "ResProxy is reconnecting"); return null }
+        return try {
+            up.open(host, port)
+        } catch (e: IOException) {
+            if (e is SocksRefusedException) health?.refused?.incrementAndGet() else health?.failure(host, e.message)
+            respond(out, 502, "Bad Gateway", e.message ?: "upstream error"); null
+        }
     }
 
     private fun respond(out: OutputStream, code: Int, reason: String, body: String = reason) {

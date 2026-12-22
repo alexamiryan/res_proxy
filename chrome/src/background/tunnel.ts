@@ -12,11 +12,11 @@
 
 import {
   type Account, type AppSettings, type Provider, type StaticProxy, type Verdict, PROVIDER_LABEL, PROXY_TYPE_LABEL, SEVERITY, accountProxies,
-  accountReady, chromeChainProblem, clamp, ipLocked, locationLabel, parseVpnExit, proxyTypeOf, selectedProxy, staticLabel, withSession, randomId,
+  accountReady, chromeChainProblem, clamp, ipLocked, locationLabel, parseVpnExit, proxyTypeOf, selectedProxy, sessionKey, staticLabel, withSession, randomId,
 } from '../core/models'
 import { type Endpoint, buildEndpoint, newSessionId, profileFrom } from '../core/presets'
 import { isIpRoyalRotate, rotateRequestUrl } from '../core/providers'
-import { buildPac } from '../core/pac'
+import { buildPac, goesDirect } from '../core/pac'
 import {
   type ReputationReport, type SourceResult, CHECK_HOSTS, DNSBL_ZONES, IP_ECHO, PROBE_URL, isDeadExitStatus, REPORT_CACHE_MS, aggregate,
   dnsblControlName, dnsblName, failed, interpretDnsbl, parseEcho, sourceRequests,
@@ -25,11 +25,15 @@ import { isHostName, isIPv6 } from '../core/net'
 import { MULLVAD_DNS, MullvadClient, parseWireGuard, pickRelay, relayLabel, wgQuick, type MullvadRelay } from '../core/vpn'
 import { type TunnelStatus, idleStatus, isActive } from '../shared/protocol'
 import { Helper, HelperError, type HelperStatus } from './helper'
-import { applyPac, clearProxy, closeGate, incognitoAllowed, notify, openGate, protectWebRtc, proxyControlledByOther, setBadge } from './browser'
+import { type GateScope, applyPac, clearProxy, closeGate, incognitoAllowed, notify, openGate, protectWebRtc, proxyControlledByOther, setBadge } from './browser'
 import { log } from './log'
+import { FailureStreak, type HelperCounters, RequestQueue, helperDelta } from '../core/health'
 import { type LocalPrefs, addUsage, loadPrefs, loadSecrets, loadSettings, updateSecrets, updateSettings, type Secrets } from './store'
 
 const TICK_MS = 5000
+/** After one failed periodic probe: confirm this soon instead of a whole interval later (stability review S10). */
+const CONFIRM_MS = 8000
+const CONFIRM_MESSAGE = "Proxy didn't answer a check — checking again…"
 /** Rotations in a row without a pause; after that one every ROTATION_PAUSE_MS (under the worker's 30 s idle limit). */
 const QUICK_ROTATIONS = 10
 const ROTATION_PAUSE_MS = 20_000
@@ -39,6 +43,13 @@ const DEAD_EXIT_PROBES = 2
 const MOBILE_ROTATE_WAIT_MS = 15_000
 /** PAC target while nothing is listening yet: every proxied request fails, nothing goes direct. */
 const BLACKHOLE = 'PROXY 127.0.0.1:9'
+/** A provider can swap the IP behind a sticky session: look at it this often while connected. */
+const IP_WATCH_MS = 5 * 60_000
+/** After an empty-session wake: how long onStartup / onInstalled may take before the worker decides by itself. */
+const EVENT_WAIT_MS = 10_000
+/** A helper that exits again within this time is restarted with a growing delay. */
+const HELPER_STABLE_MS = 60_000
+const HELPER_BACKOFF_MAX_MS = 60_000
 
 class ProxyAuthError extends Error {}
 /** The proxy works but couldn't reach the probe target: the sticky session's exit node is gone. */
@@ -57,17 +68,32 @@ interface Runtime {
   cleanIp: string | null
   waitingForUser: boolean
   builtWith: Keys | null
+  /** Chain and upstream keys of the last attempt, also a failed one: the health loop retries that, not every settings change. */
+  tried: string
+  /** Routing settings the current PAC was made from. */
+  scope: GateScope | null
   provider: Provider | null
+  /**
+   * Set by the Restart button until the gate opens for a checked IP (or a disconnect): until then a failure keeps
+   * traffic blocked even with the kill switch off.
+   */
+  restarting: boolean
+  /** When the exit IP was last looked up. */
+  ipCheckedAt: number
 }
 
-interface Keys { routing: string; upstream: string; webRtc?: boolean }
+/** What runs right now, by part. `chain` = everything before the proxy, `check` = what decides whether an IP passes. */
+interface Keys { routing: string; chain: string; upstream: string; check: string; webRtc?: boolean }
 
-/** Why connect() runs: the user turned ResProxy on, or something brings an existing connection back. */
-export type ResumeTrigger = 'startup' | 'installed' | 'wake'
+/**
+ * Why resume() runs: the browser started, the extension was installed / updated / reloaded / switched on again, a plain
+ * worker restart, or (`late`) an empty session for which none of those events came.
+ */
+export type ResumeTrigger = 'startup' | 'installed' | 'wake' | 'late'
 
 const emptyRuntime = (): Runtime => ({
   status: idleStatus(), via: null, endpoint: null, proxyHost: '', helperPort: 0, helperToken: '',
-  cleanIp: null, waitingForUser: false, builtWith: null, provider: null,
+  cleanIp: null, waitingForUser: false, builtWith: null, tried: '', scope: null, provider: null, restarting: false, ipCheckedAt: 0,
 })
 
 export class Tunnel {
@@ -99,14 +125,24 @@ export class Tunnel {
   private lastPing = 0
   private lastRepairAt = 0
   private failedRepairs = 0
-  private seenOk = 0
-  private seenFail = 0
-  private failingSince = 0
-  private failsInStreak = 0
+  private seen: HelperCounters = { conns: 0, connFails: 0 }
+  private streak = new FailureStreak()
   private lastCounters: { down: number; up: number } | null = null
   private unsavedUsage = { rx: 0, tx: 0 }
-  private directFailures: { at: number; host: string }[] = []
-  private directOk = 0
+  private directRequests = new RequestQueue()
+  /** This worker has connected already: a second start event has nothing left to do. */
+  private connectedHere = false
+  /** onStartup / onInstalled / the user decided what an empty session means. */
+  private decided = false
+  /** An event or the `late` fallback connected, not the user: a browser start that is reported after it can still undo it. */
+  private byEvent = false
+  /** The `late` fallback turned ResProxy off; an onInstalled that still comes turns it back on. */
+  private lateOff = false
+  /** startUpstream is running: it reports the helper's exit itself. */
+  private building = false
+  private helperExits = 0
+  private helperRetry: ReturnType<typeof setTimeout> | null = null
+  private watchingIp = false
 
   constructor() {
     this.loaded = this.restore()
@@ -128,9 +164,13 @@ export class Tunnel {
   }
 
   private update(fn: (s: TunnelStatus) => TunnelStatus) {
-    this.rt.status = fn(this.rt.status)
+    let s = fn(this.rt.status)
+    // Whatever finishes meanwhile (a probe, a rebuild): never "connected" while tabs go through someone else's proxy.
+    if (this.proxyTakenOver && isActive(s.phase)) {
+      s = { ...s, phase: 'PROXY_DOWN', checking: false, exitIp: undefined, report: undefined, message: takenOverMessage(s.trafficBlocked) }
+    }
+    this.rt.status = s
     this.persist()
-    const s = this.rt.status
     void setBadge(
       s.phase === 'CONNECTED' && !s.trafficBlocked ? 'ok'
         : s.phase === 'ERROR' ? 'error'
@@ -158,39 +198,58 @@ export class Tunnel {
   // ---------- lifecycle ----------
 
   /**
-   * Service worker (re)started. [trigger]: `startup` = the browser started (onStartup), `installed` = the extension
-   * was installed, updated or reloaded (onInstalled), `wake` = a plain worker restart (script evaluation).
+   * Service worker (re)started; see [ResumeTrigger] and main.ts.
    *
-   * A direct connection carries on; a helper connection died with the worker, so it reconnects. A browser start or an
-   * extension reload clears chrome.storage.session: then `wasConnected` says whether the user had ResProxy on.
-   * After a reload / update it reconnects (on stays on); after a browser start only with auto-connect. The decision
-   * and the cleanup run under the lock, so they never undo a connect() that is already under way.
+   * A direct connection carries on; a helper connection died with the worker, so it reconnects, and so does one that
+   * was interrupted halfway. A browser start, an extension reload or switching the extension off and on clears
+   * chrome.storage.session: then `wasConnected` says whether the user had ResProxy on. After a reload / update it
+   * reconnects (on stays on); after a browser start only with auto-connect. Decision, cleanup and reconnect run under
+   * the lock and do nothing once this worker has connected, so events may come late or twice.
    */
   async resume(trigger: ResumeTrigger): Promise<void> {
     await this.loaded
     if (trigger === 'wake' && !this.hadRuntime) {
-      // Session storage is empty: a browser start or an extension reload, whose own event decides.
+      // The event that emptied the session decides. None comes when the extension was switched off and on again.
+      setTimeout(() => { if (!this.decided) void this.resume('late') }, EVENT_WAIT_MS)
       return
     }
-    const reconnect = await this.locked(async () => {
+    if (trigger !== 'wake') this.decided = true
+    const done = this.locked(async () => {
       const s = await loadSettings()
       if (isActive(this.rt.status.phase)) {
-        if (this.rt.via === 'direct' && trigger === 'wake') {
-          this.startHealth()
-          return false
+        if (this.connectedHere) {
+          // An update applied at the browser's start reports itself first: without auto-connect a start doesn't connect.
+          if (trigger !== 'startup' || !this.byEvent || s.autoConnect) return
+          await updateSettings((x) => ({ ...x, wasConnected: false }))
+          await this.teardown()
+          this.update(() => idleStatus())
+          return
         }
-        return true
+        const settled = this.rt.status.phase === 'CONNECTED' || this.rt.status.phase === 'PROXY_DOWN'
+        if (trigger === 'wake' && this.rt.via === 'direct' && this.rt.endpoint && settled) {
+          this.update((x) => ({ ...x, checking: false }))
+          this.startHealth()
+          return
+        }
+        return this.connectLocked(false)
       }
-      if (s.wasConnected && (trigger === 'installed' || (trigger === 'startup' && s.autoConnect))) return true
+      const auto = trigger === 'startup' || trigger === 'late'
+      if (trigger === 'installed' ? s.wasConnected || this.lateOff : auto && s.wasConnected && s.autoConnect) {
+        this.byEvent = true
+        return this.connectLocked(false)
+      }
       // Not connected: make sure nothing of ours is left in Chrome's settings (they persist across restarts).
-      if (trigger === 'startup') await updateSettings((x) => ({ ...x, wasConnected: false }))
+      if (auto && s.wasConnected) {
+        this.lateOff = trigger === 'late'
+        await updateSettings((x) => ({ ...x, wasConnected: false }))
+      }
       await clearProxy().catch(() => undefined)
       await openGate().catch(() => undefined)
       await protectWebRtc(false)
       this.update((x) => x)
-      return false
     })
-    if (reconnect) this.guard('resume', this.connect(false))
+    this.guard('resume', done)
+    await done.catch(() => undefined)
   }
 
   /**
@@ -199,51 +258,93 @@ export class Tunnel {
    * already on: with the kill switch it stays up, traffic blocked, and keeps retrying (Android's `proxyJustTurnedOn`).
    */
   connect(user = false): Promise<void> {
+    return this.locked(() => {
+      if (user) this.byEvent = false
+      return this.connectLocked(user)
+    })
+  }
+
+  /**
+   * The popup's Restart: rebuilds the whole connection (helper process included) like a reconnect, without ever
+   * opening the gate or clearing the PAC on the way: the gate closes first, Chrome points at the dead proxy, and
+   * only the new IP check opens the gate again. A failure leaves traffic blocked and retrying, whatever the kill
+   * switch says; it never disconnects.
+   */
+  restart(): Promise<void> {
     return this.locked(async () => {
       await this.loaded
-      // Block tabs and point Chrome at a dead proxy first: nothing goes out directly from here on.
-      let s = await loadSettings()
-      await closeGate(gateScope(s))
-      if (await proxyControlledByOther()) return this.setupProblem(s, 'Another extension controls Chrome\'s proxy settings. Turn it off, then connect again.', user)
-      await applyPac(pac(s, BLACKHOLE))
-      const prefs = await loadPrefs()
-      await protectWebRtc(prefs.webRtcProtection)
-      await this.stopUpstream()
-      this.resetHealth()
-
-      let secrets: Secrets
+      if (!isActive(this.rt.status.phase)) return
+      log.info('restart: user')
+      this.rt.restarting = true
+      this.persist()
+      this.cancelCheck()
       try {
-        secrets = await loadSecrets()
-        checkConfig(s, secrets)
+        await this.blockTraffic()
+        await this.setPac(await loadSettings(), BLACKHOLE)
+        await this.stopUpstream()
+        const h = this.helper
+        this.helper = null // its onDisconnect then does nothing
+        h?.disconnect()
+        await this.connectLocked(false)
       } catch (e) {
-        return this.setupProblem(s, (e as Error).message, user)
+        await this.onProxyFailure(e) // the health loop retries
       }
-      const account = secrets.accounts[s.provider]
-      const type = proxyTypeOf(s)
-      if (type === 'RESIDENTIAL' && s.connection.sticky) s = await updateSettings((x) => withSession(x, x.sessionId || newSessionId()))
-      s = await updateSettings((x) => ({ ...x, wasConnected: true }))
-      this.rt = {
-        ...emptyRuntime(),
-        provider: s.provider,
-        builtWith: keys(s, secrets, prefs),
-        status: {
-          ...idleStatus(), phase: 'CONNECTING', trafficBlocked: true, sessionId: type === 'RESIDENTIAL' ? s.sessionId : undefined,
-          profileName: profileName(s, account), incognitoDirect: !(await incognitoAllowed()) || undefined,
-        },
-      }
-      this.update((x) => x)
-      this.startHealth()
-      try {
-        await this.startUpstream(s, secrets)
-      } catch (e) {
-        if (e instanceof ConfigError && user) { await this.teardown(); return this.fail(e.message, true) }
-        log.warn('start failed', e)
-        if (!(await this.onProxyFailure(e))) return
-      }
-      this.update((x) => (x.phase === 'PROXY_DOWN' ? x : { ...x, phase: 'CONNECTED', connectedAt: Date.now(), message: undefined }))
-      log.info(`connected via ${this.rt.via ?? 'nothing yet'} (${this.rt.status.phase})`)
-      this.launchCheck(false)
     })
+  }
+
+  private async connectLocked(user: boolean): Promise<void> {
+    await this.loaded
+    this.connectedHere = true
+    this.decided = true
+    this.lateOff = false
+    this.cancelCheck()
+    // Block tabs and point Chrome at a dead proxy first: nothing goes out directly from here on.
+    this.gateGen++
+    let s = await loadSettings()
+    await closeGate(gateScope(s))
+    if (await proxyControlledByOther()) return this.setupProblem(s, 'Another extension controls Chrome\'s proxy settings. Turn it off, then connect again.', user)
+    this.proxyTakenOver = false
+    await applyPac(pac(s, BLACKHOLE))
+    const prefs = await loadPrefs()
+    await protectWebRtc(prefs.webRtcProtection)
+    await this.stopUpstream()
+    this.resetHealth()
+
+    let secrets: Secrets
+    try {
+      secrets = await loadSecrets()
+      checkConfig(s, secrets)
+    } catch (e) {
+      return this.setupProblem(s, (e as Error).message, user)
+    }
+    const account = secrets.accounts[s.provider]
+    const type = proxyTypeOf(s)
+    if (type === 'RESIDENTIAL' && s.connection.sticky) s = await updateSettings((x) => withSession(x, x.sessionId || newSessionId()))
+    s = await updateSettings((x) => ({ ...x, wasConnected: true }))
+    this.rt = {
+      ...emptyRuntime(),
+      provider: s.provider,
+      // Nothing runs yet: startUpstream fills in the rest.
+      builtWith: { ...NOTHING_BUILT, routing: routingKey(s), check: checkKey(s), webRtc: prefs.webRtcProtection },
+      scope: gateScope(s),
+      restarting: this.rt.restarting,
+      status: {
+        ...idleStatus(), phase: 'CONNECTING', trafficBlocked: true, sessionId: type === 'RESIDENTIAL' ? s.sessionId : undefined,
+        profileName: profileName(s, account), incognitoDirect: !(await incognitoAllowed()) || undefined,
+      },
+    }
+    this.update((x) => x)
+    this.startHealth()
+    try {
+      await this.startUpstream(s, secrets)
+    } catch (e) {
+      if (e instanceof ConfigError && user) { await this.teardown(); return this.fail(e.message, true) }
+      log.warn('start failed', e)
+      if (!(await this.onProxyFailure(e))) return
+    }
+    this.update((x) => (x.phase === 'PROXY_DOWN' ? x : { ...x, phase: 'CONNECTED', connectedAt: Date.now(), message: undefined }))
+    log.info(`connected via ${this.rt.via ?? 'nothing yet'} (${this.rt.status.phase})`)
+    this.launchCheck(false)
   }
 
   /**
@@ -252,11 +353,11 @@ export class Tunnel {
    * loop retries; without it, off (traffic direct, as the kill switch says).
    */
   private async setupProblem(s: AppSettings, message: string, user: boolean) {
-    if (user || !s.killSwitch) return this.fail(user ? message : `${message} — disconnected (kill switch is off)`, user)
+    if (user || (!s.killSwitch && !this.rt.restarting)) return this.fail(user ? message : `${message} — disconnected (kill switch is off)`, user)
     log.warn('setup problem, retrying:', message)
     // builtWith that matches nothing: the next settings or account change rebuilds at once.
     this.rt = {
-      ...emptyRuntime(), provider: s.provider, builtWith: { routing: '', upstream: '' },
+      ...emptyRuntime(), provider: s.provider, builtWith: { ...NOTHING_BUILT }, restarting: this.rt.restarting,
       status: { ...idleStatus(), phase: 'PROXY_DOWN', trafficBlocked: true, message: `${message} — traffic blocked, retrying` },
     }
     this.update((x) => x)
@@ -265,6 +366,7 @@ export class Tunnel {
 
   disconnect(): Promise<void> {
     return this.locked(async () => {
+      this.decided = true
       await updateSettings((x) => ({ ...x, wasConnected: false }))
       await this.teardown()
       this.update(() => idleStatus())
@@ -272,8 +374,12 @@ export class Tunnel {
   }
 
   private async teardown() {
-    this.checkToken++
+    this.connectedHere = false
+    this.byEvent = false
+    this.cancelCheck()
     this.stopHealth()
+    if (this.helperRetry) clearTimeout(this.helperRetry)
+    this.helperRetry = null
     await this.flushUsage()
     await this.stopUpstream()
     this.helper?.disconnect()
@@ -284,6 +390,7 @@ export class Tunnel {
     this.rt = { ...emptyRuntime(), status: this.rt.status }
     this.chainBroken = false
     this.chainDns = null
+    this.helperExits = 0
     this.proxyTakenOver = false
     this.persist()
   }
@@ -297,21 +404,61 @@ export class Tunnel {
 
   // ---------- upstream ----------
 
-  /** Starts the path to the proxy for the current settings and points Chrome at it. */
+  /** Points Chrome at [directive] with the routing settings of [s], and remembers that those apply. */
+  private async setPac(s: AppSettings, directive: string) {
+    await applyPac(pac(s, directive))
+    this.rt.scope = gateScope(s)
+    if (this.rt.builtWith) this.rt.builtWith.routing = routingKey(s)
+  }
+
+  /** A sticky residential connection without a remembered session gets a new one. */
+  private async withSessionId(s: AppSettings): Promise<AppSettings> {
+    if (proxyTypeOf(s) !== 'RESIDENTIAL' || !s.connection.sticky || s.sessionId) return s
+    return updateSettings((x) => withSession(x, x.sessionId || newSessionId()))
+  }
+
+  /** Replaces the whole upstream, VPN included; Chrome points at the dead proxy meanwhile, never at the old path. */
+  private async rebuild(s: AppSettings, secrets: Secrets) {
+    this.chainBroken = false
+    const prev = this.rt.proxyHost
+    await this.stopUpstream()
+    await this.setPac(s, BLACKHOLE)
+    await this.startUpstream(s, secrets, prev)
+  }
+
+  /** Starts the path to the proxy for the current settings and points Chrome at it. A failed start leaves nothing (`via` null). */
   private async startUpstream(s: AppSettings, secrets: Secrets, prevProxyHost = '') {
+    const prefs = await loadPrefs()
+    const chain = chainKey(s, secrets, prefs), upstream = upstreamKey(s, secrets)
+    this.rt.tried = chain + upstream
+    this.building = true
+    try {
+      await this.buildUpstream(s, secrets, prefs, prevProxyHost)
+    } catch (e) {
+      this.rt.via = null
+      this.rt.endpoint = null
+      throw e
+    } finally {
+      this.building = false
+    }
+    if (this.rt.builtWith) Object.assign(this.rt.builtWith, { chain, upstream })
+    this.persist()
+  }
+
+  private async buildUpstream(s: AppSettings, secrets: Secrets, prefs: LocalPrefs, prevProxyHost: string) {
     checkConfig(s, secrets)
     const account = secrets.accounts[s.provider]!
-    const prefs = await loadPrefs()
     let profile = profileFrom(account, s)
     const st = profile.static
     const type = proxyTypeOf(s)
     if (type !== 'RESIDENTIAL' && !st) throw new ConfigError(`No ${PROXY_TYPE_LABEL[type]} proxy for ${PROVIDER_LABEL[s.provider]} (Settings → Providers)`)
     if (!st && !profile.host.trim() && s.provider === 'GENERIC') throw new ConfigError('Proxy host is empty (Settings → Providers → Custom)')
+    // The helper first: with an empty cache the VPN's server list is fetched through it (Chrome points at a dead proxy).
+    const helperOk = prefs.useHelper && (await this.ensureHelper())
     const vpn = s.chainEnabled ? await this.resolveVpn(s, secrets) : null
     const socksLogin = st ? !st.httpPort && st.socksPort > 0 && !!st.username.trim()
       : profile.protocol === 'SOCKS5' && !!profile.username.trim() && s.provider === 'GENERIC'
     const needsHelper = !!vpn || socksLogin
-    const helperOk = prefs.useHelper && (await this.ensureHelper())
     if (needsHelper && !helperOk) {
       const why = vpn ? 'VPN chaining' : st ? 'This proxy only offers SOCKS5 with a password, which' : 'SOCKS5 with a password'
       // Never fall back to an unchained connection: that would show the real IP to the proxy.
@@ -326,28 +473,23 @@ export class Tunnel {
       profile = { ...profile, protocol: 'HTTP', port: 0 }
     }
     const ep = buildEndpoint(profile)
-    if (!ep.host.trim()) throw new ConfigError('Proxy host is empty')
-    // The host goes into the PAC script: a stray `;` or space would add directives (e.g. a DIRECT fallback).
-    if (!isHostName(ep.host.toLowerCase().replace(/\.$/, ''))) throw new ConfigError(`The proxy host “${ep.host}” isn't a valid host name or IP address (Settings → Providers)`)
-    if (!Number.isInteger(ep.port) || ep.port < 0 || ep.port > 65535) throw new ConfigError('The proxy port is invalid (Settings → Providers)')
-    if (!ep.port) throw new ConfigError('The proxy has no port (Settings → Providers)')
-    if (!ep.username.trim() && s.provider !== 'GENERIC' && !st) throw new ConfigError('Username is empty')
+    checkEndpoint(ep, s, !!st)
     this.rt.endpoint = ep
     this.authRejected = false
     this.authTries.clear()
+    if (!vpn) this.chainDns = null
+    this.update((x) => ({ ...x, chainName: vpn?.name, vpnPingMs: undefined }))
 
     if (helperOk) {
       this.rt.via = 'helper'
       this.rt.helperToken ||= randomId(24)
-      if (vpn) this.update((x) => ({ ...x, chainName: vpn.name, vpnPingMs: undefined }))
       this.chainStartedAt = Date.now()
       const port = await this.helper!.start(ep, vpn?.config ?? null, this.rt.helperToken)
       this.rt.helperPort = port
       // The helper's counters start at zero with each start.
       this.lastCounters = { down: 0, up: 0 }
-      this.seenOk = 0
-      this.seenFail = 0
-      await applyPac(pac(s, `PROXY 127.0.0.1:${port}`))
+      this.seen = { conns: 0, connFails: 0, answered: 0, unanswered: 0 }
+      await this.setPac(s, `PROXY 127.0.0.1:${port}`)
     } else {
       this.rt.via = 'direct'
       // Chrome caches proxy credentials per proxy host and would keep sending the old session's: clear them whenever
@@ -360,13 +502,12 @@ export class Tunnel {
         await chrome.storage.local.set({ proxyAuthKey: authKey })
       }
       this.rt.proxyHost = ep.host
-      await applyPac(pac(s, pacDirective(ep, this.rt.proxyHost)))
+      await this.setPac(s, pacDirective(ep, this.rt.proxyHost))
     }
     this.update((x) => ({ ...x, via: this.rt.via ?? undefined }))
-    this.persist()
   }
 
-  /** Switches the running upstream to new credentials (new session / location) without opening a gap. */
+  /** Switches the running upstream to new credentials (new session / location) on the same chain, without opening a gap. */
   private async swapUpstream(s: AppSettings, secrets: Secrets) {
     const account = secrets.accounts[s.provider]
     if (!account) throw new ConfigError(`Add your ${PROVIDER_LABEL[s.provider]} account first`)
@@ -376,9 +517,22 @@ export class Tunnel {
       await this.startUpstream(s, secrets, prev)
       return
     }
-    const ep = buildEndpoint(profileFrom(account, s))
+    checkConfig(s, secrets)
+    const profile = profileFrom(account, s)
+    const ep = buildEndpoint(profile)
+    checkEndpoint(ep, s, !!profile.static)
+    const upstream = upstreamKey(s, secrets)
+    this.rt.tried = (this.rt.builtWith?.chain ?? '') + upstream
     this.rt.endpoint = ep
-    await this.helper.setUpstream(ep)
+    try {
+      await this.helper.setUpstream(ep)
+    } catch (e) {
+      // Still on the old credentials: count it as not running, so the health loop rebuilds with the new ones.
+      this.rt.via = null
+      this.rt.endpoint = null
+      throw e
+    }
+    if (this.rt.builtWith) this.rt.builtWith.upstream = upstream
     this.persist()
   }
 
@@ -386,6 +540,8 @@ export class Tunnel {
     if (this.helper?.connected) await this.helper.stop()
     this.rt.endpoint = null
     this.rt.via = null
+    if (this.rt.builtWith) Object.assign(this.rt.builtWith, { chain: '', upstream: '' })
+    this.persist() // a worker that dies from here on must rebuild, not carry on
   }
 
   private async ensureHelper(): Promise<boolean> {
@@ -397,17 +553,30 @@ export class Tunnel {
       h.disconnect()
       return false
     }
+    const startedAt = Date.now()
     h.onDisconnect = (reason) => {
       if (this.helper !== h) return
       this.helper = null
-      if (isActive(this.rt.status.phase) && this.rt.via === 'helper') {
-        log.warn('helper exited:', reason)
-        // The local proxy is gone: Chrome's requests fail (blocked), never direct. Bring it back.
-        this.guard('helper restart', this.repair('helper exited', true))
-      }
+      this.helperExits = Date.now() - startedAt < HELPER_STABLE_MS ? this.helperExits + 1 : 1
+      // During a start the start itself fails, and the health loop retries it.
+      if (!this.building && this.helperGone()) this.restartHelper(reason)
     }
     this.helper = h
     return true
+  }
+
+  /** The connection needs the helper, and it isn't there. */
+  private helperGone() { return isActive(this.rt.status.phase) && this.rt.via === 'helper' && !this.helper?.connected }
+
+  /** The local proxy is gone: Chrome's requests fail (blocked), never direct. Bring it back; later and later if it keeps exiting. */
+  private restartHelper(reason: string) {
+    const wait = this.helperExits < 2 ? 0 : Math.min(2000 * 2 ** (this.helperExits - 2), HELPER_BACKOFF_MAX_MS)
+    log.warn(`helper exited: ${reason}${wait ? `; starting it again in ${wait / 1000} s` : ''}`)
+    if (this.helperRetry) clearTimeout(this.helperRetry)
+    this.helperRetry = setTimeout(() => {
+      this.helperRetry = null
+      this.guard('helper restart', this.repair('helper exited', true, () => this.helperGone()))
+    }, wait)
   }
 
   /** The VPN to chain through: display name, wg-quick text and its DNS server (for in-tunnel ping). */
@@ -444,22 +613,25 @@ export class Tunnel {
 
   /**
    * API calls go direct through the helper when it runs (like Android, outside the tunnel); otherwise plain fetch.
-   * The helper answers at most 256 KB (`tooLarge` beyond): big answers (the Mullvad relay list) use Chrome's fetch.
+   * The helper answers at most 256 KB unless asked for more (`tooLarge` beyond).
    */
   apiFetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
-    if (this.helper?.connected && !BIG_ANSWERS.some((u) => url.startsWith(u))) {
+    const big = BIG_ANSWERS.some((u) => url.startsWith(u))
+    if (this.helper?.connected) {
       try {
         const r = await this.helper.call('fetch', {
           url, method: init.method ?? 'GET', headers: init.headers ?? {}, body: typeof init.body === 'string' ? init.body : undefined,
+          ...(big ? { max: BIG_MAX } : {}),
         }, 30_000)
-        return new Response(String(r.body ?? ''), { status: Number(r.status) })
+        return textResponse(Number(r.status), String(r.body ?? ''))
       } catch (e) {
         if (!(e instanceof HelperError) || (e.code !== 'net' && e.code !== 'tooLarge')) throw e
         // Network error on the direct path (e.g. a filtering DNS) or an answer too big for native messaging: fall
         // through to Chrome, i.e. via the proxy.
       }
     }
-    return fetch(url, { ...init, cache: 'no-store' })
+    return fetchWithin(url, big ? 60_000 : 30_000, { method: init.method, headers: init.headers, body: init.body },
+      async (r) => textResponse(r.status, await r.text()))
   }
 
   private get mullvad() { return new MullvadClient(this.apiFetch) }
@@ -575,16 +747,17 @@ export class Tunnel {
     return {}
   }
 
-  /** Direct mode: what tabs' requests through the proxy did, for the health loop. */
+  /** Direct mode: what tabs' requests through the proxy did, for the health loop (LAN and excluded sites say nothing about it). */
   noteRequest(ok: boolean, host: string) {
-    if (this.rt.via !== 'direct') return
-    if (ok) this.directOk++
-    else this.directFailures.push({ at: Date.now(), host })
-    if (this.directFailures.length > 200) this.directFailures.splice(0, 100)
+    if (this.proxied(host)) this.directRequests.note(ok, host)
   }
 
-  noteBytes(n: number) {
-    if (this.rt.via === 'direct' && n > 0) {
+  private proxied(host: string) {
+    return this.rt.via === 'direct' && !(this.rt.scope && goesDirect(host, { ...this.rt.scope, checkHosts: CHECK_HOSTS }))
+  }
+
+  noteBytes(n: number, host: string) {
+    if (n > 0 && this.proxied(host)) {
       this.unsavedUsage.rx += n
       this.rt.status.sessionDown += n
     }
@@ -608,7 +781,7 @@ export class Tunnel {
     const account = (await loadSecrets()).accounts[s.provider]
     const cur = selectedProxy(s, account)
     if (type === 'MOBILE' && cur?.rotateUrl.trim()) {
-      this.checkToken++ // a running check would see the old IP
+      this.cancelCheck() // it would see the old IP
       await this.changeMobileIp(cur)
       this.launchCheck(true)
       return
@@ -669,21 +842,27 @@ export class Tunnel {
     if (isActive(this.rt.status.phase)) this.update((x) => (x.phase === 'ROTATING' ? { ...x, phase: 'CONNECTED', message: undefined } : x))
   }
 
-  /** Applies [change] to the settings and switches the running upstream to the result without opening a gap. */
-  private switchSession(change: (s: AppSettings) => AppSettings): Promise<void> {
+  /**
+   * Applies [change] to the settings and switches the running upstream to the result without opening a gap. [alive]:
+   * the check that asks for it; without one (user, dead exit) a running check ends first.
+   */
+  private switchSession(change: (s: AppSettings) => AppSettings, alive?: () => boolean): Promise<void> {
     return this.locked(async () => {
       if (!this.rt.endpoint && this.rt.status.phase !== 'PROXY_DOWN') return
+      if (alive ? !alive() : !isActive(this.rt.status.phase)) return
+      if (!alive) this.cancelCheck()
       await this.blockTraffic()
       const s = await updateSettings(change)
       const secrets = await loadSecrets()
+      const chain = chainKey(s, secrets, await loadPrefs())
       this.rt.provider = s.provider
-      this.rt.builtWith = keys(s, secrets, await loadPrefs())
       this.update((x) => ({
         ...x, phase: 'ROTATING', sessionId: proxyTypeOf(s) === 'RESIDENTIAL' ? s.sessionId : undefined, exitIp: undefined, report: undefined,
         profileName: profileName(s, secrets.accounts[s.provider]),
       }))
       try {
-        if (this.chainBroken || !this.rt.via) await this.startUpstream(s, secrets)
+        // Another chain by now (VPN switched on a moment ago): swapping only the proxy would leave the VPN out.
+        if (this.chainBroken || !this.rt.via || chain !== this.rt.builtWith?.chain) await this.rebuild(s, secrets)
         else await this.swapUpstream(s, secrets)
         this.update((x) => ({ ...x, phase: 'CONNECTED', message: undefined }))
       } catch (e) {
@@ -692,49 +871,54 @@ export class Tunnel {
     })
   }
 
-  /** Settings or accounts changed while connected: apply what changed. */
+  /** Settings or accounts changed while connected: apply what differs from what runs. Compared under the lock. */
   async settingsChanged() {
     await this.loaded
-    if (!isActive(this.rt.status.phase) || !this.rt.builtWith) return
-    const s = await loadSettings()
-    const secrets = await loadSecrets().catch(() => null)
-    if (!secrets) return // unreadable for now: the health loop's repairs report it
-    const prefs = await loadPrefs()
-    const now = keys(s, secrets, prefs)
-    const built = this.rt.builtWith
-    if (now.webRtc !== built.webRtc) {
-      built.webRtc = now.webRtc
-      await protectWebRtc(!!now.webRtc)
-    }
-    if (now.upstream !== built.upstream) {
-      log.info('connection settings changed, rebuilding upstream')
-      await this.locked(async () => {
-        this.rt.builtWith = now
+    let check = false
+    await this.locked(async () => {
+      const built = this.rt.builtWith
+      if (!isActive(this.rt.status.phase) || !built) return
+      let s = await loadSettings()
+      const secrets = await loadSecrets().catch(() => null)
+      if (!secrets) return // unreadable for now: the health loop's repairs report it
+      const prefs = await loadPrefs()
+      if (prefs.webRtcProtection !== built.webRtc) {
+        built.webRtc = prefs.webRtcProtection
+        await protectWebRtc(prefs.webRtcProtection)
+      }
+      const chain = chainKey(s, secrets, prefs), upstream = upstreamKey(s, secrets)
+      if ((chain !== built.chain || upstream !== built.upstream) && chain + upstream !== this.rt.tried) {
+        log.info('connection settings changed, rebuilding upstream')
+        this.cancelCheck()
         await this.blockTraffic()
         this.update((x) => ({ ...x, phase: 'CONNECTING', exitIp: undefined, report: undefined, message: 'Applying new settings…' }))
         try {
-          this.chainBroken = false
-          const prev = this.rt.proxyHost
-          await this.stopUpstream()
-          let cur = s
-          if (proxyTypeOf(cur) === 'RESIDENTIAL' && cur.connection.sticky && !cur.sessionId) cur = await updateSettings((x) => withSession(x, newSessionId()))
-          this.update((x) => ({ ...x, profileName: profileName(cur, secrets.accounts[cur.provider]) }))
-          this.rt.provider = cur.provider
-          await this.startUpstream(cur, secrets, prev)
+          s = await this.withSessionId(s)
+          this.rt.provider = s.provider
+          this.update((x) => ({
+            ...x, profileName: profileName(s, secrets.accounts[s.provider]), sessionId: proxyTypeOf(s) === 'RESIDENTIAL' ? s.sessionId : undefined,
+          }))
+          await this.rebuild(s, secrets)
           this.update((x) => ({ ...x, phase: 'CONNECTED', message: undefined }))
         } catch (e) {
           if (!(await this.onProxyFailure(e))) return
         }
-      })
-      this.launchCheck(false)
-    } else if (now.routing !== built.routing) {
-      log.info('routing settings changed')
-      this.rt.builtWith = now
-      const target = this.rt.via === 'helper' ? `PROXY 127.0.0.1:${this.rt.helperPort}` : this.rt.endpoint ? pacDirective(this.rt.endpoint, this.rt.proxyHost) : BLACKHOLE
-      await applyPac(pac(s, target))
-      if (this.rt.status.trafficBlocked) await closeGate(gateScope(s))
+        check = true
+        return
+      }
+      if (routingKey(s) !== built.routing) {
+        log.info('routing settings changed')
+        await this.setPac(s, this.rt.via === 'helper' ? `PROXY 127.0.0.1:${this.rt.helperPort}` : this.rt.endpoint ? pacDirective(this.rt.endpoint, this.rt.proxyHost) : BLACKHOLE)
+        if (this.rt.status.trafficBlocked) await closeGate(gateScope(s))
+      }
+      // What decides whether an IP passes changed: the current IP's verdict decides again.
+      if (checkKey(s) !== built.check) {
+        built.check = checkKey(s)
+        check = true
+      }
       this.persist()
-    }
+    })
+    if (check) this.launchCheck(false)
   }
 
   /** New or removed API keys change which sources a report has: re-check right away. */
@@ -756,14 +940,16 @@ export class Tunnel {
     this.update((x) => ({ ...x, trafficBlocked: true }))
   }
 
-  /** Opens the gate for [ip], unless a block came after the check began ([gen] = gateGen when it began). */
+  /** Opens the gate for [ip], unless a block came after the check began ([gen] = gateGen when it began) or the proxy isn't ours. */
   private async allowTraffic(ip: string | null, gen: number): Promise<boolean> {
+    if (await this.checkProxyControl()) return false
     if (gen !== this.gateGen) {
       log.info('check result is stale (the session or upstream changed meanwhile); gate stays closed')
       return false
     }
     this.rt.cleanIp = ip
     this.rt.waitingForUser = false
+    this.rt.restarting = false
     await openGate()
     this.update((x) => ({ ...x, trafficBlocked: false }))
     return true
@@ -776,8 +962,8 @@ export class Tunnel {
     const msg = this.describe(e)
     log.warn('proxy failure:', msg)
     const s = await loadSettings()
-    if (s.killSwitch) {
-      this.update((x) => ({ ...x, phase: 'PROXY_DOWN', checking: false, message: `${msg} — traffic blocked` }))
+    if (s.killSwitch || this.rt.restarting) {
+      this.update((x) => ({ ...x, phase: 'PROXY_DOWN', checking: false, message: `${msg} — ${x.trafficBlocked ? 'traffic blocked' : 'retrying'}` }))
       return true
     }
     await this.teardown()
@@ -804,10 +990,10 @@ export class Tunnel {
     const start = performance.now()
     this.authRejected = false
     try {
-      const r = await fetchTimeout(PROBE_URL, 15_000)
-      if (r.status === 407) throw new ProxyAuthError()
-      if (isDeadExitStatus(r.status)) throw new ExitNodeError(`Proxy couldn't reach the probe site (${r.status})`)
-      if (r.status !== 204 && !r.ok) throw new Error(`Unexpected response through proxy: ${r.status}`)
+      const status = await fetchWithin(PROBE_URL, 15_000, {}, async (r) => r.status)
+      if (status === 407) throw new ProxyAuthError()
+      if (isDeadExitStatus(status)) throw new ExitNodeError(`Proxy couldn't reach the probe site (${status})`)
+      if (status < 200 || status > 299) throw new Error(`Unexpected response through proxy: ${status}`)
     } catch (e) {
       if (this.authRejected || e instanceof ProxyAuthError) throw new ProxyAuthError()
       if (e instanceof ExitNodeError) throw e
@@ -820,9 +1006,9 @@ export class Tunnel {
     let last: unknown
     for (const url of IP_ECHO) {
       try {
-        const r = await fetchTimeout(url, 20_000)
+        const r = await fetchText(url, 20_000)
         if (!r.ok) throw new Error(`${r.status}`)
-        const ip = parseEcho(await r.text())
+        const ip = parseEcho(r.body)
         if (ip) return ip
       } catch (e) { last = e }
     }
@@ -850,7 +1036,8 @@ export class Tunnel {
       return interpretDnsbl(id, answers, control)
     })
     const report = aggregate(ip, await Promise.all([...http, ...dns]))
-    this.reports.set(ip, report)
+    // Nobody answered: ask again next time instead of blocking for the cache's whole hour.
+    if (report.verdict !== 'UNKNOWN') this.reports.set(ip, report)
     return report
   }
 
@@ -864,11 +1051,10 @@ export class Tunnel {
         if (Number(r.status) < 400 || body.trimStart().startsWith('{')) return body
       } catch { /* retry through the proxy */ }
     }
-    const r = await fetchTimeout(url, 20_000, { headers: h })
-    const body = await r.text()
+    const r = await fetchText(url, 20_000, { headers: h })
     // Error bodies are parsed only when they're JSON (API error objects), not proxy/HTML errors.
-    if (!r.ok && !body.trimStart().startsWith('{')) throw new Error(`HTTP ${r.status}`)
-    return body
+    if (!r.ok && !r.body.trimStart().startsWith('{')) throw new Error(`HTTP ${r.status}`)
+    return r.body
   }
 
   /** A records for a DNSBL name: the system resolver via the helper, else DNS-over-HTTPS through the proxy. */
@@ -881,8 +1067,8 @@ export class Tunnel {
     let last: unknown
     for (const base of ['https://cloudflare-dns.com/dns-query', 'https://dns.google/resolve']) {
       try {
-        const r = await fetchTimeout(`${base}?name=${encodeURIComponent(name)}&type=A`, 8000, { headers: { Accept: 'application/dns-json' } })
-        const j = (await r.json()) as { Status: number; Answer?: { type: number; data: string }[] }
+        const r = await fetchText(`${base}?name=${encodeURIComponent(name)}&type=A`, 8000, { headers: { Accept: 'application/dns-json' } })
+        const j = JSON.parse(r.body) as { Status: number; Answer?: { type: number; data: string }[] }
         if (j.Status === 3) return []
         if (j.Status !== 0) throw new Error(`DNS status ${j.Status}`)
         return (j.Answer ?? []).filter((a) => a.type === 1).map((a) => a.data)
@@ -903,6 +1089,13 @@ export class Tunnel {
     this.guard('check', this.runCheck(token, force))
   }
 
+  /** Ends a running check: its result, and its failure, would be about a connection that is being replaced. */
+  private cancelCheck() {
+    this.checkToken++
+    this.checkRunning = false
+    if (this.rt.status.checking) this.update((x) => ({ ...x, checking: false }))
+  }
+
   private async runCheck(token: number, force: boolean) {
     const alive = () => token === this.checkToken && isActive(this.rt.status.phase)
     this.checkRunning = true
@@ -911,6 +1104,8 @@ export class Tunnel {
     try {
       for (let attempt = 0; alive(); attempt++) {
         if (!this.rt.endpoint && this.rt.via !== 'helper') return
+        // Someone else's proxy settings: probe and IP lookup would show their path, or the real IP.
+        if (await this.checkProxyControl() || !alive()) return
         this.update((x) => ({ ...x, checking: true, rotationAttempt: attempt }))
         let gen = this.gateGen
         let latency: number
@@ -919,12 +1114,14 @@ export class Tunnel {
         } catch (e) {
           if (!alive()) return
           this.update((x) => ({ ...x, checking: false }))
-          await this.onProxyFailure(e)
+          // Under the lock: with the kill switch off this disconnects, never in the middle of a rebuild.
+          await this.locked(async () => { if (alive()) await this.onProxyFailure(e) })
           return
         }
         if (!alive()) return
         this.update((x) => (x.phase === 'PROXY_DOWN' ? { ...x, phase: 'CONNECTED', message: undefined, latencyMs: latency } : { ...x, latencyMs: latency }))
         const s = await loadSettings()
+        if (this.rt.builtWith) this.rt.builtWith.check = checkKey(s)
         if (!s.recheckOnConnect && !force) {
           // Checks are turned off: nothing to wait for.
           await this.allowTraffic(null, gen)
@@ -934,12 +1131,15 @@ export class Tunnel {
         let report: ReputationReport
         try {
           const ip = await this.exitIp()
-          if (!alive()) return
+          if (await this.checkProxyControl() || !alive()) return
+          this.rt.ipCheckedAt = Date.now()
           if (ip !== this.rt.cleanIp) { await this.blockTraffic(); gen = this.gateGen } // new IP, or it changed under us (provider ended the session)
           if (gen !== this.gateGen) return
           this.update((x) => ({ ...x, exitIp: ip }))
           report = await this.checkReputation(ip, force)
         } catch (e) {
+          if (!alive()) return
+          await this.blockTraffic()
           if (alive()) this.update((x) => ({ ...x, checking: false, message: `Couldn't check the IP (${(e as Error).message}) — traffic blocked, retrying` }))
           return
         }
@@ -947,7 +1147,8 @@ export class Tunnel {
         if (!alive() || gen !== this.gateGen) return
         this.update((x) => ({ ...x, report, checking: false }))
         if (report.verdict === 'UNKNOWN') {
-          this.update((x) => ({ ...x, message: 'No IP risk source answered (ipapi.is, proxycheck.io or one with your key) — traffic blocked, retrying' }))
+          // A re-check of an IP that passed before leaves the gate open.
+          this.update((x) => ({ ...x, message: `No IP risk source answered (ipapi.is, proxycheck.io or one with your key)${x.trafficBlocked ? ' — traffic blocked, retrying' : ''}` }))
           return
         }
         log.info(`exit IP ${report.ip}: ${report.verdict}${report.reasons.length ? ` (${report.reasons.map((r) => r.text).join('; ')})` : ''}`)
@@ -976,7 +1177,7 @@ export class Tunnel {
             await new Promise((r) => setTimeout(r, ROTATION_PAUSE_MS))
             if (!alive()) return
           }
-          if (type === 'RESIDENTIAL') await this.switchSession((x) => withSession(x, newSessionId()))
+          if (type === 'RESIDENTIAL') await this.switchSession((x) => withSession(x, newSessionId()), alive)
           else await this.changeMobileIp(cur!)
           continue
         }
@@ -992,7 +1193,7 @@ export class Tunnel {
           }))
           return
         }
-        await this.switchSession((x) => ({ ...x, proxyId: next.id }))
+        await this.switchSession((x) => ({ ...x, proxyId: next.id }), alive)
       }
     } finally {
       if (token === this.checkToken) {
@@ -1002,12 +1203,33 @@ export class Tunnel {
     }
   }
 
+  /**
+   * The exit IP can change behind a sticky session (its peer left, its lifetime ended) while everything works: look
+   * quietly, and check the new IP when two lookups agree. Failed lookups mean nothing here.
+   */
+  private async watchIp() {
+    if (this.watchingIp) return
+    this.watchingIp = true
+    this.rt.ipCheckedAt = Date.now()
+    this.persist()
+    try {
+      const gen = this.gateGen, clean = this.rt.cleanIp
+      const current = () => gen === this.gateGen && !this.checkRunning && this.rt.status.phase === 'CONNECTED' && !this.rt.status.trafficBlocked
+      const ip = await this.exitIp()
+      if (ip === clean || !current() || (await this.exitIp()) !== ip || !current()) return
+      log.info('the exit IP changed, checking the new one')
+      this.launchCheck(false)
+    } catch { /* the health probe tells whether the proxy works */ } finally {
+      this.watchingIp = false
+    }
+  }
+
   // ---------- health ----------
 
   private resetHealth() {
     this.fails = 0; this.deadExitProbes = 0; this.lastProbe = Date.now(); this.lastPing = 0; this.failedRepairs = 0
-    this.seenOk = 0; this.seenFail = 0; this.failingSince = 0; this.failsInStreak = 0
-    this.lastCounters = null; this.directFailures = []; this.directOk = 0
+    this.seen = { conns: 0, connFails: 0 }; this.streak.reset()
+    this.lastCounters = null; this.directRequests.clear()
   }
 
   private startHealth() {
@@ -1045,12 +1267,10 @@ export class Tunnel {
       this.proxyTakenOver = true
       const s = await loadSettings()
       log.warn('another extension took over the proxy settings')
+      this.cancelCheck()
       // Kill switch: block tabs (the gate still works), since they'd go wherever the other extension sends them.
-      if (s.killSwitch) await this.blockTraffic()
-      this.update((x) => ({
-        ...x, phase: 'PROXY_DOWN', checking: false,
-        message: `Another extension took over Chrome's proxy settings, so tabs don't go through ResProxy${s.killSwitch ? ' (traffic blocked)' : ''}. Turn that extension off.`,
-      }))
+      if (s.killSwitch || this.rt.restarting) await this.blockTraffic()
+      this.update((x) => x) // says so, see update()
     } else if (!other && this.proxyTakenOver) {
       this.proxyTakenOver = false
       log.info('proxy settings are ours again')
@@ -1074,30 +1294,30 @@ export class Tunnel {
       const down = this.rt.status.phase === 'PROXY_DOWN'
       let suspect: string | null = null
       const gateOpen = !this.rt.status.trafficBlocked
+      const gen = this.gateGen
 
       let st: HelperStatus | null = null
       if (this.rt.via === 'helper' && this.helper?.connected) st = await this.helper.status().catch((e) => { log.warn('helper status', e); return null })
 
-      // 1. Real traffic: only failures (across ≥2 hosts) and no successes for 20 s means tabs have no internet.
-      let newOk: number, newFail: number, failedHosts: number
+      // 1. Real traffic: only failures (across ≥2 hosts) and no answers for 20 s means tabs have no internet. Each
+      // outcome is counted once, whenever the tick runs; helper mode counts a flow as working only once it got a
+      // reply (`answered`), not when its dial succeeded.
+      let failedHosts: number | undefined
       if (st) {
-        newOk = st.conns - this.seenOk; newFail = st.connFails - this.seenFail
-        this.seenOk = st.conns; this.seenFail = st.connFails
+        const { ok, fail } = helperDelta(st, this.seen)
+        this.seen = { conns: st.conns, connFails: st.connFails, answered: st.answered, unanswered: st.unanswered }
+        if (ok > 0) this.failedRepairs = 0
+        this.streak.addCounts(now, ok, fail)
         failedHosts = st.failedHosts
         this.trackSpeed(st, s.provider)
       } else {
-        newOk = this.directOk; this.directOk = 0
-        const recent = this.directFailures.filter((f) => f.at > now - TICK_MS - 1000)
-        newFail = recent.length
-        failedHosts = new Set(this.directFailures.filter((f) => f.at > (this.failingSince || now) - 1000).map((f) => f.host)).size
+        const events = this.directRequests.drain()
+        if (events.some((e) => e.ok)) this.failedRepairs = 0
+        this.streak.add(events)
         if (this.unsavedUsage.rx > 256 * 1024) void this.flushUsage()
       }
-      if (newOk > 0) { this.failingSince = 0; this.failsInStreak = 0; this.failedRepairs = 0 }
-      else if (newFail > 0) { if (!this.failingSince) this.failingSince = now; this.failsInStreak += newFail }
-      if (!gateOpen) { this.failingSince = 0; this.failsInStreak = 0 }
-      if (this.failingSince && now - this.failingSince > 20_000 && this.failsInStreak >= 3 && failedHosts >= 2) {
-        suspect = "tabs' connections were failing"
-      }
+      if (!gateOpen) this.streak.reset()
+      if (this.streak.failing(now, failedHosts)) suspect = "tabs' connections were failing"
 
       // 2. VPN: WireGuard re-handshakes every 2 minutes; an old handshake means the VPN path is dead.
       if (st && this.rt.status.chainName) {
@@ -1116,24 +1336,34 @@ export class Tunnel {
         this.launchCheck(false)
       }
 
+      if (gateOpen && this.rt.status.phase === 'CONNECTED' && !this.checkRunning && s.recheckOnConnect
+        && (proxyTypeOf(s) !== 'RESIDENTIAL' || s.connection.sticky) && now - this.rt.ipCheckedAt >= IP_WATCH_MS) void this.watchIp()
+
       const backoff = Math.min(5000 * (this.fails + 1), interval)
       if (!this.rt.via) {
         // Upstream never came up (no network / VPN down at connect): keep retrying.
         if (down && now - this.lastProbe >= backoff) { this.lastProbe = now; this.fails++; await this.repair('retrying', true) }
         return
       }
-      if (!suspect && now - this.lastProbe < (down ? backoff : interval)) return
+      // One failed probe while up: confirm within seconds, not a whole interval later (the gate and the two-failure
+      // threshold for anything disruptive stay as they are).
+      const wait = down ? backoff : this.fails > 0 ? Math.min(CONFIRM_MS, interval) : interval
+      if (!suspect && now - this.lastProbe < wait) return
       this.lastProbe = now
       try {
         const ms = await this.probe()
+        if (gen !== this.gateGen) return // rebuilt or blocked meanwhile: this probe says nothing about what runs now
         this.fails = 0; this.deadExitProbes = 0
+        if (this.rt.status.message === CONFIRM_MESSAGE) this.update((x) => ({ ...x, message: undefined }))
         if (this.rt.status.phase === 'PROXY_DOWN') {
           this.update((x) => ({ ...x, phase: 'CONNECTED', message: 'Proxy reachable again' }))
-          if ((!this.rt.status.exitIp || this.rt.status.trafficBlocked) && !this.checkRunning) this.launchCheck(false)
+          // The IP may be another one after an outage.
+          this.launchCheck(false)
         }
         this.update((x) => ({ ...x, latencyMs: ms }))
-        if (suspect) { this.failingSince = 0; this.failsInStreak = 0; await this.repair(suspect) }
+        if (suspect) { this.streak.reset(); await this.repair(suspect) }
       } catch (e) {
+        if (gen !== this.gateGen) return
         this.fails++
         const dead = e instanceof ExitNodeError || (e instanceof HelperError && e.code === 'refused')
         this.deadExitProbes = dead ? this.deadExitProbes + 1 : 0
@@ -1148,8 +1378,13 @@ export class Tunnel {
           return
         }
         const auth = e instanceof ProxyAuthError || (e instanceof HelperError && e.code === 'auth')
+        if (this.fails === 1 && !auth && !down && !suspect) {
+          log.info('health probe failed once, confirming:', (e as Error).message)
+          this.update((x) => ({ ...x, message: CONFIRM_MESSAGE }))
+        }
         if (this.fails >= 2 || auth || down || suspect) {
-          if (!(await this.onProxyFailure(e))) return
+          const up = await this.locked(async () => gen === this.gateGen && isActive(this.rt.status.phase) && (await this.onProxyFailure(e)))
+          if (!up) return
           if (!auth && (this.fails % 3 === 0 || suspect)) await this.repair(suspect ?? 'proxy unreachable', this.fails % 3 === 0)
         }
       }
@@ -1178,11 +1413,12 @@ export class Tunnel {
   }
 
   /**
-   * Rebuilds the VPN and upstream while the PAC stays set. Rate-limited unless [force]; after three repairs that
-   * didn't help, reconnects from scratch.
+   * Rebuilds the VPN and upstream with the gate closed: the check that follows opens it for the exit IP it finds.
+   * Rate-limited unless [force]; after three repairs that didn't help, reconnects from scratch. [needed] is asked again
+   * under the lock (something else may have rebuilt meanwhile).
    */
-  private async repair(reason: string, force = false) {
-    if (!isActive(this.rt.status.phase)) return
+  private async repair(reason: string, force = false, needed = () => true) {
+    if (!isActive(this.rt.status.phase) || !needed()) return
     const now = Date.now()
     if (!force && now - this.lastRepairAt < 60_000) return
     this.lastRepairAt = now
@@ -1191,14 +1427,17 @@ export class Tunnel {
     if (!retry && this.failedRepairs >= 3) {
       this.failedRepairs = 0
       await this.connect()
-      this.update((x) => ({ ...x, repairs: x.repairs + 1, message: `Reconnected (${reason})` }))
+      this.update((x) => ({ ...x, repairs: x.repairs + 1, message: x.phase === 'CONNECTED' ? `Reconnected (${reason})` : x.message }))
       return
     }
     if (!retry) this.failedRepairs++
+    let done = false
     await this.locked(async () => {
-      if (!isActive(this.rt.status.phase)) return
-      const s = await loadSettings()
-      this.chainBroken = false
+      if (!isActive(this.rt.status.phase) || !needed()) return
+      done = true
+      this.cancelCheck()
+      await this.blockTraffic()
+      let s = await loadSettings()
       try {
         let secrets = await loadSecrets()
         if (s.chainEnabled && parseVpnExit(s.vpnExit)?.kind === 'mullvad' && reason.startsWith('VPN')) {
@@ -1207,23 +1446,25 @@ export class Tunnel {
           await this.verifyMullvadDevice()
           secrets = await loadSecrets()
         }
-        const prev = this.rt.proxyHost
-        await this.stopUpstream()
-        await this.startUpstream(s, secrets, prev)
+        s = await this.withSessionId(s)
+        await this.rebuild(s, secrets)
+        this.fails = 0
         this.update((x) => retry ? { ...x, phase: 'CONNECTED', message: undefined }
           : { ...x, phase: 'CONNECTED', repairs: x.repairs + 1, message: `Connection repaired (${reason})` })
       } catch (e) {
         await this.onProxyFailure(e)
       }
     })
-    this.launchCheck(false)
+    if (done) this.launchCheck(false)
   }
 }
 
 class ConfigError extends Error {}
 
-/** APIs whose answers outgrow the helper's fetch (native messaging caps a message at 1 MiB). */
+/** APIs whose answers are larger than the helper's default limit (native messaging caps a message at 1 MiB). */
 const BIG_ANSWERS = ['https://api.mullvad.net/app/v1/relays']
+/** The most the helper's fetch returns. */
+const BIG_MAX = 900 * 1024
 
 /** What Chrome can't build at all: a chain other than [VPN?, PROXY], no account / proxy for the selection. */
 function checkConfig(s: AppSettings, secrets: Secrets) {
@@ -1236,7 +1477,20 @@ function checkConfig(s: AppSettings, secrets: Secrets) {
   }
 }
 
+/** An endpoint nothing can be built from: missing or malformed host, port or login. */
+function checkEndpoint(ep: Endpoint, s: AppSettings, fixed: boolean) {
+  if (!ep.host.trim()) throw new ConfigError('Proxy host is empty')
+  // The host goes into the PAC script: a stray `;` or space would add directives (e.g. a DIRECT fallback).
+  if (!isHostName(ep.host.toLowerCase().replace(/\.$/, ''))) throw new ConfigError(`The proxy host “${ep.host}” isn't a valid host name or IP address (Settings → Providers)`)
+  if (!Number.isInteger(ep.port) || ep.port < 0 || ep.port > 65535) throw new ConfigError('The proxy port is invalid (Settings → Providers)')
+  if (!ep.port) throw new ConfigError('The proxy has no port (Settings → Providers)')
+  if (!ep.username.trim() && s.provider !== 'GENERIC' && !fixed) throw new ConfigError('Username is empty')
+}
+
 // ---------- helpers ----------
+
+const takenOverMessage = (blocked: boolean) =>
+  `Another extension took over Chrome's proxy settings, so tabs don't go through ResProxy${blocked ? ' (traffic blocked)' : ''}. Turn that extension off.`
 
 function word(v: Verdict) { return v.toLowerCase() }
 
@@ -1261,7 +1515,6 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   })
 }
 
-
 function gateScope(s: AppSettings) {
   return { bypassLan: s.bypassLan, splitMode: s.connection.siteSplitMode, sites: s.connection.sites }
 }
@@ -1275,21 +1528,30 @@ function pacDirective(ep: Endpoint, host: string) {
   return `${ep.protocol === 'SOCKS5' ? 'SOCKS5' : 'PROXY'} ${h}:${ep.port}`
 }
 
-/** What the running connection was built from; a change while connected rebuilds the affected part. */
-function keys(s: AppSettings, secrets: Secrets, prefs: LocalPrefs): Keys {
+const NOTHING_BUILT: Keys = { routing: '', chain: '', upstream: '', check: '' }
+
+const routingKey = (s: AppSettings) => JSON.stringify([s.bypassLan, s.connection.siteSplitMode, [...s.connection.sites].sort()])
+
+/** What decides whether an exit IP passes, and what happens when it doesn't. */
+const checkKey = (s: AppSettings) => JSON.stringify([s.rotateThreshold, s.recheckOnConnect, s.autoRotate, [...s.keepIp].sort()])
+
+/** The path to the proxy: VPN, helper or not. A change needs a full rebuild, never just new proxy credentials. */
+function chainKey(s: AppSettings, secrets: Secrets, prefs: LocalPrefs): string {
+  const e = s.chainEnabled ? parseVpnExit(s.vpnExit) : null
+  const vpn = !e ? '' : e.kind === 'wg' ? String(hash(secrets.vpnProfiles.find((p) => p.id === e.id)?.config ?? ''))
+    : `${e.code}/${secrets.mullvad?.number ?? ''}`
+  return JSON.stringify([s.chainEnabled, s.chainEnabled ? s.vpnExit : '', vpn, prefs.useHelper, chromeChainProblem(s)])
+}
+
+/** The proxy itself: account, product, place (residential) or the selected ISP / mobile proxy. */
+function upstreamKey(s: AppSettings, secrets: Secrets): string {
   const c = s.connection
   const acc = secrets.accounts[s.provider]
   // The selected ISP / mobile proxy's connection fields only: an expiry or name update doesn't rebuild.
   const st = selectedProxy(s, acc)
   const fixed = st ? [st.id, st.host, st.httpPort, st.socksPort, st.username, st.password] : null
-  const e = s.chainEnabled ? parseVpnExit(s.vpnExit) : null
-  const vpn = !e ? '' : e.kind === 'wg' ? String(hash(secrets.vpnProfiles.find((p) => p.id === e.id)?.config ?? ''))
-    : `${e.code}/${secrets.mullvad?.number ?? ''}`
-  return {
-    routing: JSON.stringify([s.bypassLan, c.siteSplitMode, [...c.sites].sort()]),
-    upstream: JSON.stringify([s.provider, c.protocol, c.sticky, c.lifetimeMinutes, c.gateways, acc?.username, acc?.password, s.chainEnabled, s.vpnExit, vpn, proxyTypeOf(s), fixed, prefs.useHelper, chromeChainProblem(s)]),
-    webRtc: prefs.webRtcProtection,
-  }
+  const type = proxyTypeOf(s)
+  return JSON.stringify([s.provider, c.protocol, c.sticky, c.lifetimeMinutes, c.gateways, acc?.username, acc?.password, type, fixed, type === 'RESIDENTIAL' ? sessionKey(s) : ''])
 }
 
 function hash(t: string) {
@@ -1298,15 +1560,21 @@ function hash(t: string) {
   return h
 }
 
-async function fetchTimeout(url: string, ms: number, init: RequestInit = {}): Promise<Response> {
+/** One request with everything [read] takes from it within [ms]: a body that never ends must not hang a check or the lock. */
+async function fetchWithin<T>(url: string, ms: number, init: RequestInit, read: (r: Response) => Promise<T>): Promise<T> {
   const ctl = new AbortController()
-  const t = setTimeout(() => ctl.abort(), ms)
   try {
-    return await fetch(url, { ...init, cache: 'no-store', credentials: 'omit', signal: ctl.signal })
+    return await withTimeout(fetch(url, { ...init, cache: 'no-store', credentials: 'omit', signal: ctl.signal }).then(read), ms)
   } finally {
-    clearTimeout(t)
+    ctl.abort() // on a timeout, and for a body nobody read
   }
 }
+
+const fetchText = (url: string, ms: number, init: RequestInit = {}) =>
+  fetchWithin(url, ms, init, async (r) => ({ ok: r.ok, status: r.status, body: await r.text() }))
+
+/** Response refuses a body, even an empty one, for these. */
+const textResponse = (status: number, body: string) => new Response([204, 205, 304].includes(status) ? null : body, { status })
 
 /**
  * Chrome caches proxy credentials per proxy host and keeps sending them, so a new session's credentials would

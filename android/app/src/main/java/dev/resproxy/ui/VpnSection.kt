@@ -43,7 +43,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,7 +74,7 @@ import kotlinx.coroutines.withContext
 fun VpnSettings(s: AppSettings) {
     val ctx = LocalContext.current
     val c = ctx.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val profiles by c.vpn.profiles.collectAsState(initial = emptyList())
     val mullvad by c.vpn.mullvad.collectAsState(initial = null)
     var error by remember { mutableStateOf<String?>(null) }
@@ -87,7 +86,7 @@ fun VpnSettings(s: AppSettings) {
     var mullvadNotice by remember { mutableStateOf<String?>(null) }
     // Opening the page checks that this install's device still exists on the account.
     LaunchedEffect(mullvad?.device?.id) {
-        if (mullvad?.device != null && c.verifyMullvadDevice() == false) {
+        if (mullvad?.device != null && orNull("Mullvad device") { c.verifyMullvadDevice() } == false) {
             mullvadNotice = "This device was removed from your Mullvad account (on mullvad.net or by another install). Log in to register a new one."
         }
     }
@@ -148,7 +147,7 @@ fun VpnSettings(s: AppSettings) {
                                 c.setMullvadNumber(number)
                                 c.mullvadLogin()
                                 c.mullvad.refreshRelays(force = true)
-                            }.onFailure { e -> error = e.message; c.vpn.saveMullvad(null) }
+                            }.onFailure { e -> error = e.message; orNull("Mullvad account") { c.vpn.saveMullvad(null) } }
                             busy = false
                         }
                     },
@@ -304,7 +303,7 @@ fun VpnSettings(s: AppSettings) {
 @Composable
 private fun MullvadDevices(number: String, thisDeviceId: String?, startOpen: Boolean = false) {
     val c = LocalContext.current.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     var open by remember { mutableStateOf(startOpen) }
     var devices by remember { mutableStateOf<List<dev.resproxy.net.MullvadDeviceInfo>?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
@@ -358,7 +357,7 @@ private fun MullvadDevices(number: String, thisDeviceId: String?, startOpen: Boo
 @Composable
 private fun LatencySection(s: AppSettings, profiles: List<VpnProfile>, hasMullvad: Boolean) {
     val c = LocalContext.current.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val probe by c.latency.state.collectAsState()
     val relays by c.mullvad.relays.collectAsState()
     var showAll by remember { mutableStateOf(false) }

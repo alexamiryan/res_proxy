@@ -32,7 +32,7 @@ function Popup() {
   const newIp = newIpState(state)
   const cur = selectedProxy(s, state.accounts[s.provider])
 
-  const act = (type: 'connect' | 'disconnect' | 'rotate' | 'recheck') => {
+  const act = (type: 'connect' | 'disconnect' | 'rotate' | 'recheck' | 'restart') => {
     setErr('')
     send({ type }).catch((e: Error) => setErr(e.message))
   }
@@ -57,7 +57,7 @@ function Popup() {
         </section>
       ) : (
         <>
-          <Power st={st} onToggle={() => act(isActive(st.phase) ? 'disconnect' : 'connect')} />
+          <Power st={st} onToggle={() => act(isActive(st.phase) ? 'disconnect' : 'connect')} onRestart={() => act('restart')} />
           {(st.message || err) && <p class={`status-msg${st.phase === 'ERROR' || err || st.phase === 'PROXY_DOWN' ? ' bad' : ''}`}>{err || st.message}</p>}
           {isActive(st.phase) && st.incognitoDirect && (
             <p class="status-msg bad">Incognito windows don't go through ResProxy (they use your real IP).{' '}
@@ -117,17 +117,19 @@ function ChainPicker({ s }: { s: AppSettings }) {
   )
 }
 
-function Power({ st, onToggle }: { st: TunnelStatus; onToggle: () => void }) {
+function Power({ st, onToggle, onRestart }: { st: TunnelStatus; onToggle: () => void; onRestart: () => void }) {
   const on = isActive(st.phase)
   const title = st.phase === 'CONNECTED' ? (st.trafficBlocked ? (st.checking ? 'Checking the IP…' : 'Traffic blocked') : 'Connected')
     : st.phase === 'CONNECTING' ? 'Connecting…'
       : st.phase === 'ROTATING' ? 'Getting a new IP…'
-        : st.phase === 'PROXY_DOWN' ? 'Proxy unreachable — traffic blocked'
+        : st.phase === 'PROXY_DOWN' ? `Proxy unreachable${st.trafficBlocked ? ' — traffic blocked' : ''}`
           : st.phase === 'ERROR' ? 'Not connected' : 'Disconnected'
   const tone = st.phase === 'CONNECTED' && !st.trafficBlocked ? 'ok' : on ? (st.phase === 'PROXY_DOWN' || (st.trafficBlocked && !st.checking && st.phase === 'CONNECTED') ? 'bad' : 'busy') : 'off'
   return (
     <section class={`power tone-${tone}`}>
       <button class="power-btn" aria-pressed={on} aria-label={on ? 'Disconnect' : 'Connect'} onClick={onToggle}>⏻</button>
+      {/* Rebuilds the whole connection; traffic stays blocked until the new IP passes its check. */}
+      {on && <button class="restart-btn" title="Restart" aria-label="Restart" onClick={onRestart}>↻</button>}
       <div>
         <div class="power-title">{title}</div>
         {on && st.profileName && <div class="power-sub">{st.profileName}{st.via === 'helper' ? ' · via helper' : ''}</div>}

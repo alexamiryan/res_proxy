@@ -39,7 +39,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,7 +67,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun ChainStrip(s: AppSettings, onSwitch: (Chain) -> Unit) {
     val c = LocalContext.current.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<Chain?>(null) }
     var deleting by remember { mutableStateOf<Chain?>(null) }
@@ -176,7 +175,7 @@ fun RouteCard(
     onPickProxy: () -> Unit,
 ) {
     val c = LocalContext.current.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val chain = s.chain
     var adding by remember { mutableStateOf(false) }
     var pickingExit by remember { mutableStateOf(false) }

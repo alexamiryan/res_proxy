@@ -2,6 +2,7 @@ package dev.resproxy.reputation
 
 import dev.resproxy.data.ApiKeys
 import dev.resproxy.data.SettingsRepository
+import dev.resproxy.data.Verdict
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -102,7 +103,13 @@ class ReputationRepository(private val settings: SettingsRepository) {
 
     suspend fun check(ip: String, force: Boolean = false, fallbackProxyPort: Int? = null): ReputationReport {
         if (!force) cached(ip)?.let { return it }
-        val keys = settings.currentKeys()
+        // Unreadable keys (Keystore) cost the sources that need one, not the whole check: it would block all traffic.
+        val keys = try {
+            settings.currentKeys()
+        } catch (e: dev.resproxy.data.SecretsUnreadableException) {
+            dev.resproxy.data.DiagLog.log("reputation: ${e.message}")
+            ApiKeys()
+        }
         val results = coroutineScope {
             sources(ip, keys, fallbackProxyPort?.let(::proxiedClient)).map { (id, call) ->
                 async(Dispatchers.IO) {
@@ -111,7 +118,12 @@ class ReputationRepository(private val settings: SettingsRepository) {
                 }
             }.awaitAll()
         }
-        return ReputationAggregator.aggregate(ip, results).also { cache[ip] = it }
+        return ReputationAggregator.aggregate(ip, results).also(::remember)
+    }
+
+    /** Not when no source decided: kept, one bad round of the sources blocked traffic for an hour while "retrying". */
+    internal fun remember(r: ReputationReport) {
+        if (r.verdict != Verdict.UNKNOWN) cache[r.ip] = r
     }
 
     private fun sources(ip: String, k: ApiKeys, fallback: OkHttpClient?): List<Pair<SourceId, () -> SourceResult>> = buildList {

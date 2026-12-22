@@ -73,6 +73,31 @@ function FindProxyForURL(url, host) {
 }
 `
 
+const LOCAL_SUFFIXES = ['.local', '.lan', '.home', '.home.arpa', '.internal', '.localdomain']
+
+/** Whether the PAC sends [hostname] past the proxy: the script's rules in TypeScript (the worker may not eval it). */
+export function goesDirect(hostname: string, o: Omit<PacOptions, 'proxy'>): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '')
+  const under = (list: string[]) => list.some((d) => host === d || host.endsWith(`.${d}`))
+  if (under(o.checkHosts ?? [])) return false
+  const loopback = host === 'localhost' || /^127\./.test(host) || host === '::1' || host === '[::1]'
+  if (isLanHost(host) && (o.bypassLan || loopback)) return true
+  const sites = o.sites.map(normalizeSite).filter(Boolean)
+  if (sites.length === 0 || o.splitMode === 'ALL') return false
+  return o.splitMode === 'ONLY_SELECTED' ? !under(sites) : under(sites)
+}
+
+function isLanHost(host: string): boolean {
+  if (host === 'localhost' || host.endsWith('.localhost') || host === 'fritz.box') return true
+  const m = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host)
+  if (m) {
+    const a = +m[1], b = +m[2]
+    return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)
+  }
+  if (host.includes(':')) return /^(::1$|f[cd]|fe[89ab])/.test(host.replace(/^\[|\]$/g, ''))
+  return !host.includes('.') || LOCAL_SUFFIXES.some((x) => host.endsWith(x))
+}
+
 /** Evaluates a PAC script outside Chrome (tests and the settings preview). */
 export function evalPac(script: string, url: string): string {
   const host = new URL(url).hostname

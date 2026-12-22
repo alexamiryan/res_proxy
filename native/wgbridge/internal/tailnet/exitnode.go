@@ -264,7 +264,29 @@ func (n *Node) DialExit(ctx context.Context, node, network, addr string) (net.Co
 		// Without the exit route tsnet would use an OS socket: refuse instead.
 		return nil, errors.New("the exit node isn't connected")
 	}
-	return d.NetstackDialTCP(ctx, ap)
+	c, err := d.NetstackDialTCP(ctx, ap)
+	n.exitDialDone(ctx, ap.Addr(), err)
+	return c, err
+}
+
+// exitDialDone counts a dial through the exit node, like dialDone one to a device: a node that hangs behind an exit-node chain
+// must show up in the dial watchdog too.
+func (n *Node) exitDialDone(ctx context.Context, target netip.Addr, err error) {
+	switch {
+	case err != nil && ctx.Err() == context.Canceled:
+		// The app gave up first: says nothing about the node.
+	case err != nil && refusedByPeer(err):
+		err = nil
+		fallthrough
+	default:
+		if err != nil {
+			// The apps log this text: not the site someone visits.
+			err = errors.New("through the exit node: " + strings.ReplaceAll(err.Error(), target.String(), "‹site›"))
+		}
+		n.dialMu.Lock()
+		n.exDials.done(target, err)
+		n.dialMu.Unlock()
+	}
 }
 
 // limitNetstack caps the per-connection TCP buffers of tsnet's netstack (exit-node traffic all rides it). False if

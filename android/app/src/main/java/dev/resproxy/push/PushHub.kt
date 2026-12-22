@@ -65,7 +65,7 @@ class PushHub(private val context: Context, private val scope: CoroutineScope, p
     /** The pairing QR code's contents while the window is open (shared/FORMAT.md → QR pairing). */
     val qr: StateFlow<PushQr?> = _qr.asStateFlow()
 
-    private val receiver = PushReceiver(scope, ::deviceName, { qrWindow }, { _lanCode.value = it }, { from, via, peer, p -> received(from, via, null, p, peer) }) {
+    private val receiver = PushReceiver(scope, ::deviceName, { qrWindow }, { _lanCode.value = it }, { from, via, peer, p -> received(from, via, null, p, peer) }, ::windowOpen) {
         scope.launch {
             close()
             _notice.value = "Turned off: several devices started a push and stopped before sending. " +
@@ -123,9 +123,23 @@ class PushHub(private val context: Context, private val scope: CoroutineScope, p
         updateQr()
         timer?.cancel()
         timer = scope.launch {
-            delay((_until.value - System.currentTimeMillis()).coerceAtLeast(0))
+            // In short steps: a delay stands still while the phone sleeps, and the window must not outlive it (F7).
+            // The steps' sum bounds it too, should the clock be set back.
+            var left = _until.value - System.currentTimeMillis()
+            while (left > 0 && System.currentTimeMillis() < _until.value) {
+                val step = minOf(left, 15_000L)
+                delay(step)
+                left -= step
+            }
             close()
         }
+    }
+
+    /** Whether the window is open by the clock; closes one that has run out. */
+    private fun windowOpen(): Boolean {
+        if (System.currentTimeMillis() < _until.value) return true
+        if (_until.value != 0L) scope.launch { if (System.currentTimeMillis() >= _until.value) close() } // not one reopened since
+        return false
     }
 
     /** Rebuilds the QR code (addresses change with the network, Bluetooth with its switch). */
@@ -137,7 +151,7 @@ class PushHub(private val context: Context, private val scope: CoroutineScope, p
 
     /** Bluetooth permission granted or Bluetooth turned on while the window is open: try advertising again. */
     fun retryBluetooth() {
-        if (_until.value == 0L) return
+        if (!windowOpen()) return
         ble.start()
         updateQr()
     }

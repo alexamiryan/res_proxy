@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.Card
@@ -65,7 +66,6 @@ import dev.resproxy.data.HopKind
 import dev.resproxy.data.chain
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.text.style.TextAlign
 import dev.resproxy.data.Location
 import dev.resproxy.data.Provider
@@ -86,8 +86,9 @@ import dev.resproxy.vpn.TunnelStatus
 fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSettings: () -> Unit, onTailnetSettings: () -> Unit) {
     val ctx = LocalContext.current
     val c = ctx.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val status by TunnelState.status.collectAsState()
+    val tailnetUi by c.tailnet.ui.collectAsState()
     val settings by c.settings.settings.collectAsState(initial = null)
     val loadedAccounts by c.accounts.accounts.collectAsState(initial = null)
     val accounts = loadedAccounts.orEmpty()
@@ -149,9 +150,20 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Spacer(Modifier.height(16.dp))
-            PowerButton(status, onClick = ::toggle)
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                PowerButton(status, onClick = ::toggle)
+                // Restart: rebuilds the whole tunnel; traffic stays blocked until the new exit IP passed.
+                if (status.isActive) {
+                    IconButton(
+                        onClick = { TunnelController.restart(ctx) },
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(end = 8.dp),
+                    ) {
+                        Icon(Icons.Default.RestartAlt, "Restart tunnel", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
             Spacer(Modifier.height(16.dp))
-            Text(phaseLabel(status), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text(phaseLabel(status, tailnetUi), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             status.message?.let {
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = if (status.phase == Phase.CONNECTED || status.phase == Phase.PAUSED) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                     textAlign = TextAlign.Center, modifier = Modifier.padding(top = 4.dp))
@@ -361,6 +373,13 @@ private fun LocationCard(
     }
 }
 
+/** Light Direct: what the tailnet is doing, since it is all that goes through the VPN (S11). */
+internal fun directLabel(t: dev.resproxy.vpn.TailnetUi): String = when {
+    !t.enabled -> "Direct"
+    t.running && t.status?.running == true -> "Direct · tailnet on"
+    else -> "Direct · tailnet connecting…"
+}
+
 @Composable
 private fun PowerButton(status: TunnelStatus, onClick: () -> Unit) {
     val target = when (status.phase) {
@@ -411,13 +430,13 @@ private fun PauseControls(status: TunnelStatus) {
     }
 }
 
-private fun phaseLabel(s: TunnelStatus) = when (s.phase) {
+internal fun phaseLabel(s: TunnelStatus, tailnet: dev.resproxy.vpn.TailnetUi) = when (s.phase) {
     // The power button is the proxy's; the tailnet has its own card.
     Phase.DISCONNECTED, Phase.TAILNET_ONLY -> "Not connected"
     Phase.CONNECTING -> "Connecting…"
-    Phase.CONNECTED -> if (s.light) "Direct · tailnet on" else if (!s.trafficBlocked) "Connected" else if (s.checking) "Checking IP · traffic blocked" else "Traffic blocked"
+    Phase.CONNECTED -> if (s.light) directLabel(tailnet) else if (!s.trafficBlocked) "Connected" else if (s.checking) "Checking IP · traffic blocked" else "Traffic blocked"
     Phase.ROTATING -> "Getting a new IP…"
-    Phase.PROXY_DOWN -> "Proxy down · traffic blocked"
+    Phase.PROXY_DOWN -> if (s.direct) "Proxy down · apps go direct" else "Proxy down · traffic blocked"
     Phase.ERROR -> "Connection failed"
     Phase.PAUSED -> "Paused" + (s.pausedUntil?.let { " until " + java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(it)) } ?: "")
 }

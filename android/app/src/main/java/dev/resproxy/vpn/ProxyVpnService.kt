@@ -17,6 +17,7 @@ import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -45,6 +46,7 @@ import dev.resproxy.net.LocalLogin
 import dev.resproxy.net.LocalSocksServer
 import dev.resproxy.net.ProxyAuthException
 import dev.resproxy.net.ProxyProbe
+import dev.resproxy.net.EngineStall
 import dev.resproxy.net.RelayHealth
 import dev.resproxy.net.SystemDns
 import dev.resproxy.net.Tailnet
@@ -105,21 +107,31 @@ class ProxyVpnService : VpnService() {
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + crashHandler)
     private val lock = Mutex()
 
-    private var tun: ParcelFileDescriptor? = null
-    private var upstream: Upstream? = null
+    @Volatile private var tun: ParcelFileDescriptor? = null
+    /** The chain's front as the relays use it: a new object per build, null while there is none (or it is being rebuilt). */
+    @Volatile private var upstream: Upstream? = null
     /** Local proxy for the app's own checks: never gated. */
-    private var httpProxy: LocalHttpProxy? = null
+    @Volatile private var httpProxy: LocalHttpProxy? = null
     /** Proxy-only mode: the system HTTP proxy apps use (gated). */
     private var systemProxy: LocalHttpProxy? = null
     private var socksBridge: LocalSocksServer? = null
-    private var hevRunning = false
-    private var profile: Profile? = null
+    @Volatile private var hevRunning = false
+    /** Bumped by every [teardown]: a health loop or repair of an earlier connection mustn't report on this one (S1). */
+    @Volatile private var connGen = 0
+    @Volatile private var profile: Profile? = null
     /** Set when the upstream proxy is reached through a WireGuard VPN. */
-    private var chainConfig: WireGuardConfig? = null
-    private var workers: List<Job> = emptyList()
-    private var checkJob: Job? = null
+    @Volatile private var chainConfig: WireGuardConfig? = null
+    @Volatile private var workers: List<Job> = emptyList()
+    @Volatile private var checkJob: Job? = null
+    /** The quiet look at the exit IP while everything works ([startIpLook]), and when it was last looked at. */
+    private var ipLook: Job? = null
+    @Volatile private var lastIpLookAt = 0L
 
     @Volatile private var killSwitch = true
+    /** Set by Home's restart: until a new exit IP passed its check, failures block traffic as with the kill switch on. */
+    @Volatile private var restartHold = false
+    /** Kill switch on, or a user restart still in progress (never unblocks traffic, whatever the setting). */
+    private fun blocking() = killSwitch || restartHold
     /** The user turned the tunnel on and hasn't turned it off (`wasConnected`): keep it running. */
     @Volatile private var wantConnected = false
     /** The tailnet runs (the active chain has it on, or a site rule's chain): `tailnet.enabled`. */
@@ -148,7 +160,7 @@ class ProxyVpnService : VpnService() {
     /** Set by [kick]: the health loop probes right away. */
     @Volatile private var kicked = false
     private var unlockReceiver: BroadcastReceiver? = null
-    private var lastStartAt = 0L
+    private var lastStartAt = NEVER
     @Volatile private var bypassLan = true
     /** The selected proxy type is in keepIp (read by the notification). */
     @Volatile private var ipLocked = false
@@ -167,14 +179,19 @@ class ProxyVpnService : VpnService() {
     private val rules by lazy { RuleRunner(container, scope) }
     /** EWMA of proxy handshake round trips (ms). */
     @Volatile private var proxyRtt: Double? = null
+    /** Elapsed time of the last build with a VPN hop (also tells one build from the next). */
     private var chainStartedAt = 0L
-    private var lastRepairAt = 0L
+    private var lastRepairAt = NEVER
+    private val lostVpn = LostVpn()
     private var failedRepairs = 0
     private var netCallback: ConnectivityManager.NetworkCallback? = null
 
-    /** What the running tunnel was built from; a change while connected rebuilds the affected part. */
-    private data class Keys(val tun: String, val upstream: String, val check: String = "")
-    private var builtWith: Keys? = null
+    @Volatile private var builtWith: TunnelKeys? = null
+    /** Bumped to end a wait for an exit node that holds [lock], when something else needs it (Disconnect, a reconnect). */
+    @Volatile private var waitSeq = 0
+    private fun interruptWaits() { waitSeq++ }
+    /** The connect going on isn't meant to capture traffic (light Direct, a pause, off): its failure blocks nothing. */
+    @Volatile private var directAttempt = false
 
     private val configFile by lazy { File(filesDir, "hev.yml") }
 
@@ -194,7 +211,19 @@ class ProxyVpnService : VpnService() {
                 if (container.settings.current().wasConnected && (paused || light)) connect("tailnet turned ${if (it) "on" else "off"}")
             }
         }
-        scope.launch { watchSettings() }
+        scope.launch {
+            // Accounts or VPN secrets that can't be read right now throw: watch again, or later changes would never apply.
+            while (true) {
+                try {
+                    watchSettings()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log("settings watcher", e)
+                }
+                delay(WATCH_RETRY_MS)
+            }
+        }
         scope.launch { watchApiKeys() }
         scope.launch { supervise() }
         // The tailnet node lives as long as the service (while the tailnet is on), independent of reconnects and modes.
@@ -238,12 +267,18 @@ class ProxyVpnService : VpnService() {
         fun idle() { if (!wanted()) stopService() }
         when (intent?.action) {
             // ResProxy goes off: everything, the tailnet included.
-            ACTION_DISCONNECT -> scope.launch {
-                Pause.clear(this@ProxyVpnService)
+            ACTION_DISCONNECT -> {
+                // Set here, not in the job: a Connect right after this one clears it again, whichever job runs first.
+                userStopped = true
                 wantConnected = false
-                container.settings.update { it.copy(wasConnected = false) }
-                log("disconnected by the user")
-                stopEverything()
+                scope.launch {
+                    Pause.clear(this@ProxyVpnService)
+                    // Off even if that can't be saved (disk full).
+                    runCatching { container.settings.update { if (userStopped) it.copy(wasConnected = false) else it } }
+                        .onFailure { log("couldn't save that ResProxy is off", it) }
+                    log("disconnected by the user")
+                    stopEverything()
+                }
             }
             // The UI asks twice before sending this when the IP is kept (keepIp); the notification then opens the app.
             ACTION_TAILNET_OFF -> scope.launch { container.settings.update { it.copy(tailnet = it.tailnet.copy(enabled = false)) } }
@@ -254,6 +289,14 @@ class ProxyVpnService : VpnService() {
             ACTION_APPLY_LOCATION -> if (!active || light) idle() else scope.launch {
                 switchSession(container.settings.current().sessionId.ifEmpty { Presets.newSessionId() })
                 launchCheck(force = false)
+            }
+            // Home's restart button: everything is rebuilt (TUN, tunnel engine, relay, chain, checks) the way a
+            // reconnect does it: the old TUN stays until the new one is up and the gate stays closed until the new
+            // exit IP passed, so nothing goes out unchecked or direct, even with the kill switch off (`restartHold`).
+            ACTION_RESTART -> if (!active || paused) idle() else scope.launch {
+                log("restart: user")
+                restartHold = true
+                connect("restarted by the user")
             }
             ACTION_RECHECK -> if (!active) idle() else if (light) launchLightCheck(force = true) else launchCheck(force = true)
             // Only a running proxy pauses; Connect, Resume (notification) and Disconnect end it.
@@ -290,7 +333,7 @@ class ProxyVpnService : VpnService() {
         if (connectProxy) Pause.clear(this)
         // Always-on, the update receiver and the watchdog can all start us at once: connect once. Turning the proxy on
         // while only the tailnet runs is never a duplicate.
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (now - lastStartAt < 5_000 && !(connectProxy && (!wantConnected || paused))) return log("duplicate start ignored")
         lastStartAt = now
         scope.launch {
@@ -313,9 +356,12 @@ class ProxyVpnService : VpnService() {
         scope.launch {
             val consent = VpnService.prepare(this@ProxyVpnService) == null
             log("VPN revoked by Android (permission ${if (consent) "still granted, reconnecting" else "gone, stopping"})")
+            interruptWaits()
             lock.withLock { teardown() }
             if (consent) {
-                if (wantConnected) TunnelState.update { it.copy(phase = Phase.PROXY_DOWN, message = "Android stopped the VPN — reconnecting") }
+                if (wantConnected) TunnelState.update {
+                    it.copy(phase = Phase.PROXY_DOWN, direct = true, trafficBlocked = false, message = "Android stopped the VPN — reconnecting")
+                }
                 kick("revoked")
             } else {
                 userStopped = true
@@ -345,13 +391,21 @@ class ProxyVpnService : VpnService() {
     /** The service should run: the proxy is on, or the tailnet is (then as the tailnet-only VPN). */
     private fun wanted() = wantConnected
 
-    /** Neither proxy nor tailnet is wanted any more: stop for good. */
+    /**
+     * Neither proxy nor tailnet is wanted any more: stop for good. Not when Connect came in meanwhile ([start] clears
+     * [userStopped]): stopping then would take the new tunnel down with the old one.
+     */
     private suspend fun stopEverything() {
-        userStopped = true
+        if (!userStopped) return
+        restartHold = false
         DeadManAlarm.disarm(this)
-        lock.withLock { teardown() }
-        container.tailnet.useExit("")
-        stopService()
+        interruptWaits()
+        lock.withLock {
+            if (!userStopped) return
+            teardown()
+            container.tailnet.useExit("")
+        }
+        if (userStopped) stopService()
     }
 
     /** Retry now: reset the reconnect backoff and make the health loop probe on its next tick. */
@@ -376,7 +430,7 @@ class ProxyVpnService : VpnService() {
                 if (TunnelState.status.value.phase == Phase.CONNECTED) reconnectFailures = 0
                 continue
             }
-            val now = System.currentTimeMillis()
+            val now = SystemClock.elapsedRealtime()
             if (!KeepAlive.shouldReconnect(wanted() && !userStopped, plumbingUp, lock.isLocked, now, nextAttemptAt)) continue
             reconnectFailures++
             nextAttemptAt = now + KeepAlive.backoffMs(reconnectFailures)
@@ -386,8 +440,8 @@ class ProxyVpnService : VpnService() {
 
     // region lifecycle
 
-    private suspend fun keys(): Keys {
-        val s = container.settings.current()
+    private suspend fun keys(s0: AppSettings? = null): TunnelKeys {
+        val s = s0 ?: container.settings.current()
         val cs = s.connection
         val acc = container.accounts.get(s.provider)
         val vpn = if (!s.chainEnabled) "" else when (val e = VpnExit.parse(s.vpnExit)) {
@@ -395,12 +449,11 @@ class ProxyVpnService : VpnService() {
             is VpnExit.Mullvad -> e.code + "/" + (container.vpn.mullvad()?.number ?: "")
             null -> ""
         }
-        return Keys(
-            tun = listOf(cs.tunnelMode, cs.splitMode, cs.apps.sorted(), s.bypassLan, lockdown()).toString(),
+        return TunnelKeys(
+            tun = tunKey(s, lockdown()),
+            chain = chainKey(s, vpn),
             upstream = listOf(
-                s.provider, cs.protocol, cs.sticky, cs.lifetimeMinutes, cs.gateways, acc?.username, acc?.password,
-                s.chainEnabled, s.vpnExit, vpn, s.proxyType,
-                s.chain.id, s.chain.hops.map { it.kind + it.exitNode }, s.dnsAddresses(s.chain),
+                s.provider, cs.protocol, cs.sticky, cs.lifetimeMinutes, cs.gateways, acc?.username, acc?.password, s.proxyType,
                 // The residential place: a pushed or edited chain can change only that (the pickers apply it through
                 // switchSession, which stores the new keys, so one change is one update).
                 if (s.chain.hop(HopKind.PROXY) != null && s.proxyType == ProxyType.RESIDENTIAL) s.sessionKey else "",
@@ -438,26 +491,40 @@ class ProxyVpnService : VpnService() {
                         log("routing settings changed, reconnecting")
                         connect("routing settings changed")
                     }
-                    now.upstream != built.upstream -> {
+                    now.chain != built.chain || now.upstream != built.upstream -> {
                         log("connection settings changed, rebuilding upstream")
-                        lock.withLock {
-                            if (profile == null) return@withLock
-                            builtWith = now
-                            blockTraffic()
-                            TunnelState.update { it.copy(phase = Phase.CONNECTING, exitIp = null, report = null, message = "Applying new settings…") }
-                            if (reloadChain() && rebuild()) TunnelState.update { it.copy(phase = Phase.CONNECTED, message = null) }
-                        }
-                        launchCheck(force = false)
+                        interruptWaits() // a repair waiting for the old chain's exit node
+                        if (lock.withLock { applyChain() }) launchCheck(force = false)
                     }
                     now.check != built.check -> {
                         // Block / Warn only changed: the current IP's verdict decides again.
-                        builtWith = now
-                        warnOnly = s.chain.warnOnly
+                        lock.withLock {
+                            builtWith = builtWith?.copy(check = now.check)
+                            warnOnly = s.chain.warnOnly
+                        }
                         log("IP check settings changed, re-checking")
                         launchCheck(force = false)
                     }
                 }
             }
+    }
+
+    /**
+     * Under [lock]: builds the chain and upstream the settings have now, with the place's remembered session. The keys are
+     * read first, so a change made while this runs still differs from them and is applied next. The TUN stays as it is,
+     * and so does its key. False: nothing to do (a switch that was under way built it already).
+     */
+    private suspend fun applyChain(): Boolean {
+        val built = builtWith ?: return false
+        if (profile == null) return false
+        val now = keys()
+        if (now.chain == built.chain && now.upstream == built.upstream) return false
+        builtWith = now.copy(tun = built.tun)
+        lostVpn.reset()
+        blockTraffic()
+        TunnelState.update { it.copy(phase = Phase.CONNECTING, exitIp = null, report = null, message = "Applying new settings…") }
+        if (reloadChain() && rebuild()) TunnelState.update { it.copy(phase = Phase.CONNECTED, message = null) }
+        return true
     }
 
     /** New or removed API keys change which sources a report has: re-check the current IP right away. */
@@ -479,6 +546,7 @@ class ProxyVpnService : VpnService() {
      * would abort this connect half way. Use [reconnectAsync] there.
      */
     private suspend fun connect(reason: String) {
+        interruptWaits() // whatever is being built now is replaced anyway
         lock.withLock {
             log("connect ($reason)")
             // Keep the old TUN until the new one is established, so a reconnect never leaks traffic.
@@ -494,20 +562,41 @@ class ProxyVpnService : VpnService() {
                 stopKeepingTun()
                 fail(describe(e))
             } finally {
+                // Light Direct, a pause or the tailnet-only VPN block nothing and never open a gate: a restart's hold
+                // ends here, or it would outlive it and override a kill switch that is off.
+                if (light || paused || tailnetOnly) restartHold = false
                 // The old TUN is closed only once a new one replaced it. Without a new one, the kill switch keeps the
                 // old one: nothing reads it any more, so traffic stays blocked instead of going direct.
                 when {
                     tun != null && tun !== oldTun -> runCatching { oldTun?.close() }
                     // Paused without the tailnet: no VPN at all, traffic goes direct on purpose.
-                    tun == null && killSwitch && !paused -> tun = oldTun
+                    tun == null && blocking() && !paused -> tun = oldTun
                     tun == null -> runCatching { oldTun?.close() }
                 }
+                holdTraffic()
             }
         }
     }
 
+    /**
+     * After a connect that failed: with the kill switch a TUN has to be there, also when there was no old one to keep (a new
+     * process with no usable account). Without it apps went direct under a status that said "blocked". Nothing reads this
+     * one, the next connect replaces it. Under [lock].
+     */
+    private suspend fun holdTraffic() {
+        if (TunnelState.status.value.phase != Phase.PROXY_DOWN || workers.isNotEmpty()) return
+        if (needsHold(tunHeld = tun != null, blocking = blocking(), direct = directAttempt, alive = scope.isActive)) {
+            tun = runCatching {
+                val s = container.settings.current()
+                buildTun(Profile.chainOnly(s.chain, s), s.bypassLan, hold = true)
+            }.onFailure { log("couldn't block traffic", it) }.getOrNull()
+            log(if (tun != null) "traffic blocked until a connect works" else "couldn't block traffic: no VPN interface")
+        }
+        TunnelState.update { it.copy(direct = tun == null, trafficBlocked = tun != null) }
+    }
+
     /** Failure while (re)connecting: stop everything; with the kill switch keep the TUN up so traffic stays blocked. */
-    private fun stopKeepingTun() = if (killSwitch) teardownKeepingTun() else teardown()
+    private fun stopKeepingTun() = if (blocking()) teardownKeepingTun() else teardown()
 
     /** Runs [connect] in its own job, so callers inside workers aren't cancelled by its teardown. */
     private fun reconnectAsync(reason: String) {
@@ -518,17 +607,22 @@ class ProxyVpnService : VpnService() {
     private suspend fun connectLocked() {
         run {
             teardown()
+            directAttempt = false
             var s = container.settings.current()
             tailnetOn = s.tailnet.enabled
+            // The settings collector may not have run yet in a new process: these decide what a failure below does.
+            killSwitch = s.killSwitch
             if (!s.wasConnected) {
                 log("ResProxy is off: stopping")
+                directAttempt = true
                 container.tailnet.useExit("")
                 userStopped = true
                 return stopService()
             }
-            Pause.until(this)?.let { until -> return enterPause(until, s.tailnet.enabled) }
+            if (!userStopped) wantConnected = true
+            Pause.until(this)?.let { until -> directAttempt = true; return enterPause(until, s.tailnet.enabled) }
             if (s.directLight) {
-                if (!lockdown()) return connectLight(s)
+                if (!lockdown()) { directAttempt = true; return connectLight(s) }
                 log("Direct with the tailnet: \"Block connections without VPN\" is on, so all traffic goes through the VPN")
             }
             if (s.connection.sticky && s.proxyType == ProxyType.RESIDENTIAL && s.chain.hop(HopKind.PROXY) != null) {
@@ -536,6 +630,8 @@ class ProxyVpnService : VpnService() {
                 container.settings.update { it.withSession(it.sessionId.ifEmpty { Presets.newSessionId() }) }
                 s = container.settings.current()
             }
+            // Before the profile: a change made from here on differs from these keys, so watchSettings applies it.
+            val built = keys(s)
             val p = container.connectionProfile()
             val justTurnedOn = proxyJustTurnedOn
             proxyJustTurnedOn = false
@@ -550,7 +646,7 @@ class ProxyVpnService : VpnService() {
                 return fail("Add your ${s.provider.label} account first")
             }
             profile = p
-            builtWith = keys()
+            builtWith = built
             rules.prime(s)
             TunnelState.update {
                 TunnelStatus(phase = Phase.CONNECTING, profileId = p.id, profileName = displayName(p, s.location.label), sessionId = p.sessionId)
@@ -568,13 +664,14 @@ class ProxyVpnService : VpnService() {
                     tun = buildTun(p, s.bypassLan) ?: return fail("VPN permission not granted")
                     runCatching { first?.close() }
                 }
-                builtWith = keys()
+                builtWith = built.copy(tun = tunKey(s, lockdown()))
             } else {
                 // Proxy only: the system proxy (no upstream yet: it refuses) and the TUN before any upstream I/O, as in
                 // full mode. Built after the upstream, a failed first connect left apps direct with no TUN at all (A3).
-                systemProxy = LocalHttpProxy(null, gate, container.tailnet::route, tailnetUp, tailnetDown, rules::route).also { it.start() }
+                systemProxy = LocalHttpProxy(null, gate, container.tailnet::route, tailnetUp, tailnetDown, rules::route, health = relayHealth).also { it.start() }
                 tun = buildTun(p, false) ?: return fail("VPN permission not granted")
             }
+            lastIpLookAt = SystemClock.elapsedRealtime()
             workers = listOf(scope.launch { statsLoop(if (p.proxy) p.id else "") }, scope.launch { healthLoop() })
             registerNetworkCallback()
             if (!reloadChain()) return
@@ -585,6 +682,8 @@ class ProxyVpnService : VpnService() {
             } catch (e: IllegalArgumentException) {
                 stopKeepingTun()
                 return fail(e.message ?: "Invalid connection settings")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log("tunnel start failed", e)
                 if (!onProxyFailure(e)) return
@@ -797,10 +896,13 @@ class ProxyVpnService : VpnService() {
      * Returns false if the tunnel was torn down.
      */
     private suspend fun reloadChain(): Boolean {
+        val seq = waitSeq
+        // Gone from here on: a probe or check that runs meanwhile fails because of the rebuild, not because of the proxy.
+        upstream = null
         ChainEngine.stop()
         chainConfig = null
         // The new chain decides (a chain without a VPN hop never set it back, J3).
-        chainBroken = false
+        chainError = null
         val s = container.settings.current()
         val c = s.chain
         chainDns = s.dnsAddresses(c)
@@ -819,9 +921,8 @@ class ProxyVpnService : VpnService() {
                 else -> container.tailnet.useExit(exit.exitNode)
             }
             // Never without the exit node: that would send the traffic out of this phone's own connection.
-            if (err != null || !container.tailnet.waitExit(exit.exitNode)) {
-                chainBroken = true
-                return onProxyFailure(IOException("Exit node $name: " + (err ?: "not reachable")))
+            if (err != null || !waitExit(exit.exitNode, seq)) {
+                return IOException("Exit node $name: " + (err ?: "not reachable")).let { chainError = it; onProxyFailure(it) }
             }
             log("exit node: $name")
         }
@@ -830,23 +931,37 @@ class ProxyVpnService : VpnService() {
             return true
         }
         return try {
-            val (name, cfg) = container.resolveVpn(s)!!
+            val (name, cfg) = container.resolveVpn(s) ?: throw IOException("pick the chain's VPN again")
             chainConfig = cfg
-            chainBroken = false
             log("VPN: $name" + (container.vpn.mullvad()?.device?.takeIf { VpnExit.parse(s.vpnExit) is VpnExit.Mullvad }?.let { ", device ${it.name}" } ?: ""))
             TunnelState.update { it.copy(chainName = name, vpnPingMs = null) }
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             log("VPN chain", e)
             // Never fall back to an unchained connection: that would show the real IP to the proxy.
             TunnelState.update { it.copy(chainName = null) }
-            chainBroken = true
-            onProxyFailure(IOException("VPN: ${e.message}"))
+            IOException("VPN: ${e.message ?: e.javaClass.simpleName}").let { chainError = it; onProxyFailure(it) }
         }
     }
 
-    /** The VPN couldn't be set up; the upstream must not start without it. */
-    private var chainBroken = false
+    /**
+     * Waits for exit node [id] to carry traffic, up to [EXIT_WAIT_MS]. This holds [lock], so it gives up at once when a
+     * Disconnect, a reconnect or another chain needs it ([interruptWaits]; [seq] from when the build began).
+     */
+    private suspend fun waitExit(id: String, seq: Int): Boolean {
+        val until = SystemClock.elapsedRealtime() + EXIT_WAIT_MS
+        while (SystemClock.elapsedRealtime() < until) {
+            if (seq != waitSeq || userStopped) return false
+            if (container.tailnet.waitExit(id, 1_000)) return true
+            delay(100)
+        }
+        return false
+    }
+
+    /** Why the VPN or exit node couldn't be set up; the upstream must not start without it ([startChain] says this). */
+    private var chainError: IOException? = null
     /** The proxy is paused ([Pause]); the tailnet-only VPN or nothing runs meanwhile. */
     @Volatile private var paused = false
     /** The active chain's exit node ("" = none), DNS for the engine, and whether a bad IP only warns. */
@@ -866,7 +981,14 @@ class ProxyVpnService : VpnService() {
         }
         waitingForUser = false
         val st = p.static ?: run { switchSession(Presets.newSessionId()); return true }
-        if (st.type == ProxyType.MOBILE && st.rotateUrl.isNotBlank()) return rotateMobile(st)
+        if (st.type == ProxyType.MOBILE && st.rotateUrl.isNotBlank()) {
+            if (upstream == null) {
+                // Nothing is built: a new modem IP wouldn't help, and the wait for it would hide the retries.
+                TunnelState.update { it.copy(message = "Not connected yet, so the IP can't be changed now — still retrying") }
+                return false
+            }
+            return rotateMobile(st)
+        }
         if (nextStatic(st, emptySet())) return true
         TunnelState.update {
             it.copy(message = if (st.type == ProxyType.MOBILE) "This mobile proxy has no change-IP link (Settings → Providers)"
@@ -875,56 +997,93 @@ class ProxyVpnService : VpnService() {
         return false
     }
 
-    /** Switches to the next proxy of the same type not in [skip]; false when there is none. */
-    private suspend fun nextStatic(cur: StaticProxy, skip: Set<String>): Boolean {
+    /** Switches to the next proxy of the same type not in [skip]; false when there is none (or [gen] is stale). */
+    private suspend fun nextStatic(cur: StaticProxy, skip: Set<String>, gen: Long? = null): Boolean {
         val s = container.settings.current()
         val list = container.accounts.get(s.provider)?.proxies(cur.type).orEmpty()
         val i = list.indexOfFirst { it.id == cur.id }
         val next = (1 until list.size).map { list[(i + it).mod(list.size)] }
             .firstOrNull { it.id != cur.id && it.id !in skip } ?: return false
         log("switching to ${cur.type} proxy ${next.label}")
-        container.settings.update { it.copy(proxyId = next.id) }
-        switchSession("")
-        return true
+        return switchSession("", gen, proxyId = next.id)
     }
 
     /** Asks the modem for a new IP through the proxy's change-IP link; traffic stays blocked until it's checked. */
     private suspend fun rotateMobile(st: StaticProxy): Boolean {
         blockTraffic()
+        val before = TunnelState.status.value.phase
         TunnelState.update { it.copy(phase = Phase.ROTATING, exitIp = null, report = null, message = "Asking the modem for a new IP…") }
-        // The IPRoyal API token goes only with a proxy of the IPRoyal account (and only to IPRoyal's API, see rotate()).
-        val provider = container.settings.current().provider
-        val token = if (provider == Provider.IPROYAL) container.accounts.get(provider)?.apiToken2.orEmpty() else ""
-        val result = runCatching { withContext(Dispatchers.IO) { Providers.rotate(st.rotateUrl, token) } }
-        result.onSuccess { log("mobile IP change requested: ${it.ifEmpty { "ok" }}") }
-        result.onFailure { log("mobile IP change failed: ${it.message}") }
-        // The modem reconnects to the carrier: give it time before checking the new IP.
-        delay(MOBILE_ROTATE_WAIT_MS)
-        TunnelState.update {
-            it.copy(
-                phase = if (it.phase == Phase.ROTATING) Phase.CONNECTED else it.phase,
-                message = result.exceptionOrNull()?.let { e -> "Couldn't change the mobile IP: ${e.message}" },
-            )
+        var error: String? = null
+        try {
+            // The IPRoyal API token goes only with a proxy of the IPRoyal account (and only to IPRoyal's API, see rotate()).
+            val provider = container.settings.current().provider
+            val token = if (provider == Provider.IPROYAL) container.accounts.get(provider)?.apiToken2.orEmpty() else ""
+            val result = runCatching { withContext(Dispatchers.IO) { Providers.rotate(st.rotateUrl, token) } }
+            result.onSuccess { log("mobile IP change requested: ${it.ifEmpty { "ok" }}") }
+            result.onFailure { log("mobile IP change failed: ${it.message}") }
+            error = result.exceptionOrNull()?.let { e -> "Couldn't change the mobile IP: ${e.message}" }
+            // The modem reconnects to the carrier: give it time before checking the new IP.
+            delay(MOBILE_ROTATE_WAIT_MS)
+        } finally {
+            // Also when cancelled: a phase left on ROTATING is one no loop repairs or checks again.
+            TunnelState.update { if (it.phase == Phase.ROTATING) it.copy(phase = afterRotating(before), message = error) else it }
         }
         return true
     }
 
-    /** New sticky session (and/or new location / selected proxy from settings) while keeping the TUN up. */
-    private suspend fun switchSession(sessionId: String) {
+    /**
+     * New sticky session (and/or new location / selected proxy from settings) while keeping the TUN up. [gen]: the gate
+     * generation an automatic switch was decided at; false (nothing done) when traffic was blocked by someone else since,
+     * e.g. the user picked another IP: the decision was about an exit that is gone.
+     *
+     * Only the session, place or proxy may change here. When the chain changed too (another chain or VPN picked less than
+     * [watchSettings]' debounce ago), the whole chain is built instead: a session swap would run the new chain without its
+     * VPN or exit node.
+     */
+    private suspend fun switchSession(sessionId: String, gen: Long? = null, proxyId: String? = null): Boolean {
         lock.withLock {
-            if (profile == null) return
+            val built = builtWith
+            val old = profile
+            if (old == null || built == null) return false
+            if (gen != null && gen != gateGen) {
+                log("the exit changed meanwhile: not switching it again")
+                return false
+            }
+            val active = container.settings.current().activeChain
+            if (keys().chain != built.chain) {
+                log("the chain changed: building it instead of switching the session")
+                applyChain()
+                return true
+            }
             blockTraffic()
-            container.settings.update { if (it.proxyType == ProxyType.RESIDENTIAL) it.withSession(sessionId) else it }
-            val p = container.connectionProfile(sessionId) ?: return
+            container.settings.update { s ->
+                if (s.activeChain != active) return@update s
+                val v = if (proxyId != null) s.copy(proxyId = proxyId) else s
+                if (v.proxyType == ProxyType.RESIDENTIAL) v.withSession(sessionId) else v
+            }
+            // Only the upstream part is rebuilt; a chain, TUN or check change that isn't stays different and is applied.
+            val upstreamKey = keys().upstream
+            val p = container.connectionProfile(sessionId)?.onTunOf(old) ?: run { noAccount(); return true }
             profile = p
             val label = container.settings.current().location.label
             TunnelState.update {
                 it.copy(phase = Phase.ROTATING, sessionId = sessionId, exitIp = null, report = null, profileName = displayName(p, label))
             }
-            builtWith = keys()
+            builtWith = built.copy(upstream = upstreamKey)
             if (restartUpstream(p)) TunnelState.update { it.copy(phase = Phase.CONNECTED, message = null) }
+            return true
         }
     }
+
+    /** The account or proxy the chain needs is gone: nothing may go on through the old one; the health loop retries. */
+    private suspend fun noAccount() {
+        upstream = null
+        ChainEngine.stop()
+        onProxyFailure(IOException("Add your ${container.settings.current().provider.label} account first"))
+    }
+
+    /** The TUN stays as built, so what this profile says about it does too (a change to it reconnects). */
+    private fun Profile.onTunOf(old: Profile) = copy(tunnelMode = old.tunnelMode, splitMode = old.splitMode, apps = old.apps)
 
     /** Re-reads the profile (credentials, gateway, protocol) and restarts the upstream. */
     private suspend fun rebuild(restartEngine: Boolean = false): Boolean {
@@ -934,7 +1093,7 @@ class ProxyVpnService : VpnService() {
             // (every connection would get a new IP).
             container.settings.update { if (it.sessionId.isEmpty()) it.withSession(Presets.newSessionId()) else it }
         }
-        val p = container.connectionProfile() ?: return false
+        val p = container.connectionProfile()?.let { n -> profile?.let { n.onTunOf(it) } ?: n } ?: run { noAccount(); return false }
         if (p.sessionId.isNotEmpty()) TunnelState.update { it.copy(sessionId = p.sessionId) }
         val label = container.settings.current().location.label
         profile = p
@@ -947,7 +1106,7 @@ class ProxyVpnService : VpnService() {
      * tunnel engine keeps running unless [restartEngine]: restarting hev empties its fake-IP DNS table, and every
      * address apps still have cached (browsers keep them for a minute) then points nowhere or at a different site.
      */
-    private fun restartUpstream(p: Profile, restartEngine: Boolean = false): Boolean {
+    private suspend fun restartUpstream(p: Profile, restartEngine: Boolean = false): Boolean {
         if (restartEngine) stopHev()
         httpProxy?.stop(); httpProxy = null
         // Refuse new app connections until the new upstream is up (never via an old, possibly unchained one). Both
@@ -963,6 +1122,8 @@ class ProxyVpnService : VpnService() {
             if (p.tunnelMode == TunnelMode.FULL && !hevRunning) startHev()
             if (p.tunnelMode == TunnelMode.PROXY_ONLY && systemProxy == null) error("Proxy-only relay missing")
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             log("upstream restart failed", e)
             onProxyFailure(e)
@@ -976,14 +1137,21 @@ class ProxyVpnService : VpnService() {
      */
     private fun onProxyFailure(e: Throwable): Boolean {
         val msg = describe(e)
-        return if (killSwitch) {
-            TunnelState.update { it.copy(phase = Phase.PROXY_DOWN, checking = false, message = "$msg — traffic blocked") }
-            true
-        } else {
-            teardown()
-            fail("$msg — traffic goes direct (kill switch is off)")
-            false
+        val blocked = { TunnelState.update { it.copy(phase = Phase.PROXY_DOWN, checking = false, message = "$msg — traffic blocked") } }
+        if (blocking()) { blocked(); return true }
+        // In its own job, under the lock (callers may hold it) and only for the connection that failed: a late failure
+        // must not take down what a reconnect or a rebuild just built.
+        val g = connGen
+        val up = upstream
+        scope.launch {
+            lock.withLock {
+                if (g != connGen || profile == null || up !== upstream) return@withLock
+                if (blocking()) return@withLock blocked() // turned on meanwhile
+                teardown()
+                fail("$msg — traffic goes direct (kill switch is off)")
+            }
         }
+        return false
     }
 
     private fun describe(e: Throwable): String = when (e) {
@@ -994,7 +1162,9 @@ class ProxyVpnService : VpnService() {
 
     private fun teardown() {
         checkJob?.cancel(); checkJob = null
-        gate.close(); cleanIp = null; waitingForUser = false
+        ipLook?.cancel(); ipLook = null
+        synchronized(gate) { gateGen++; gate.close(); cleanIp = null }
+        waitingForUser = false
         workers.forEach { it.cancel() }; workers = emptyList()
         unregisterNetworkCallback()
         stopHev()
@@ -1006,12 +1176,13 @@ class ProxyVpnService : VpnService() {
         ChainEngine.stop()
         rules.stopNow()
         chainConfig = null
-        chainBroken = false
+        chainError = null
         exitNode = ""
         chainDns = emptyList()
         configFile.delete()
         profile = null
         builtWith = null
+        connGen++
         proxyRtt = null
         failedRepairs = 0
         hevBase = 0L to 0L; hevLast = 0L to 0L
@@ -1042,8 +1213,10 @@ class ProxyVpnService : VpnService() {
             // The tailnet-only VPN failed (the proxy is off, nothing is blocked).
             TunnelState.update { TunnelStatus(phase = Phase.TAILNET_ONLY, message = "Tailnet: $message — retrying", trafficBlocked = false) }
         } else if (retry) {
+            // Within a connect, holdTraffic() corrects this once it is known whether a TUN is held.
+            val direct = tun == null
             TunnelState.update {
-                TunnelStatus(phase = Phase.PROXY_DOWN, message = "$message — retrying", trafficBlocked = true, repairs = it.repairs)
+                TunnelStatus(phase = Phase.PROXY_DOWN, message = "$message — retrying", direct = direct, trafficBlocked = !direct, repairs = it.repairs)
             }
         } else {
             TunnelState.update { TunnelStatus(phase = Phase.ERROR, message = message) }
@@ -1064,7 +1237,7 @@ class ProxyVpnService : VpnService() {
 
     /** The VPN couldn't be set up: nothing may start without it (never an unchained connection). */
     private fun startChain() {
-        if (chainBroken) throw IOException("VPN is not available")
+        chainError?.let { throw it }
     }
 
     /**
@@ -1072,7 +1245,7 @@ class ProxyVpnService : VpnService() {
      * the first hop needs (the VPN's endpoint, or the proxy's without a VPN) are resolved here, with DoH fallback, on
      * every build (repairs re-resolve); behind the VPN its DNS resolves the proxy's.
      */
-    private fun startUpstream(p: Profile) {
+    private suspend fun startUpstream(p: Profile) {
         val direct = if (p.proxy) Presets.build(p) else null
         if (direct != null) {
             require(direct.host.isNotBlank()) { "Proxy host is empty" }
@@ -1087,8 +1260,11 @@ class ProxyVpnService : VpnService() {
             if (vpn != null) add(ChainEngine.Hop.Vpn(vpn.toWgQuick(if (exit.isEmpty()) resolve else { h -> h })))
             if (direct != null) add(ChainEngine.Hop.Proxy(if (vpn == null && exit.isEmpty()) direct.copy(host = resolve(direct.host)) else direct))
         }
+        // Whatever went wrong before: a chain never runs without one of its hops (no hops at all = direct).
+        val kinds = hops.map { when (it) { is ChainEngine.Hop.Exit -> HopKind.EXIT; is ChainEngine.Hop.Proxy -> HopKind.PROXY; else -> HopKind.VPN } }
+        if (!sameHops(container.settings.current().chain.hops.map { it.hopKind }, kinds)) throw IOException("The chain changed while it was built")
         ChainEngine.start(hops, chainDns)
-        if (vpn != null) chainStartedAt = System.currentTimeMillis()
+        if (vpn != null) chainStartedAt = SystemClock.elapsedRealtime()
         // UDP can't go through the engine: only straight to a SOCKS5 proxy that is the whole chain.
         val up = Upstream(ChainEngine.endpoint, udpEndpoint = if (vpn == null && exit.isEmpty()) direct else null)
         upstream = up
@@ -1105,7 +1281,7 @@ class ProxyVpnService : VpnService() {
         } else {
             val sp = systemProxy
             if (sp != null) sp.upstream = up
-            else systemProxy = LocalHttpProxy(up, gate, container.tailnet::route, tailnetUp, tailnetDown, rules::route).also { it.start() }
+            else systemProxy = LocalHttpProxy(up, gate, container.tailnet::route, tailnetUp, tailnetDown, rules::route, health = relayHealth).also { it.start() }
         }
         // Chains that share this chain's VPN tunnel lost it: the rules rebuild them (and apply any change).
         scope.launch { runCatching { rules.apply(activeRebuilt = true) }.onFailure { log("rules", it) } }
@@ -1119,6 +1295,16 @@ class ProxyVpnService : VpnService() {
         hevRunning = true
     }
 
+    /**
+     * Apps' traffic can flow (S1): full mode needs the TUN, the relay and a live tunnel engine reading it; proxy-only
+     * the system proxy. The upstream answering a probe says nothing about this: the probe doesn't go through hev.
+     */
+    private fun engineReady(): Boolean {
+        val p = profile ?: return false
+        if (p.tunnelMode != TunnelMode.FULL) return systemProxy != null
+        return tun != null && socksBridge != null && hevRunning && runCatching { TunnelNative.TProxyIsRunning() }.getOrDefault(false)
+    }
+
     private fun stopHev() {
         if (hevRunning) {
             runCatching { TunnelNative.TProxyStopService() }
@@ -1126,7 +1312,8 @@ class ProxyVpnService : VpnService() {
         }
     }
 
-    private fun buildTun(p: Profile, bypassLan: Boolean): ParcelFileDescriptor? {
+    /** [hold]: a TUN that only blocks (nothing reads it, no system proxy). */
+    private fun buildTun(p: Profile, bypassLan: Boolean, hold: Boolean = false): ParcelFileDescriptor? {
         val b = Builder()
             .setSession(p.name)
             .setMtu(HevConfig.MTU)
@@ -1144,9 +1331,10 @@ class ProxyVpnService : VpnService() {
         // tailnet. Without LAN bypass (or with lockdown) the whole space is routed already.
         val subnets = if (lan) container.tailnet.tunRoutes() else emptyList()
         Routes.subnets(subnets).forEach { b.addRoute(it.address, it.prefix) }
-        if (p.tunnelMode == TunnelMode.FULL) {
-            b.addDnsServer(HevConfig.MAPDNS)
-        } else if (Build.VERSION.SDK_INT >= 29) {
+        // Also in proxy-only mode, where nothing answers it: without a DNS server of its own, a VPN's apps look names up
+        // with the network's, which shows them to the ISP. Apps that use the proxy leave their lookups to it.
+        b.addDnsServer(HevConfig.MAPDNS)
+        if (p.tunnelMode != TunnelMode.FULL && !hold && Build.VERSION.SDK_INT >= 29) {
             // Proxy-only: proxy-aware apps use the local proxy; everything else hits an unread TUN (blocked).
             b.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", systemProxy!!.port))
         }
@@ -1162,26 +1350,35 @@ class ProxyVpnService : VpnService() {
      */
     @Volatile private var gateGen = 0L
 
-    /** Closes the gate and drops apps' open connections: the exit IP is new or not (yet) known to be clean. */
-    private fun blockTraffic() {
-        gateGen++
-        gate.close()
-        cleanIp = null
+    /**
+     * Closes the gate and drops apps' open connections: the exit IP is new or not (yet) known to be clean. Returns the new
+     * generation.
+     */
+    private fun blockTraffic(): Long {
+        val gen = synchronized(gate) {
+            gate.close()
+            cleanIp = null
+            ++gateGen
+        }
         waitingForUser = false
         socksBridge?.closeConnections()
         systemProxy?.closeConnections()
         TunnelState.update { it.copy(trafficBlocked = true, ipWarning = null) }
+        return gen
     }
 
     /** Opens the gate for [ip]; false (nothing done) when [gen] is from before the last [blockTraffic]. */
-    private fun allowTraffic(ip: String?, gen: Long = gateGen): Boolean {
-        if (gen != gateGen) {
+    private fun allowTraffic(ip: String?, gen: Long): Boolean {
+        val opened = synchronized(gate) {
+            if (gen == gateGen) { cleanIp = ip; gate.open() }
+            gen == gateGen
+        }
+        if (!opened) {
             log("check result for ${ip ?: "the old exit"} is stale (the exit changed meanwhile): traffic stays blocked")
             return false
         }
-        cleanIp = ip
         waitingForUser = false
-        gate.open()
+        restartHold = false
         TunnelState.update { it.copy(trafficBlocked = false) }
         return true
     }
@@ -1218,7 +1415,7 @@ class ProxyVpnService : VpnService() {
                 if (isNew && lostAny) {
                     log("network switched to $network")
                     pending?.cancel()
-                    pending = scope.launch { delay(2000); repair("network changed", force = true) }
+                    pending = scope.launch { delay(2000); repair("network changed", force = true); rules.lookSoon() }
                 }
             }
 
@@ -1233,6 +1430,18 @@ class ProxyVpnService : VpnService() {
             .onFailure { log("network callback", it) }
     }
 
+    /** A network with working internet under the VPN: without one, no server is to blame. */
+    private fun online(): Boolean = runCatching {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        @Suppress("DEPRECATION")
+        cm.allNetworks.any { n ->
+            cm.getNetworkCapabilities(n)?.let { c ->
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) && c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            } == true
+        }
+    }.getOrDefault(false)
+
     private fun unregisterNetworkCallback() {
         netCallback?.let { cb -> runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(cb) } }
         netCallback = null
@@ -1244,11 +1453,16 @@ class ProxyVpnService : VpnService() {
      */
     private suspend fun repair(reason: String, force: Boolean = false) {
         if (!TunnelState.status.value.isActive || light) return
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (!force && now - lastRepairAt < 60_000) return
         lastRepairAt = now
+        val g = connGen
         log("repairing connection: $reason")
-        val retry = reason == "retrying"
+        val retry = reason == RETRYING
+        // The server for a location is fixed per install: a dead one would be tried forever.
+        if (reason == VPN_LOST && online() && lostVpn.tryAnother() && container.nextVpnServer()) {
+            log("VPN: still no handshake after ${LostVpn.REPAIRS} repairs, trying another server of the location")
+        }
         if (!retry && failedRepairs >= 3) {
             // Repairs didn't help: rebuild from scratch. In its own job: this may run inside the health loop, which
             // connect's teardown cancels (that used to abort the reconnect and leave the tunnel down for good).
@@ -1260,18 +1474,23 @@ class ProxyVpnService : VpnService() {
         if (!retry) failedRepairs++
         val mullvad = VpnExit.parse(container.settings.current().vpnExit) is VpnExit.Mullvad
         lock.withLock {
-            if (profile == null) return
-            if (chainConfig != null && mullvad && reason.startsWith("VPN")) {
+            // Reconnected while waiting for the lock, or (retrying) built by someone else: nothing left to repair.
+            if (profile == null || g != connGen || (retry && upstream != null)) return
+            if (chainConfig != null && mullvad && reason.startsWith("VPN") && online()) {
                 // The device may have been removed on the Mullvad website: then this install is signed out (no silent
                 // re-registration, which would take a slot) and the chain reports it.
-                container.verifyMullvadDevice()
+                runCatching { container.verifyMullvadDevice() }.onFailure {
+                    if (it is CancellationException) throw it
+                    log("couldn't check the Mullvad device: ${it.message}")
+                }
             }
-            chainBroken = false
             // The rebuilt chain's exit isn't checked yet (another VPN server, a new proxy connection): the gate closes
             // until the check that follows passes (A7; it opens at once for a chain without a proxy).
             blockTraffic()
+            // The TUN isn't rebuilt here: its key stays, so a change to it still reconnects.
+            val tunKey = builtWith?.tun
+            builtWith = keys().let { it.copy(tun = tunKey ?: it.tun) }
             if (!reloadChain()) return
-            builtWith = keys()
             val wasDown = TunnelState.status.value.phase == Phase.PROXY_DOWN
             if (rebuild(restartEngine = reason.startsWith(ENGINE_REASON))) {
                 TunnelState.update {
@@ -1292,8 +1511,10 @@ class ProxyVpnService : VpnService() {
 
     private suspend fun statsLoop(statsKey: String) {
         var lastDown = 0L; var lastUp = 0L
-        var savedDown = 0L; var savedUp = 0L
+        // Counted and not saved yet.
+        var newDown = 0L; var newUp = 0L
         var tick = 0
+        var failing = false
         val nm = getSystemService(NotificationManager::class.java)
         try {
             while (scope.isActive) {
@@ -1301,20 +1522,31 @@ class ProxyVpnService : VpnService() {
                 val (down, up) = counters()
                 val dDown = (down - lastDown).coerceAtLeast(0); val dUp = (up - lastUp).coerceAtLeast(0)
                 lastDown = down; lastUp = up
+                newDown += dDown; newUp += dUp
                 TunnelState.update {
                     it.copy(downBps = dDown, upBps = dUp, sessionDown = it.sessionDown + dDown, sessionUp = it.sessionUp + dUp)
                 }
                 tick++
                 if (tick % 2 == 0) nm.notify(NOTIFICATION_ID, buildNotification())
-                if (tick % 10 == 0) {
-                    val s = TunnelState.status.value
-                    if (statsKey.isNotEmpty()) container.stats.add(statsKey, s.sessionDown - savedDown, s.sessionUp - savedUp)
-                    savedDown = s.sessionDown; savedUp = s.sessionUp
+                if (tick % 10 == 0 && statsKey.isNotEmpty()) {
+                    // A write can fail (disk full): counted again with the next one, never a reason to drop the VPN.
+                    try {
+                        container.stats.add(statsKey, newDown, newUp)
+                        newDown = 0; newUp = 0
+                        failing = false
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (!failing) log("couldn't save the data usage", e)
+                        failing = true
+                    }
                 }
             }
         } finally {
-            val s = TunnelState.status.value
-            container.appScope.launch { if (statsKey.isNotEmpty()) container.stats.add(statsKey, s.sessionDown - savedDown, s.sessionUp - savedUp) }
+            val (d, u) = newDown to newUp
+            if (statsKey.isNotEmpty()) container.appScope.launch {
+                runCatching { container.stats.add(statsKey, d, u) }.onFailure { log("couldn't save the data usage", it) }
+            }
         }
     }
 
@@ -1353,21 +1585,24 @@ class ProxyVpnService : VpnService() {
      * When the proxy answers our probe but app traffic or the VPN is broken, rebuilds the plumbing.
      */
     private suspend fun healthLoop() {
+        val myGen = connGen
         var fails = 0
         var deadExitProbes = 0
-        var lastProbe = System.currentTimeMillis()
+        // Elapsed time: setting the phone's clock mustn't stop the probes.
+        var lastProbe = SystemClock.elapsedRealtime()
         var lastPing = 0L
-        var seenOk = relayHealth.ok.get()
-        var seenFail = relayHealth.failed.get()
-        var failingSince = 0L
-        var failsInStreak = 0L
-        var quietSince = 0L
-        var appUpAtQuiet = 0L
-        var acceptedAtQuiet = -1L
+        // S3: the relay's outcomes are read by sequence: a streak counts every failure since the last success (or the
+        // gate's last closing), also those that happened before the poll that noticed them.
+        var streakFrom = relayHealth.seq
+        var okSeen = relayHealth.ok.get()
+        val stall = EngineStall()
+        // S1: a tunnel engine that didn't start is started again on its own short backoff, not the probe interval.
+        var engineFails = 0
+        var engineRetryAt = 0L
         var engineDeadLogged = false
         var staleSeen = relayHealth.staleFakeIps.get()
-        var staleLoggedAt = 0L
-        var summaryAt = System.currentTimeMillis()
+        var staleLoggedAt = NEVER
+        var summaryAt = SystemClock.elapsedRealtime()
         var lastHandshakeAt = 0L
         var hsChainStart = 0L
         val recentHandshakes = ArrayDeque<Long>()
@@ -1375,49 +1610,62 @@ class ProxyVpnService : VpnService() {
         var handshakes = 0
         while (scope.isActive) {
             delay(TICK_MS)
-            if (kicked) { kicked = false; lastProbe = 0; fails = minOf(fails, 1) }
-            val now = System.currentTimeMillis()
+            if (kicked) { kicked = false; lastProbe = NEVER; fails = minOf(fails, 1) }
+            val now = SystemClock.elapsedRealtime()
             val interval = container.settings.current().healthIntervalSec.coerceIn(10, 600) * 1000L
             val down = TunnelState.status.value.phase == Phase.PROXY_DOWN
             var suspect: String? = null
 
-            // 1. Real traffic: only failures and no successes for 20 s means apps have no internet.
-            val ok = relayHealth.ok.get(); val failed = relayHealth.failed.get()
-            val newOk = ok - seenOk; val newFail = failed - seenFail
-            seenOk = ok; seenFail = failed
-            if (newOk > 0) {
-                failingSince = 0; failsInStreak = 0; failedRepairs = 0
-            } else if (newFail > 0) {
-                if (failingSince == 0L) failingSince = now
-                failsInStreak += newFail
-            }
-            if (!gate.isOpen) { failingSince = 0; failsInStreak = 0 }
-            if (failingSince != 0L && now - failingSince > 20_000 && failsInStreak >= 3 &&
-                relayHealth.distinctFailedHosts(failingSince) >= 2
-            ) {
+            // 1. Real traffic: at least 3 failures on at least 2 different sites and no success for 20 s means apps have
+            //    no internet (one dead site alone is never a reason to rebuild everything).
+            val okNow = relayHealth.ok.get()
+            if (okNow != okSeen) { okSeen = okNow; failedRepairs = 0 }
+            if (!gate.isOpen) streakFrom = relayHealth.seq
+            val streak = relayHealth.streak(streakFrom)
+            if (streak != null && streak.failures >= 3 && streak.hosts >= 2 && relayHealth.now() - streak.since > 20_000) {
                 suspect = "apps' connections were failing"
-                log("relay: $failsInStreak failures, no successes; last: ${relayHealth.lastError}")
+                log("relay: ${streak.failures} failures on ${streak.hosts} sites, no successes; last: ${relayHealth.lastError}")
             }
 
-            // 2. Tunnel engine: its thread must be alive, and apps' packets must turn into relay connections. With no
-            //    relay connection open or opened for 30 s, everything apps send is new connections that never arrive.
+            // 2. Tunnel engine: its thread must be alive, and apps' packets must turn into relay connections or relay
+            //    traffic ([EngineStall]; an idle open connection no longer hides a stall).
             val bridge = socksBridge
-            if (profile?.tunnelMode == TunnelMode.FULL && hevRunning && bridge != null) {
-                if (TunnelNative.TProxyIsRunning()) engineDeadLogged = false
-                val accepted = relayHealth.accepted.get()
-                val appUp = hevLast.second
-                if (!TunnelNative.TProxyIsRunning()) {
+            val full = profile?.tunnelMode == TunnelMode.FULL
+            if (full && hevRunning && bridge != null) {
+                val alive = TunnelNative.TProxyIsRunning()
+                if (alive) engineDeadLogged = false
+                if (!alive) {
                     if (!engineDeadLogged) log("tunnel engine stopped by itself")
                     engineDeadLogged = true
                     suspect = "$ENGINE_REASON stopped"
-                } else if (accepted != acceptedAtQuiet || bridge.openCount > 0 || !gate.isOpen || quietSince == 0L) {
-                    quietSince = now; acceptedAtQuiet = accepted; appUpAtQuiet = appUp
-                } else if (now - quietSince > 30_000) {
-                    if (appUp - appUpAtQuiet > 8_000) {
-                        log("tunnel engine: apps sent ${appUp - appUpAtQuiet} B in ${(now - quietSince) / 1000} s, no relay connection")
+                } else {
+                    val relayBytes = bridge.bytesUp.get() + bridge.bytesDown.get() + tailnetUp.get() + tailnetDown.get() + rules.up.get() + rules.down.get()
+                    stall.tick(now, relayHealth.accepted.get(), relayBytes, hevLast.second,
+                        relayHealth.udpOpen.get() > 0, judge = gate.isOpen)?.let { demand ->
+                        log("tunnel engine: apps sent $demand B, nothing reached the relay")
                         suspect = "$ENGINE_REASON stalled"
                     }
-                    quietSince = 0
+                }
+            } else if (full && !hevRunning && upstream != null && bridge != null && tun != null && now >= engineRetryAt) {
+                // S1: the engine didn't start (or a rebuild couldn't start it): never green without it.
+                val started = lock.withLock {
+                    if (myGen != connGen || hevRunning) true
+                    else runCatching { startHev() }.onFailure { log("tunnel engine start", it) }.isSuccess
+                }
+                if (myGen != connGen) return
+                if (started) {
+                    engineFails = 0
+                    log("tunnel engine started")
+                    if (TunnelState.status.value.phase == Phase.PROXY_DOWN && checkJob?.isActive != true) launchCheck(force = false)
+                } else {
+                    engineFails++
+                    engineRetryAt = now + minOf(5_000L shl minOf(engineFails - 1, 4), 60_000L)
+                    TunnelState.update { it.copy(phase = Phase.PROXY_DOWN, checking = false, message = ENGINE_DOWN_MESSAGE) }
+                    if (engineFails % 4 == 0) {
+                        log("tunnel engine didn't start $engineFails times, reconnecting")
+                        reconnectAsync("$ENGINE_REASON failed to start")
+                        return
+                    }
                 }
             }
             val stale = relayHealth.staleFakeIps.get()
@@ -1441,8 +1689,8 @@ class ProxyVpnService : VpnService() {
                     if (lastHandshakeAt != 0L) { handshakes++; recentHandshakes.addLast(now) }
                     lastHandshakeAt = hsAt
                 }
-                val age = hsAt?.let { now / 1000 - it }
-                if ((age == null && now - chainStartedAt > 20_000) || (age != null && age > 200)) suspect = "VPN handshake lost"
+                if (freshHandshake(hsAt)) lostVpn.reset()
+                else if (hsAt != null || now - chainStartedAt > 20_000) suspect = VPN_LOST
                 // WireGuard renews its handshake every 2 minutes. Much more often means another tunnel with the same
                 // key (a Mullvad device shared with another phone profile or phone) is on this server: the server
                 // talks to one of them at a time, so both keep losing their connections.
@@ -1477,31 +1725,50 @@ class ProxyVpnService : VpnService() {
                 launchCheck(force = false)
             }
 
+            // The exit can change under a session that keeps working (the provider moved or ended it): look now and then.
+            if (now - lastIpLookAt > IP_LOOK_MS && ipLookDue(
+                    connected = TunnelState.status.value.phase == Phase.CONNECTED && gate.isOpen,
+                    checksOn = container.settings.current().recheckOnConnect,
+                    // Also while the IP couldn't be checked at all (warn only lets traffic through then).
+                    keepsIp = cleanIp == null || profile?.let { it.proxy && (it.sticky || it.isStatic) } == true,
+                    checking = checkJob?.isActive == true,
+                )
+            ) startIpLook()
+
+            // After one failed probe (S10) the next comes soon, not a whole interval later.
             val backoff = minOf(5_000L * (fails + 1), interval)
             val up = upstream
             if (up == null) {
-                // Upstream never came up (e.g. no network / VPN down at connect): keep retrying.
-                if (down && now - lastProbe >= backoff) {
+                // Upstream never came up (e.g. no network / VPN down at connect): keep retrying, whatever the phase says.
+                // Not while someone is building it right now.
+                if (!lock.isLocked && now - lastProbe >= backoff) {
                     lastProbe = now; fails++
-                    repair("retrying", force = true)
+                    repair(RETRYING, force = true)
                 }
                 continue
             }
-            if (suspect == null && now - lastProbe < (if (down) backoff else interval)) continue
+            if (suspect == null && now - lastProbe < (if (down || fails > 0) backoff else interval)) continue
             lastProbe = now
+            val gen = gateGen
             val result = runCatching { ProxyProbe.run(up) }
+            // Torn down or reconnected meanwhile: this loop's connection is gone, report nothing (S1).
+            if (myGen != connGen) return
+            // Rebuilt under the probe: its answer is about the old chain.
+            if (up !== upstream) continue
             if (result.isSuccess) {
+                val wasConfirming = fails > 0
                 fails = 0; deadExitProbes = 0
-                lock.withLock {
-                    if (profile?.tunnelMode == TunnelMode.FULL && !hevRunning) runCatching { startHev() }.onFailure { log("tunnel engine start", it) }
-                }
-                if (TunnelState.status.value.phase == Phase.PROXY_DOWN) {
+                if (wasConfirming) TunnelState.update { if (it.message == CONFIRMING_MESSAGE) it.copy(message = null) else it }
+                if (TunnelState.status.value.phase == Phase.PROXY_DOWN && engineReady()) {
                     TunnelState.update { it.copy(phase = Phase.CONNECTED, message = "Proxy reachable again") }
-                    if ((TunnelState.status.value.exitIp == null || !gate.isOpen) && checkJob?.isActive != true) launchCheck(force = false)
+                    // Always: whatever made it fail may have changed the exit too.
+                    if (checkJob?.isActive != true) launchCheck(force = false)
                 }
                 TunnelState.update { it.copy(latencyMs = result.getOrNull()) }
+                // The probe itself may have renewed the handshake (the phone slept, or nothing used the VPN).
+                if (suspect == VPN_LOST && freshHandshake(ChainEngine.handshakeAt())) suspect = null
                 if (suspect != null) {
-                    failingSince = 0; failsInStreak = 0
+                    streakFrom = relayHealth.seq
                     repair(suspect)
                 }
             } else {
@@ -1513,17 +1780,58 @@ class ProxyVpnService : VpnService() {
                     !container.settings.current().ipLocked) {
                     // Repairs and reconnects reuse the same session, so they'd never get past a dead exit node.
                     log("exit node not answering (${e.message}), switching to a new session")
-                    deadExitProbes = 0; fails = 0
-                    switchSession(Presets.newSessionId())
-                    TunnelState.update { it.copy(message = "Exit IP stopped working — switched to a new one") }
-                    launchCheck(force = false)
+                    val id = Presets.newSessionId()
+                    // Not switched (someone else changed the exit meanwhile): the next probe decides again.
+                    if (switchSession(id, gen)) {
+                        deadExitProbes = 0; fails = 0
+                        TunnelState.update { if (it.sessionId == id) it.copy(message = "Exit IP stopped working — switched to a new one") else it }
+                        launchCheck(force = false)
+                    }
                     continue
                 }
+                if (fails == 1 && e !is ProxyAuthException && !down && suspect == null) {
+                    // S10: one failed probe isn't an outage yet; say so and confirm in a few seconds.
+                    log("health probe failed (${e.message}), confirming")
+                    TunnelState.update { if (it.phase == Phase.CONNECTED && it.message == null) it.copy(message = CONFIRMING_MESSAGE) else it }
+                }
                 if (fails >= 2 || e is ProxyAuthException || down || suspect != null) {
-                    if (!onProxyFailure(e)) return
-                    if (e !is ProxyAuthException && (fails % 3 == 0 || suspect != null)) repair(suspect ?: "proxy unreachable", force = fails % 3 == 0)
+                    if (!onProxyFailure(e)) continue // its teardown ends this loop
+                    if (e !is ProxyAuthException && (fails % 3 == 0 || suspect != null)) {
+                        // No handshake since the VPN was built: it's the VPN, even before the 20 s above are over.
+                        val vpnDead = chain != null && !freshHandshake(ChainEngine.handshakeAt()) && now - chainStartedAt > 5_000
+                        repair(suspect ?: if (vpnDead) VPN_LOST else "proxy unreachable", force = fails % 3 == 0)
+                    }
                 }
             }
+        }
+    }
+
+    /** WireGuard renews its handshake every 2 minutes (wall-clock seconds, as the engine reports it). */
+    private fun freshHandshake(at: Long?) = at != null && System.currentTimeMillis() / 1000 - at <= 200
+
+    /**
+     * Looks at the exit IP without showing or blocking anything. Two looks that agree on another IP than the checked one
+     * start a real check (which closes the gate). A look that fails says nothing: the health probe covers that.
+     */
+    private fun startIpLook() {
+        lastIpLookAt = SystemClock.elapsedRealtime()
+        val up = upstream ?: return
+        val port = httpProxy?.port ?: return
+        val gen = gateGen
+        ipLook?.cancel()
+        ipLook = scope.launch {
+            suspend fun look(): String? = try {
+                container.reputation.exitIp(port).ip
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) { null }
+            val first = look()
+            if (first == null || first == cleanIp) return@launch
+            delay(SECOND_LOOK_MS)
+            val second = look()
+            if (up !== upstream || gen != gateGen || checkJob?.isActive == true || !ipChanged(cleanIp, first, second)) return@launch
+            log("the exit IP changed to $first by itself: checking it")
+            launchCheck(force = false)
         }
     }
 
@@ -1533,7 +1841,8 @@ class ProxyVpnService : VpnService() {
      */
     private fun launchCheck(force: Boolean) {
         checkJob?.cancel()
-        lastCheckKick = System.currentTimeMillis()
+        lastCheckKick = SystemClock.elapsedRealtime()
+        lastIpLookAt = lastCheckKick
         checkJob = scope.launch {
             var attempt = 0
             // ISP proxies auto-rotate already tried in this check: each is tried once.
@@ -1543,12 +1852,25 @@ class ProxyVpnService : VpnService() {
                 val port = httpProxy?.port ?: return@launch
                 // A blockTraffic() by anyone else after this point makes this round's result stale (A7).
                 var gen = gateGen
+                // Rebuilt or blocked by someone else since: what this round found is about an exit that is gone. Whoever did
+                // it checks again (else the health loop does).
+                val stale = {
+                    (!isActive || up !== upstream || gen != gateGen).also { old -> if (old && isActive) TunnelState.update { it.copy(checking = false) } }
+                }
                 TunnelState.update { it.copy(checking = true, rotationAttempt = attempt) }
                 val latency = try {
                     ProxyProbe.run(up)
                 } catch (e: Exception) {
+                    if (stale()) return@launch
                     TunnelState.update { it.copy(checking = false) }
                     onProxyFailure(e)
+                    return@launch
+                }
+                if (stale()) return@launch
+                if (!engineReady()) {
+                    // The proxy answers, but apps' packets reach nothing (hev didn't start): not connected, nothing
+                    // opens. The health loop starts the engine again and checks after it.
+                    TunnelState.update { it.copy(checking = false, phase = Phase.PROXY_DOWN, latencyMs = latency, message = ENGINE_DOWN_MESSAGE) }
                     return@launch
                 }
                 TunnelState.update {
@@ -1557,7 +1879,7 @@ class ProxyVpnService : VpnService() {
                 val s = container.settings.current()
                 if (!s.recheckOnConnect && !force) {
                     // Checks are turned off: nothing to wait for.
-                    if (!allowTraffic(null, gen)) return@launch
+                    if (!allowTraffic(null, gen)) { stale(); return@launch }
                     log("IP checks are off: traffic allowed")
                     TunnelState.update { it.copy(checking = false) }
                     return@launch
@@ -1571,22 +1893,25 @@ class ProxyVpnService : VpnService() {
                 }
                 val report = try {
                     val exit = container.reputation.exitIp(port)
+                    if (stale()) return@launch
                     // New IP, or it changed under us (provider ended the session).
-                    if (exit.ip != cleanIp && !noProxy) blockTraffic()
-                    gen = gateGen
+                    if (exit.ip != cleanIp && !noProxy) gen = blockTraffic()
                     TunnelState.update { it.copy(exitIp = exit.ip) }
                     container.reputation.check(exit.ip, force, fallbackProxyPort = port)
                 } catch (e: Exception) {
                     // Torn down meanwhile (reconnect): this check is obsolete; its local proxy is gone.
-                    if (!isActive) return@launch
-                    if (noProxy) {
+                    if (stale()) return@launch
+                    if (noProxy || warnOnly) {
+                        if (!allowTraffic(null, gen)) { stale(); return@launch }
                         TunnelState.update { it.copy(checking = false, message = null, ipWarning = "Couldn't check the IP (${e.message})") }
                         return@launch
                     }
-                    // The health loop tries again.
+                    // Whatever the exit IP is now, it wasn't checked. The health loop tries again.
+                    blockTraffic()
                     TunnelState.update { it.copy(checking = false, message = "Couldn't check the IP (${e.message}) — traffic blocked, retrying") }
                     return@launch
                 }
+                if (stale()) return@launch
                 TunnelState.update { it.copy(report = report, checking = false) }
                 val warn = warnOnly
                 if (warn && (report.verdict == Verdict.UNKNOWN || report.verdict.severity >= s.rotateThreshold.severity)) {
@@ -1610,7 +1935,8 @@ class ProxyVpnService : VpnService() {
                     if (attempt > 0) notifyRotation("Found ${verdictWord(report.verdict)} IP ${report.ip} after $attempt rotation(s)")
                     break
                 }
-                blockTraffic()
+                if (stale()) return@launch
+                gen = blockTraffic()
                 val st = p.static
                 st?.let { tried += it.id }
                 // ISP proxies are often listed as hosting, which counts as suspicious.
@@ -1647,12 +1973,15 @@ class ProxyVpnService : VpnService() {
                     TunnelState.update { it.copy(message = "No clean IP after $attempt tries — traffic blocked, trying again shortly") }
                     delay(ROTATION_PAUSE_MS)
                 }
+                // Someone else changed the exit during the pause (New IP, a repair): theirs is checked, not replaced.
+                if (stale()) return@launch
                 attempt++
-                when {
-                    st == null -> switchSession(Presets.newSessionId())
+                val switched = when {
+                    st == null -> switchSession(Presets.newSessionId(), gen)
                     st.type == ProxyType.MOBILE && st.rotateUrl.isNotBlank() -> rotateMobile(st)
-                    else -> if (!nextStatic(st, tried)) break
+                    else -> nextStatic(st, tried, gen)
                 }
+                if (!switched) break
             }
         }
     }
@@ -1714,7 +2043,7 @@ class ProxyVpnService : VpnService() {
             Phase.CONNECTED -> if (s.trafficBlocked) "Traffic blocked until a clean IP is found" else "Connected · ${s.profileName ?: ""}"
             Phase.CONNECTING -> "Connecting…"
             Phase.ROTATING -> "Getting a new IP…"
-            Phase.PROXY_DOWN -> "Proxy unreachable — traffic blocked"
+            Phase.PROXY_DOWN -> if (s.direct) "Proxy unreachable — apps go direct" else "Proxy unreachable — traffic blocked"
             else -> "ResProxy"
         }
         val verdict = s.report?.verdict?.takeIf { it != Verdict.UNKNOWN }?.let(::verdictWord)
@@ -1773,6 +2102,7 @@ class ProxyVpnService : VpnService() {
         const val ACTION_ROTATE = "dev.resproxy.ROTATE"
         const val ACTION_APPLY_LOCATION = "dev.resproxy.APPLY_LOCATION"
         const val ACTION_RECHECK = "dev.resproxy.RECHECK"
+        const val ACTION_RESTART = "dev.resproxy.RESTART"
         /** Start whatever the user has on (proxy, or only the tailnet); never turns the proxy on by itself. */
         const val ACTION_RESUME = "dev.resproxy.RESUME"
         const val ACTION_TAILNET_OFF = "dev.resproxy.TAILNET_OFF"
@@ -1802,6 +2132,63 @@ class ProxyVpnService : VpnService() {
         private const val KEY_CLASH_WINDOW_MS = 130_000L
         private const val KEY_CLASH_REASON = "VPN server was shared with another profile"
         private const val ENGINE_REASON = "tunnel engine"
+        private const val ENGINE_DOWN_MESSAGE = "Tunnel engine isn't running — traffic blocked, retrying"
+        /** S10: one failed periodic probe; a second one, soon, decides. */
+        private const val CONFIRMING_MESSAGE = "A connection check failed — checking again"
         private const val LIGHT_RECHECK_MS = 30 * 60_000L
+        private const val RETRYING = "retrying"
+        /** Starts with "VPN": such repairs also ask Mullvad whether this install's device still exists. */
+        private const val VPN_LOST = "VPN handshake lost"
+        /** How long an exit node may take to carry traffic. */
+        private const val EXIT_WAIT_MS = 25_000L
+        private const val IP_LOOK_MS = 5 * 60_000L
+        private const val SECOND_LOOK_MS = 3_000L
+        private const val WATCH_RETRY_MS = 10_000L
+        /** An elapsed time that is long ago, also right after boot. */
+        private const val NEVER = Long.MIN_VALUE / 2
     }
+}
+
+/**
+ * What the running tunnel was built from. A change while connected rebuilds the affected part: [tun] reconnects, [chain]
+ * (which hops, VPN, exit node, DNS) and [upstream] (the proxy, its place and login) rebuild, [check] checks the IP again.
+ * Only what was really built may be recorded, else the change is never applied.
+ */
+internal data class TunnelKeys(val tun: String, val chain: String, val upstream: String, val check: String = "")
+
+internal fun tunKey(s: AppSettings, lockdown: Boolean) =
+    s.connection.let { listOf(it.tunnelMode, it.splitMode, it.apps.sorted(), s.bypassLan, lockdown).toString() }
+
+/** [vpn]: the VPN hop's config or account, "" without one. */
+internal fun chainKey(s: AppSettings, vpn: String) =
+    listOf(s.chain.id, s.chain.hops.map { it.kind + it.exitNode }, s.chainEnabled, s.vpnExit, vpn, s.dnsAddresses(s.chain)).toString()
+
+/** The hops [built] are the chain's ([want]), none missing: a chain never runs without its VPN or exit node. */
+internal fun sameHops(want: List<HopKind?>, built: List<HopKind>) = want.size == built.size && want.toSet() == built.toSet()
+
+/** A failed connect has to block traffic with a TUN of its own ([direct]: what was connected captures none anyway). */
+internal fun needsHold(tunHeld: Boolean, blocking: Boolean, direct: Boolean, alive: Boolean) = !tunHeld && blocking && !direct && alive
+
+/** Phase after a mobile proxy's IP change: back to PROXY_DOWN if it was (the check decides), else CONNECTED. */
+internal fun afterRotating(before: Phase) = if (before == Phase.PROXY_DOWN) Phase.PROXY_DOWN else Phase.CONNECTED
+
+internal fun ipLookDue(connected: Boolean, checksOn: Boolean, keepsIp: Boolean, checking: Boolean) = connected && checksOn && keepsIp && !checking
+
+/** Two looks in a row agree on another IP than [known] (one answer can be a glitch, or a proxy that changes IPs each time). */
+internal fun ipChanged(known: String?, first: String?, second: String?) = first != null && first == second && first != known
+
+/** VPN repairs with no fresh handshake in between: after [REPAIRS] of them the next one should use another server. */
+internal class LostVpn {
+    private var repairs = 0
+
+    fun reset() { repairs = 0 }
+
+    /** Called before each such repair; true: try another server with this one. */
+    fun tryAnother(): Boolean {
+        val another = repairs >= REPAIRS
+        repairs = if (another) 1 else repairs + 1
+        return another
+    }
+
+    companion object { const val REPAIRS = 2 }
 }

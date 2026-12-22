@@ -1,11 +1,15 @@
 package dev.resproxy.net
 
+import dev.resproxy.data.DiagLog
 import dev.resproxy.data.MullvadAccount
 import dev.resproxy.data.MullvadDevice
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -25,6 +29,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Serializable
 data class MullvadRelay(
@@ -51,24 +56,55 @@ private data class RelayCache(val fetchedAt: Long, val relays: List<MullvadRelay
  * Mullvad's public API: account login by account number, registering this install's WireGuard key
  * as a device, and the WireGuard server list. Every Mullvad account allows 5 devices.
  */
-class MullvadClient(private val cacheFile: File) {
+class MullvadClient(
+    private val cacheFile: File,
+    private val api: String = API,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
 
     private val http = OkHttpClient.Builder().dns(Resolver).callTimeout(30, TimeUnit.SECONDS).build()
     private val jsonType = "application/json".toMediaType()
 
     private val _relays = MutableStateFlow(loadCache()?.relays.orEmpty())
     val relays: StateFlow<List<MullvadRelay>> = _relays.asStateFlow()
-    private var fetchedAt = loadCache()?.fetchedAt ?: 0L
+    @Volatile private var fetchedAt = loadCache()?.fetchedAt ?: 0L
+    /** Background refreshes: one at a time, and not again for a while after a failure. */
+    private val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val refreshing = AtomicBoolean(false)
+    @Volatile private var failedAt = 0L
 
-    suspend fun refreshRelays(force: Boolean = false): List<MullvadRelay> = withContext(Dispatchers.IO) {
-        if (!force && _relays.value.isNotEmpty() && System.currentTimeMillis() - fetchedAt < 6 * 3600_000L) return@withContext _relays.value
-        val body = call(Request.Builder().url("$API/app/v1/relays").build())
-        val list = parseRelays(body)
+    /**
+     * The server list. A list we have is used at once and, when it is old, refreshed in the background: every connect
+     * and repair comes through here with traffic blocked, and on a network that swallows Mullvad's API each one waited
+     * 30 s for it (F11). [force], or no list yet: fetched now.
+     */
+    suspend fun refreshRelays(force: Boolean = false): List<MullvadRelay> {
+        val have = _relays.value
+        if (force || have.isEmpty()) return withContext(Dispatchers.IO) { fetchRelays() }
+        val now = clock()
+        // An age below zero: the clock was set back since.
+        if (now - fetchedAt !in 0 until RELAYS_MAX_AGE_MS && now - failedAt !in 0 until RELAYS_RETRY_MS && refreshing.compareAndSet(false, true)) {
+            background.launch {
+                try {
+                    fetchRelays()
+                } catch (e: Exception) {
+                    failedAt = clock()
+                    DiagLog.log("Mullvad server list: ${e.message ?: e.javaClass.simpleName}; using the saved one")
+                } finally {
+                    refreshing.set(false)
+                }
+            }
+        }
+        return have
+    }
+
+    private fun fetchRelays(): List<MullvadRelay> {
+        val list = parseRelays(call(Request.Builder().url("$api/app/v1/relays").build()))
         if (list.isEmpty()) throw IOException("Mullvad returned no WireGuard servers")
-        fetchedAt = System.currentTimeMillis()
+        fetchedAt = clock()
         runCatching { cacheFile.writeText(json.encodeToString(RelayCache.serializer(), RelayCache(fetchedAt, list))) }
         _relays.value = list
-        list
+        return list
     }
 
     /** Logs in and returns the account with its expiry; also checks this install's device still exists. */
@@ -147,6 +183,8 @@ class MullvadClient(private val cacheFile: File) {
 
     companion object {
         private const val API = "https://api.mullvad.net"
+        private const val RELAYS_MAX_AGE_MS = 6 * 3600_000L
+        private const val RELAYS_RETRY_MS = 5 * 60_000L
         const val DNS = "10.64.0.1"
         private val json = Json { ignoreUnknownKeys = true }
 

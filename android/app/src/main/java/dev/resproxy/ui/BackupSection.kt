@@ -28,7 +28,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -51,7 +50,7 @@ private enum class BackupDialog { EXPORT, IMPORT, PASSPHRASE }
 fun BackupSection(importOnly: Boolean = false, initialText: String? = null) {
     val ctx = LocalContext.current
     val c = ctx.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     var dialog by remember { mutableStateOf<BackupDialog?>(null) }
     var pass by remember { mutableStateOf("") }
     var pass2 by remember { mutableStateOf("") }
@@ -79,6 +78,21 @@ fun BackupSection(importOnly: Boolean = false, initialText: String? = null) {
         BackupCrypto.seal(c.exportBackup(shareDevice), pass.toCharArray())
     }.also { sealed = it }
 
+    /** Seals the backup and hands it to [use]; the dialog closes either way, a failure is shown. */
+    fun export(use: suspend (String) -> Unit) {
+        busy = true
+        scope.launch {
+            try {
+                use(sealedText())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "Couldn't export: ${e.message ?: e.javaClass.simpleName}"
+            }
+            reset()
+        }
+    }
+
     fun decrypt() {
         val text = loaded ?: return
         busy = true; message = null
@@ -91,10 +105,9 @@ fun BackupSection(importOnly: Boolean = false, initialText: String? = null) {
 
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val text = sealedText()
-            withContext(Dispatchers.IO) { ctx.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) } }
-            message = "Backup saved"; reset()
+        export { text ->
+            withContext(Dispatchers.IO) { ctx.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) } ?: throw java.io.IOException("the file can't be written") }
+            message = "Backup saved"
         }
     }
     // Text from Settings → Import: straight to the passphrase.
@@ -149,17 +162,13 @@ fun BackupSection(importOnly: Boolean = false, initialText: String? = null) {
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             TextButton(enabled = valid && !busy, onClick = { saveFile.launch("resproxy-backup.txt") }) { Text("Save file") }
                             TextButton(enabled = valid && !busy, onClick = {
-                                busy = true
-                                scope.launch {
-                                    val text = sealedText()
+                                export { text ->
                                     ctx.startActivity(Intent.createChooser(
                                         Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "Share backup"))
-                                    reset()
                                 }
                             }) { Text("Share") }
                             TextButton(enabled = valid && !busy, onClick = {
-                                busy = true
-                                scope.launch { copySensitive(ctx, sealedText()); message = "Backup copied"; reset() }
+                                export { text -> copySensitive(ctx, text); message = "Backup copied" }
                             }) { Text("Copy") }
                         }
                     }

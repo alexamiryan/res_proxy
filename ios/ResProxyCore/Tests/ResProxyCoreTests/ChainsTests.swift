@@ -452,6 +452,17 @@ final class ImportsTests: XCTestCase {
         XCTAssertEqual(later["IPROYAL|de||"], "renewed")
     }
 
+    /// A rule chain's dead exit renews its own place's session, never the active chain's.
+    func testRenewPlaceSession() {
+        var s = twoPlaces().withSession("sessA", now: 1_000)
+        XCTAssertFalse(s.renewPlaceSession("IPROYAL|us||", lifetime: 60, now: 2_000) { "x" })
+        XCTAssertEqual(s.sessionId, "sessA")
+        XCTAssertEqual(s.sessions["IPROYAL|us||"]?.id, "sessA")
+        XCTAssertTrue(s.renewPlaceSession("IPROYAL|de||", lifetime: 60, now: 2_000) { "new" })
+        XCTAssertEqual(s.sessions["IPROYAL|de||"]?.id, "new")
+        XCTAssertEqual(s.sessionId, "sessA")
+    }
+
     /// R6: a duplicate keeps its source's own tailnet setting, whatever the global mirror says.
     func testDuplicateKeepsTheTailnetSetting() {
         var s = twoPlaces()

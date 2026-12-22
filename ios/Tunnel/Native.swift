@@ -146,9 +146,13 @@ final class Hev {
 
     func stop() {
         guard thread != nil else { return }
-        hev_socks5_tunnel_quit()
-        if done.wait(timeout: .now() + 3) == .timedOut {
-            log.warning("hev didn't stop within 3 s")
+        // Not when its thread already ended: hev remembers the request and ends the next start with it at once, and the
+        // one after that, so a broken engine could never be started again.
+        if running {
+            hev_socks5_tunnel_quit()
+            if done.wait(timeout: .now() + 3) == .timedOut {
+                log.warning("hev didn't stop within 3 s")
+            }
         }
         lock.withLock { gen += 1; isRunning = false }
         thread = nil

@@ -40,7 +40,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -65,7 +64,7 @@ import kotlinx.coroutines.launch
 fun AccountScreen(provider: Provider, canGoBack: Boolean, onDone: () -> Unit) {
     val ctx = LocalContext.current
     val c = ctx.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val accounts by c.accounts.accounts.collectAsState(initial = null)
     val balances by c.balances.balances.collectAsState(initial = emptyMap())
     val saved = accounts?.get(provider)
@@ -276,7 +275,7 @@ private fun StaticProxiesGroup(
     balance: dev.resproxy.provider.Balance?,
     save: suspend ((List<StaticProxy>) -> List<StaticProxy>) -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val ctx = LocalContext.current
     var pasting by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<StaticProxy?>(null) }

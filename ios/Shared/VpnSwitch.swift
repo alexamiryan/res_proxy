@@ -129,7 +129,7 @@ final class VpnSwitch {
         try m.connection.startVPNTunnel(options: ["mode": "proxy" as NSString])
     }
 
-    /// Stops the tunnel and waits (up to 5 s) until iOS reports it down, keeping on-demand from restarting it meanwhile.
+    /// Stops the tunnel and waits (up to 20 s: a start before that fails or is lost) until iOS reports it down, keeping on-demand from restarting it meanwhile.
     func stopAndWait() async {
         guard let m = manager else { return }
         if m.isOnDemandEnabled {
@@ -137,7 +137,7 @@ final class VpnSwitch {
             try? await m.saveToPreferences()
         }
         m.connection.stopVPNTunnel()
-        for _ in 0..<50 where m.connection.status != .disconnected && m.connection.status != .invalid {
+        for _ in 0..<200 where m.connection.status != .disconnected && m.connection.status != .invalid {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
     }
@@ -175,18 +175,37 @@ final class VpnSwitch {
         try? m.connection.startVPNTunnel(options: ["mode": "proxy" as NSString])
     }
 
-    func send(_ msg: TunnelMessage) async -> TunnelReply? {
+    /// `timeout`: give up (nil) when the tunnel hasn't answered by then; its late reply is dropped. Completes once.
+    func send(_ msg: TunnelMessage, timeout: TimeInterval? = nil) async -> TunnelReply? {
         if manager == nil { await load() }
         guard let session = manager?.connection as? NETunnelProviderSession, isActive,
               let data = try? JSONEncoder().encode(msg) else { return nil }
         return await withCheckedContinuation { cont in
+            let once = OnceReply(cont)
+            if let timeout {
+                DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { once.resume(nil) }
+            }
             do {
                 try session.sendProviderMessage(data) { reply in
-                    cont.resume(returning: reply.flatMap { try? JSONDecoder().decode(TunnelReply.self, from: $0) })
+                    once.resume(reply.flatMap { try? JSONDecoder().decode(TunnelReply.self, from: $0) })
                 }
             } catch {
-                cont.resume(returning: nil)
+                once.resume(nil)
             }
         }
+    }
+}
+
+/// Resumes a continuation once: the reply or the timeout, whichever comes first.
+private final class OnceReply: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cont: CheckedContinuation<TunnelReply?, Never>?
+    init(_ c: CheckedContinuation<TunnelReply?, Never>) { cont = c }
+    func resume(_ r: TunnelReply?) {
+        lock.lock()
+        let c = cont
+        cont = nil
+        lock.unlock()
+        c?.resume(returning: r)
     }
 }

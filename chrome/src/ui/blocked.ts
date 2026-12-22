@@ -33,7 +33,7 @@ function show(s: TunnelStatus | undefined) {
   const t = document.getElementById('title')!
   const m = document.getElementById('msg')!
   if (!blocked(s)) t.textContent = 'Traffic is not blocked'
-  else if (s.phase === 'PROXY_DOWN') t.textContent = 'Proxy unreachable — traffic blocked'
+  else if (s.phase === 'PROXY_DOWN') t.textContent = `Proxy unreachable${s.trafficBlocked ? ' — traffic blocked' : ''}`
   else if (s.checking) t.textContent = s.rotationAttempt > 0 ? `Finding a clean IP… (rotation ${s.rotationAttempt})` : 'Checking the exit IP…'
   else t.textContent = 'Traffic blocked'
   if (s.message) m.textContent = s.message

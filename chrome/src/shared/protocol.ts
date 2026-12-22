@@ -73,6 +73,8 @@ export type Request =
   | { type: 'state' }
   | { type: 'connect' }
   | { type: 'disconnect' }
+  /** Rebuild the whole connection without opening the gate (the popup's Restart). */
+  | { type: 'restart' }
   | { type: 'rotate' }
   | { type: 'recheck' }
   | { type: 'applyLocation' }

@@ -27,11 +27,12 @@ type resolver struct {
 	servers  []string // "ip:port", a DoH URL or "tls://host:port"
 	dialIP   func(ctx context.Context, target string) (net.Conn, error)
 	dialAuto func(ctx context.Context, target string) (net.Conn, error)
-	doh      *http.Client
+	newDoH   func() *http.Client
 
 	now func() time.Time // tests; nil = time.Now
 
 	mu     sync.Mutex
+	doh    *http.Client
 	cache  map[string]cached
 	flight map[string]*flight
 	sem    chan struct{}
@@ -82,23 +83,33 @@ func newResolver(servers []string, dialIP, dialAuto func(ctx context.Context, ta
 	if len(r.servers) == 0 {
 		return nil, errors.New("no DNS servers")
 	}
-	r.doh = &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			Proxy:               nil,
-			DialContext:         func(ctx context.Context, _, addr string) (net.Conn, error) { return dialAuto(ctx, addr) },
-			TLSHandshakeTimeout: 10 * time.Second,
-			MaxIdleConns:        2,
-			IdleConnTimeout:     60 * time.Second,
-			// With its own DialContext a Transport stays on HTTP/1.1 unless asked: every query in flight then had a TLS
-			// connection of its own (hundreds in a burst of apps' DNS after a network switch: the iOS extension was
-			// killed at its memory limit). HTTP/2 puts them all on one; pings find a connection that died with the
-			// network instead of every query waiting out its deadline on it; and never more than a few connections.
-			ForceAttemptHTTP2: true,
-			MaxConnsPerHost:   4,
-			HTTP2:             &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second},
-		},
+	r.newDoH = func() *http.Client {
+		return &http.Client{
+			Timeout: 10 * time.Second,
+			Transport: &http.Transport{
+				Proxy: nil,
+				DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+					// The Transport's context has no deadline: a dial nobody waits for any more must free its slot.
+					ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					defer cancel()
+					return dialAuto(ctx, addr)
+				},
+				TLSClientConfig:     &tls.Config{RootCAs: dotRoots},
+				TLSHandshakeTimeout: 10 * time.Second,
+				MaxIdleConns:        2,
+				IdleConnTimeout:     60 * time.Second,
+				// With its own DialContext a Transport stays on HTTP/1.1 unless asked: every query in flight then had a
+				// TLS connection of its own (hundreds in a burst of apps' DNS after a network switch: the iOS extension
+				// was killed at its memory limit). HTTP/2 puts them all on one; pings find a connection that died with
+				// the network instead of every query waiting out its deadline on it; and never more than a few
+				// connections.
+				ForceAttemptHTTP2: true,
+				MaxConnsPerHost:   4,
+				HTTP2:             &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second},
+			},
+		}
 	}
+	r.doh = r.newDoH()
 	return r, nil
 }
 
@@ -233,11 +244,14 @@ func (r *resolver) lookupNow(ctx context.Context, host string) ([]netip.Addr, er
 	return nil, last
 }
 
-// closeIdle drops the DoH servers' idle connections (the chain's proxy session changed).
+// closeIdle drops the DoH servers' connections (the chain's proxy session changed). A new client, not only the idle
+// ones: an HTTP/2 connection with a query in flight isn't idle, and every later query joined it on the old session.
 func (r *resolver) closeIdle() {
-	if r.doh != nil {
-		r.doh.CloseIdleConnections()
-	}
+	r.mu.Lock()
+	old := r.doh
+	r.doh = r.newDoH()
+	r.mu.Unlock()
+	old.CloseIdleConnections()
 }
 
 var errNoSuchHost = fmt.Errorf("%w: no such host", errAnswered)
@@ -380,7 +394,10 @@ func (r *resolver) doHQuery(ctx context.Context, url string, q []byte) ([]byte, 
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
-	resp, err := r.doh.Do(req)
+	r.mu.Lock()
+	doh := r.doh
+	r.mu.Unlock()
+	resp, err := doh.Do(req)
 	if err != nil {
 		return nil, err
 	}

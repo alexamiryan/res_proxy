@@ -48,6 +48,8 @@ func newTailnetResolver(ts TailnetDNS, rest []string, dialIP, dialAuto func(ctx 
 	t := &tailnetResolver{ts: ts, rest: rest, res: map[string]*resolver{}}
 	via := func(chainDial func(ctx context.Context, target string) (net.Conn, error)) func(ctx context.Context, target string) (net.Conn, error) {
 		return func(ctx context.Context, target string) (net.Conn, error) {
+			ctx, cancel := bounded(ctx)
+			defer cancel()
 			if t.ts != nil {
 				if c, ok, err := t.ts.DialTailnet(ctx, target); ok {
 					return c, err
@@ -65,19 +67,61 @@ func newTailnetResolver(ts TailnetDNS, rest []string, dialIP, dialAuto func(ctx 
 	return t, nil
 }
 
+// splitServers: the nameservers of the longest split-DNS domain host is under, nil when there is none.
+func splitServers(host string, routes map[string][]string) []string {
+	best, bestLen := []string(nil), -1
+	for d, rs := range routes {
+		d = strings.TrimSuffix(strings.ToLower(d), ".")
+		if len(rs) == 0 || len(d) <= bestLen || !(host == d || strings.HasSuffix(host, "."+d)) {
+			continue
+		}
+		best, bestLen = rs, len(d)
+	}
+	return best
+}
+
+// isSplit: host's answers come from a split-DNS domain's own nameservers.
+func (t *tailnetResolver) isSplit(host string) bool {
+	if t.ts == nil {
+		return false
+	}
+	_, routes := t.ts.TailnetDNSConfig()
+	return splitServers(strings.TrimSuffix(strings.ToLower(host), "."), routes) != nil
+}
+
+// dialSplit dials a split-DNS name's addresses that belong to the tailnet through it: those are internal, and the
+// proxy (or the network the phone is on) neither reaches them nor should learn them. ok=false: none does, they are
+// dialled through the chain. Only for split-DNS answers: a public name pointing at a tailnet address must not reach
+// a device. Failures are the target's, never the chain's.
+func (t *tailnetResolver) dialSplit(ctx context.Context, host string, addrs []netip.Addr, port string) (net.Conn, bool, error) {
+	var last error
+	for _, a := range addrs {
+		c, ok, err := t.ts.DialTailnet(ctx, net.JoinHostPort(a.String(), port))
+		if ok && err == nil {
+			return c, true, nil
+		}
+		if ok {
+			last = err
+		} else if a = a.Unmap(); tailnetV4.Contains(a) || tailnetV6.Contains(a) {
+			last = errors.New("the tailnet device isn't reachable")
+		}
+	}
+	if last == nil {
+		return nil, false, nil
+	}
+	return nil, true, &RefusedError{Msg: "can't reach " + host + " in the tailnet: " + last.Error()}
+}
+
+var (
+	tailnetV4 = netip.MustParsePrefix("100.64.0.0/10")
+	tailnetV6 = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+)
+
 // serversFor picks the servers for host: the longest matching split-DNS domain's, else the global ones, else rest.
 func (t *tailnetResolver) serversFor(host string) []string {
 	if t.ts != nil {
 		global, routes := t.ts.TailnetDNSConfig()
-		best, bestLen := []string(nil), -1
-		for d, rs := range routes {
-			d = strings.TrimSuffix(strings.ToLower(d), ".")
-			if len(rs) == 0 || len(d) <= bestLen || !(host == d || strings.HasSuffix(host, "."+d)) {
-				continue
-			}
-			best, bestLen = rs, len(d)
-		}
-		if best != nil {
+		if best := splitServers(host, routes); best != nil {
 			return best
 		}
 		if len(global) > 0 {
@@ -125,7 +169,7 @@ func (t *tailnetResolver) resolverFor(host string) *resolver {
 	return r
 }
 
-// closeIdle drops the idle DoH connections of every server list's resolver (the chain's proxy session changed).
+// closeIdle drops the DoH connections of every server list's resolver (the chain's proxy session changed).
 func (t *tailnetResolver) closeIdle() {
 	t.mu.Lock()
 	defer t.mu.Unlock()

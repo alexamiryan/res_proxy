@@ -33,7 +33,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,7 +72,7 @@ object IncomingImport {
 fun ImportSettings(s: AppSettings) {
     val ctx = LocalContext.current
     val c = ctx.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val incoming by IncomingImport.text.collectAsState()
     var text by remember { mutableStateOf("") }
     var fileName by remember { mutableStateOf("") }
@@ -232,7 +231,7 @@ fun ShareChainDialog(s: AppSettings, chain: Chain, onDismiss: () -> Unit) {
     val qr = remember(link) { runCatching { qrBitmap(link, 720) }.getOrNull() }
     val tailnet by c.tailnet.ui.collectAsState()
     val peers = tailnet.status?.takeIf { it.running }?.peers.orEmpty().sortedWith(compareBy({ !it.online }, { it.shortName }))
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     var sendResult by remember { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf<String?>(null) }
     AlertDialog(

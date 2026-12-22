@@ -43,6 +43,10 @@ final class AppModel: ObservableObject {
     @Published var incoming: IncomingImport?
     @Published var mullvad: MullvadAccount?
     @Published var status = TunnelStatus()
+    /// Seconds since the tunnel last answered a status poll, once that's too long (stability review S5): Home shows
+    /// "Tunnel status unavailable" instead of the last status. nil = fresh.
+    @Published var statusAge: Int?
+    private var poll = StatusPoll()
     @Published var vpnState: NEVPNStatus = .invalid
     @Published var error: String?
     @Published var relays: [MullvadRelay]
@@ -407,27 +411,43 @@ final class AppModel: ObservableObject {
         if demo { return }
         #endif
         mirrorDiagnostics()
+        guard isActive else {
+            poll.reset(now: Date())
+            if statusAge != nil { statusAge = nil }
+            let t = TailnetInfo(enabled: settings.tailnet.enabled, error: store.lastTailnet()?.error)
+            if t != tailnet { tailnet = t }
+            // Show why it stopped (e.g. an error the tunnel saved), otherwise disconnected.
+            let last = store.lastStatus()
+            status = last?.phase == .ERROR ? last! : TunnelStatus()
+            return
+        }
+        // While iOS is still starting the extension it may not answer yet: that's no stale status.
+        if vpnState == .connecting { poll.markFresh(now: Date()) }
+        let age = poll.staleAge(now: Date())
+        if age != statusAge { statusAge = age }
+        // One poll at a time; a reply counts only for the latest one (a late CONNECTED can't replace a newer state).
+        guard let n = poll.begin(now: Date()) else { return }
         Task {
-            if isActive, let r = await send(TunnelMessage(.status)), let s = r.status {
-                // The tunnel switched proxy on its own (ISP auto-rotate, New IP): pick up its settings.
-                if s.profileId != status.profileId && status.profileId != nil { settings = store.settings() }
-                status = s
-                if let t = r.tailnet, t != tailnet { tailnet = t }
-                if (r.tailnet?.status?.pushes ?? 0) > 0 { Task { await takeTailnetPushes() } }
-                let joined = store.tailnetJoined()
-                if joined != tailnetJoined { tailnetJoined = joined }
-            } else if !isActive {
-                let t = TailnetInfo(enabled: settings.tailnet.enabled, error: store.lastTailnet()?.error)
-                if t != tailnet { tailnet = t }
-                // Show why it stopped (e.g. an error the tunnel saved), otherwise disconnected.
-                let last = store.lastStatus()
-                status = last?.phase == .ERROR ? last! : TunnelStatus()
+            let r = await vpn.send(TunnelMessage(.status), timeout: poll.timeout)
+            guard poll.finish(n, valid: r?.status != nil, now: Date()), isActive, let r, let s = r.status else {
+                let age = poll.staleAge(now: Date())
+                if age != statusAge { statusAge = age }
+                return
             }
+            if statusAge != nil { statusAge = nil }
+            // The tunnel switched proxy on its own (ISP auto-rotate, New IP): pick up its settings.
+            if s.profileId != status.profileId && status.profileId != nil { settings = store.settings() }
+            status = s
+            if let t = r.tailnet, t != tailnet { tailnet = t }
+            if (r.tailnet?.status?.pushes ?? 0) > 0 { Task { await takeTailnetPushes() } }
+            let joined = store.tailnetJoined()
+            if joined != tailnetJoined { tailnetJoined = joined }
         }
     }
 
     func startPolling() {
         poller?.cancel()
+        poll.reset(now: Date())
         poller = Task {
             while !Task.isCancelled {
                 refreshStatus()
@@ -436,9 +456,20 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func stopPolling() { poller?.cancel(); poller = nil }
+    func stopPolling() { poller?.cancel(); poller = nil; poll.reset(now: Date()) }
 
     func rotate() { Task { _ = await send(TunnelMessage(.rotate)); refreshStatus() } }
+    /// Restarts the whole tunnel inside the extension; traffic stays blocked until the new IP is checked.
+    func restartTunnel() {
+        #if DEBUG
+        if demo {
+            status.phase = .CONNECTING; status.trafficBlocked = true
+            Task { try? await Task.sleep(nanoseconds: 1_500_000_000); status.phase = .CONNECTED; status.trafficBlocked = false }
+            return
+        }
+        #endif
+        Task { _ = await send(TunnelMessage(.restart)); refreshStatus() }
+    }
     func recheck() { Task { _ = await send(TunnelMessage(.recheck)); refreshStatus() } }
 
     // MARK: settings
@@ -698,6 +729,8 @@ final class AppModel: ObservableObject {
     func importBackup(_ text: String, passphrase: String) async throws {
         var b = try Backup.open(text, passphrase: passphrase)
         b.migrateLegacyChain()
+        // As the dialog says: the tunnel must not rebuild itself from a half-imported backup.
+        if isActive { await disconnect() }
         await importPayload(b) { s, x in
             // Each device picks its own ISP / mobile IP: keep this one's choice while it names an imported proxy.
             let acc = b.accounts.last(where: { a in a.provider == x.provider })

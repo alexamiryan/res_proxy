@@ -38,11 +38,26 @@ func (e *RefusedError) Error() string { return e.Msg }
 
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
+// dialTimeout bounds a dial whose context has no deadline. http.Transport dials on a context detached from the
+// request: against a proxy that accepts and stays silent such a dial waited forever and kept its connection slot, so
+// DNS over HTTPS stopped for good after four of them.
+const dialTimeout = 20 * time.Second
+
+// bounded gives ctx a deadline if it has none.
+func bounded(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, dialTimeout)
+}
+
 // DialUpstream opens a TCP tunnel to target (host:port) through the proxy. onRtt gets handshake round trips.
 func DialUpstream(ctx context.Context, dial DialFunc, ep Endpoint, target string, onRtt func(time.Duration)) (net.Conn, error) {
 	if host, _, err := net.SplitHostPort(target); err != nil || !ValidTargetHost(host) {
 		return nil, &RefusedError{Msg: "not a valid host name"}
 	}
+	ctx, cancel := bounded(ctx)
+	defer cancel()
 	c, err := dial(ctx, "tcp", ep.Addr())
 	if err != nil {
 		return nil, fmt.Errorf("can't reach the proxy %s: %w", ep.Addr(), err)
@@ -50,12 +65,17 @@ func DialUpstream(ctx context.Context, dial DialFunc, ep Endpoint, target string
 	if dl, ok := ctx.Deadline(); ok {
 		c.SetDeadline(dl)
 	}
+	// Given up on: end the handshake now, not at the deadline.
+	done := context.AfterFunc(ctx, func() { c.SetDeadline(time.Unix(1, 0)) })
 	var out net.Conn
 	if ep.Protocol == "HTTP" {
 		out, err = httpConnect(c, ep, target, onRtt)
 	} else {
 		err = socks5Connect(c, ep, target, onRtt)
 		out = c
+	}
+	if !done() && err == nil {
+		err = ctx.Err()
 	}
 	if err != nil {
 		c.Close()

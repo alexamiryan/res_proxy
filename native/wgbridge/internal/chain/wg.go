@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/icmp"
@@ -28,6 +29,12 @@ type WG struct {
 	DNS []netip.Addr
 	// tuned: NetstackLimits were applied (iOS; reported in status so the tunnel log shows it).
 	Tuned bool
+
+	mu      sync.Mutex
+	stopped bool
+	busy    sync.WaitGroup // dials and pings in flight
+	ctx     context.Context
+	cancel  context.CancelFunc
 }
 
 type wgPeer struct {
@@ -229,10 +236,58 @@ func StartWireGuard(conf string) (*WG, error) {
 		d.Close()
 		return nil, err
 	}
-	return &WG{Dev: d, Net: n, DNS: cfg.dns, Tuned: tuned}, nil
+	w := &WG{Dev: d, Net: n, DNS: cfg.dns, Tuned: tuned}
+	w.ctx, w.cancel = context.WithCancel(context.Background())
+	return w, nil
 }
 
-func (w *WG) Stop() { w.Dev.Close() }
+var errWGStopped = errors.New("the VPN tunnel was stopped")
+
+// enter registers a dial or ping; false once the tunnel is stopping. Call busy.Done after it.
+func (w *WG) enter() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return false
+	}
+	w.busy.Add(1)
+	return true
+}
+
+// Dial connects through the tunnel (names by the profile's DNS, inside it). Aborted when the tunnel stops.
+func (w *WG) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if !w.enter() {
+		return nil, errWGStopped
+	}
+	defer w.busy.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(w.ctx, cancel)()
+	c, err := w.Net.DialContext(ctx, network, addr)
+	if err != nil && w.ctx.Err() != nil {
+		return nil, errWGStopped
+	}
+	return c, err
+}
+
+// Stop takes the tunnel off the network at once and refuses new dials. The device itself is closed when the last dial
+// has returned (a lookup can take some seconds): closing it while one sends a packet (a DNS query) panics in
+// wireguard-go's netstack ("send on closed channel"), which would take the whole process and its VPN down.
+func (w *WG) Stop() {
+	w.mu.Lock()
+	first := !w.stopped
+	w.stopped = true
+	w.mu.Unlock()
+	if !first {
+		return
+	}
+	w.cancel()
+	w.Dev.Down()
+	go func() {
+		w.busy.Wait()
+		w.Dev.Close()
+	}()
+}
 
 // handshake: latest handshake over all peers (zero if none yet).
 func (w *WG) Handshake() time.Time {
@@ -260,6 +315,10 @@ func (w *WG) Ping(target string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if !w.enter() {
+		return 0, errWGStopped
+	}
+	defer w.busy.Done()
 	c, err := w.Net.DialPingAddr(netip.Addr{}, addr)
 	if err != nil {
 		return 0, err

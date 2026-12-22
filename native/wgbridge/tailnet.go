@@ -215,6 +215,7 @@ func Java_dev_resproxy_net_Tailnet_nativeSetDefaultInterface(env *C.JNIEnv, cls 
 
 //export Java_dev_resproxy_net_Tailnet_nativeNetworkChanged
 func Java_dev_resproxy_net_Tailnet_nativeNetworkChanged(env *C.JNIEnv, cls C.jclass) {
+	dnsForwarder.CloseIdle() // its DoH connections went with the old network
 	if n := node(); n != nil {
 		n.NetworkChanged()
 	}

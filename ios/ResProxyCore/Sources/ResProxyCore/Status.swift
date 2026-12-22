@@ -107,6 +107,9 @@ public enum TunnelCommand: String, Codable, Sendable {
     /// Send a config push (`text`, the payload JSON) to `peer` (a tailnet IP); the reply's `text` is why not, nil when
     /// it was delivered. Never logged.
     case sendPush
+    /// Restart the whole tunnel inside the extension (engine, relay, chain, checks) without letting traffic through
+    /// meanwhile: the network settings stay applied and the gate stays closed until the new IP is checked.
+    case restart
 }
 
 public struct TunnelMessage: Codable, Sendable {

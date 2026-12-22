@@ -10,7 +10,7 @@
   "background": { "service_worker": "background.js", "type": "module" },
   "permissions": [
     "proxy", "storage", "alarms", "webRequest", "webRequestAuthProvider", "declarativeNetRequestWithHostAccess",
-    "privacy", "notifications", "nativeMessaging", "browsingData"
+    "privacy", "notifications", "nativeMessaging", "browsingData", "unlimitedStorage"
   ],
   "host_permissions": ["<all_urls>"],
   "web_accessible_resources": [{ "resources": ["blocked.html"], "matches": ["<all_urls>"], "use_dynamic_url": true }],

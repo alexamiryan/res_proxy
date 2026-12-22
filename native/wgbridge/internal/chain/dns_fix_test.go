@@ -5,7 +5,6 @@ package chain
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
@@ -226,13 +225,15 @@ func TestDoHConnectionMovesWithSetProxy(t *testing.T) {
 	h, ps, _ := net.SplitHostPort(px.Addr())
 	p, _ := strconv.Atoi(ps)
 	ep := Endpoint{Host: h, Port: p, Protocol: "SOCKS5", Username: "user", Password: "sess-OLD"}
+	pool := x509.NewCertPool()
+	pool.AddCert(doh.Certificate())
+	old := dotRoots
+	dotRoots = pool
+	defer func() { dotRoots = old }()
 	c, err := Build(Spec{Hops: []Hop{{Kind: KindProxy, Proxy: &ep}}, DNS: []string{doh.URL + "/dns-query"}}, Env{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool := x509.NewCertPool()
-	pool.AddCert(doh.Certificate())
-	c.res.(*resolver).doh.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: pool}
 
 	if _, err := c.res.lookup(context.Background(), "one.example"); err != nil {
 		t.Fatal(err)

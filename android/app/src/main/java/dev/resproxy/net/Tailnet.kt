@@ -53,6 +53,14 @@ data class TailnetStatus(
     val error: String = "",
     val inboundConns: Long = 0,
     val outboundConns: Long = 0,
+    /**
+     * Dials to known devices that failed since the last one that worked, to how many addresses, the last error and when
+     * the first of them failed (unix ms, 0 = none): see [dev.resproxy.vpn.DialWatch].
+     */
+    val dialFails: Long = 0,
+    val dialFailTargets: Int = 0,
+    val dialError: String = "",
+    val dialFailingAt: Long = 0,
     /** The exit node this node uses ("" = none) and whether internet traffic would go through it now. */
     val exitNode: String = "",
     val exitReady: Boolean = false,
@@ -355,9 +363,18 @@ object Tailnet : TailnetRoute {
         override fun open(host: String, port: Int): Socket = throw SocksRefusedException("Tailnet is not connected", 4)
 
         companion object {
-            /** Before the node ever ran in this process: tailnet addresses only. */
+            /** Before the node ever ran: tailnet addresses only. */
             val EMPTY = Down()
         }
+    }
+
+    /**
+     * While the node runs: what it knows, or the names it last had. A node that just started or needs a login has no
+     * devices yet, and their names went to the proxy or the LAN then (F2); they are refused (reply 4) until it knows them.
+     */
+    class Running(private val node: TailnetRoute, private val last: Down) : TailnetRoute {
+        override fun matches(host: String) = node.matches(host) || last.matches(host)
+        override fun open(host: String, port: Int): Socket = (if (node.matches(host)) node else last).open(host, port)
     }
 
     fun setControlEnabled(enabled: Boolean) {

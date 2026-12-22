@@ -28,6 +28,9 @@ final class AsyncLock {
     private var locked = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
+    /// Someone holds it (a rebuild or reconnect is under way).
+    var busy: Bool { locked }
+
     func run<T>(_ body: () async throws -> T) async rethrows -> T {
         if locked {
             await withCheckedContinuation { waiters.append($0) }
@@ -82,15 +85,29 @@ final class TunnelController {
     /// wg-quick text of the VPN the proxy is reached through, when chaining.
     private var chainConfig: String?
     private var chainParsed: WireGuardConfig?
-    /// The VPN couldn't be set up; the upstream must not start without it.
+    /// The VPN couldn't be set up; the upstream must not start without it. `chainError`: why.
     private var chainBroken = false
+    private var chainError = ""
     private var upstreamUp = false
+    /// The relay port hev must be attached to (the SOCKS front's), 0 = none yet. Upstream readiness (`upstreamUp`) and
+    /// packet-engine readiness (`engineReady`) are separate (stability review S1): the proxy can answer our own probes,
+    /// which don't use the TUN, while apps have nothing.
+    private var relayPort = 0
     private var socksUser = randomId(16)
     private var socksPass = randomId(24)
     private var tunFd: Int32 = -1
     private var settingsApplied = false
+    /// The routes in place now send everything into the tunnel (false: a pause, light Direct, or traffic released with
+    /// the kill switch off).
+    private var capturing = false
+    /// iOS stopped the tunnel: whatever was still on its way (a retry, a settings change) must not start it again.
+    private var stopped = false
 
     private var killSwitch = true
+    /// Set by the user's Restart: until a new exit IP passed its check, failures block traffic as with the kill
+    /// switch on (a restart never unblocks traffic, whatever the setting).
+    private var restartHold = false
+    private var blocking: Bool { killSwitch || restartHold }
     private var bypassLan = true
     /// Exit IP that passed the check and that the gate was opened for.
     private var cleanIp: String?
@@ -112,11 +129,17 @@ final class TunnelController {
     private var retryTask: Task<Void, Never>?
     private var retries = 0
     private var pathMonitor: NWPathMonitor?
-    private var reportCache: [String: ReputationReport] = [:]
+    /// The last path update had a network (offline, a dead VPN handshake says nothing about the server).
+    private var online = true
+    /// "VPN handshake lost" repairs since the last fresh handshake.
+    private var handshakeRepairs = 0
+    private var relaysAskedAt = Date.distantPast
+    private var reportCache = ReportCache()
     private var settingsDebounce: Task<Void, Never>?
 
     /// What the running tunnel was built from; a change while connected rebuilds the affected part.
-    private struct Keys: Equatable { var tun: String; var upstream: String }
+    /// `chain`: the hops before the proxy, DNS and which chain it is; only a rebuild changes those, never a session switch.
+    private struct Keys: Equatable { var tun: String; var upstream: String; var chain: String }
     private var builtWith: Keys?
     /// What decides a verdict (Block / Warn only, the threshold, checks on or off) when the IP was last checked.
     private var builtCheck = ""
@@ -185,12 +208,15 @@ final class TunnelController {
 
     private func connectLight(started: ((Error?) -> Void)?) async {
         await lock.run {
+            guard !stopped else { return }
             await teardown(keepTun: true)
             store.updateSettings(notify: false) { $0.wasConnected = true }
             let s = store.settings()
             let chain = s.chain
             tailnetOnly = true
             light = true
+            // Light Direct blocks nothing and opens no gate: a restart's hold ends here.
+            restartHold = false
             status = TunnelStatus(phase: .CONNECTED)
             status.light = true
             status.trafficBlocked = false
@@ -322,6 +348,7 @@ final class TunnelController {
 
     /// Inside the lock.
     private func enterPause(_ until: Int64, started: ((Error?) -> Void)?) async {
+        restartHold = false // a pause goes direct on purpose
         await teardown(keepTun: true)
         await tailnet.useExit("")
         let s = store.settings()
@@ -368,7 +395,8 @@ final class TunnelController {
     }
 
     private func endPause() async {
-        pauseTask?.cancel(); pauseTask = nil
+        // Only forgotten, not cancelled: this may run in it, and a cancelled connect() gives up waiting for an exit node.
+        pauseTask = nil
         store.setPausedUntil(nil)
         log.info("pause over: connecting")
         await connect()
@@ -420,6 +448,7 @@ final class TunnelController {
         }
         tailnetDnsKey = tailnetOnlyKey()
         try await provider.setTunnelNetworkSettings(ns)
+        capturing = false
         settingsApplied = true
         tunFd = rp_find_tun_fd()
         if tunFd < 0 { throw UserError("Couldn't find the tunnel interface") }
@@ -594,7 +623,12 @@ final class TunnelController {
 
     func update(_ f: (inout TunnelStatus) -> Void) {
         let before = status
-        f(&status)
+        var next = status
+        f(&next)
+        // While the connection is down nothing leaves the phone as long as the routes capture it, gate open or not.
+        if next.phase == .PROXY_DOWN { next.trafficBlocked = capturing }
+        else if before.phase == .PROXY_DOWN && next.phase == .CONNECTED && !light { next.trafficBlocked = !gateOpen }
+        status = next
         if status.phase != before.phase || status.message != before.message || status.exitIp != before.exitIp ||
             status.report != before.report || status.trafficBlocked != before.trafficBlocked || status.checking != before.checking {
             store.saveStatus(status)
@@ -646,12 +680,20 @@ final class TunnelController {
             tun: "\(s.bypassLan)",
             upstream: [s.provider.rawValue, cs.protocol.rawValue, "\(cs.sticky)", "\(cs.lifetimeMinutes)",
                        cs.gateway(s.provider).map { "\($0.host):\($0.port)" } ?? "", acc?.username ?? "", acc?.password ?? "",
-                       "\(s.chainEnabled)", s.vpnExit, vpn, s.proxyType.rawValue, st, s.activeChain,
-                       s.chain.hops.map(\.kind.rawValue).joined(separator: ">"), s.chain.hop(.EXIT)?.exitNode ?? "",
-                       s.dnsAddresses(s.chain).joined(separator: ","),
+                       s.proxyType.rawValue, st,
                        // The residential place: a pushed or edited chain can change only that (the pickers apply it
                        // themselves and store the new keys, so one change is one update).
-                       s.chain.hop(.PROXY) != nil && s.proxyType == .RESIDENTIAL ? s.sessionKey : ""].joined(separator: "\u{1}"))
+                       s.chain.hop(.PROXY) != nil && s.proxyType == .RESIDENTIAL ? s.sessionKey : ""].joined(separator: "\u{1}"),
+            chain: ["\(s.chainEnabled)", s.vpnExit, vpn, s.activeChain,
+                    s.chain.hops.map(\.kind.rawValue).joined(separator: ">"), s.chain.hop(.EXIT)?.exitNode ?? "",
+                    s.dnsAddresses(s.chain).joined(separator: ",")].joined(separator: "\u{1}"))
+    }
+
+    /// The upstream is (re)built from the settings as they are now. The routes aren't: a routing change made at the same
+    /// time stays pending, and `applySettings` reconnects for it.
+    private func markBuilt() {
+        let now = keys()
+        builtWith = Keys(tun: builtWith?.tun ?? now.tun, upstream: now.upstream, chain: now.chain)
     }
 
     /// Settings saved by the app (debounced, so typing in a field rebuilds once).
@@ -688,14 +730,23 @@ final class TunnelController {
             await connect()
             return
         }
-        guard let built = builtWith, status.isActive else { return }
+        guard let built = builtWith, status.isActive else {
+            // Waiting to reconnect after a failure: the change may be what was missing (an account, a VPN login), or turn
+            // the kill switch on while traffic goes direct. Now, not when the backoff is over.
+            if let t = retryTask, status.phase == .PROXY_DOWN {
+                t.cancel(); retryTask = nil; retries = 0
+                log.info("settings changed, reconnecting now")
+                await connect()
+            }
+            return
+        }
         if upstreamUp { await rules.apply() }
         let check = checkKey(store.settings())
         if check != builtCheck {
             builtCheck = check
             // Warn only ↔ block, the threshold and checks on / off decide whether the current IP's traffic goes
             // through: check again now.
-            if built.upstream == keys().upstream && built.tun == keys().tun {
+            if built == keys() {
                 log.info("IP check settings changed, re-checking")
                 launchCheck(force: false)
                 return
@@ -705,17 +756,21 @@ final class TunnelController {
         if now.tun != built.tun {
             log.info("routing settings changed, reapplying")
             await connect()
-        } else if now.upstream != built.upstream {
+        } else if now != built {
             log.info("connection settings changed, rebuilding upstream")
-            await lock.run {
-                guard running else { return }
-                builtWith = now
-                await blockTraffic()
-                update { $0.phase = .CONNECTING; $0.exitIp = nil; $0.report = nil; $0.message = "Applying new settings…" }
-                if await reloadChain(), await rebuild() { update { $0.phase = .CONNECTED; $0.message = nil } }
-            }
+            await lock.run { await rebuildChain() }
             launchCheck(force: false)
         }
+    }
+
+    /// Rebuilds the whole chain from the settings, traffic blocked until its exit IP is checked. Under the lock.
+    private func rebuildChain() async {
+        guard running else { return }
+        markBuilt()
+        handshakeRepairs = 0
+        await blockTraffic()
+        update { $0.phase = .CONNECTING; $0.exitIp = nil; $0.report = nil; $0.message = "Applying new settings…" }
+        if await reloadChain(), await rebuild() { update { $0.phase = .CONNECTED; $0.message = nil } }
     }
 
     /// New or removed API keys change which sources a report has: re-check the current IP right away.
@@ -731,9 +786,14 @@ final class TunnelController {
     /// Connects (or reconnects). `started` is the startTunnel completion: called once the tunnel's network settings
     /// are applied (traffic captured) or with the error that stopped it.
     func connect(started: ((Error?) -> Void)? = nil) async {
+        if started != nil && stopped {
+            // iOS starts a tunnel it stopped before in the same process.
+            stopped = false
+            tailnet.bind()
+        }
         if let until = store.pausedUntil() {
             // Paused (a retry, an extension restart, on-demand): stay paused until it ends by itself.
-            await lock.run { await enterPause(until, started: started) }
+            await lock.run { if !stopped { await enterPause(until, started: started) } }
             return
         }
         if store.settings().directLight {
@@ -741,6 +801,7 @@ final class TunnelController {
             log.info("Direct with the tailnet runs light only without the kill switch's includeAllNetworks: full tunnel until the app restarts it")
         }
         await lock.run {
+            guard !stopped else { return }
             // Network settings stay applied (same utun) across a reconnect, so nothing leaks meanwhile.
             await teardown(keepTun: true)
             let s0 = store.settings()
@@ -753,13 +814,12 @@ final class TunnelController {
             bypassLan = s.bypassLan
             let chain = s.chain
             if chain.hop(.EXIT) != nil && !s.tailnet.enabled {
-                return fail("Turn on the tailnet (Settings → Tailnet) to use an exit node", started)
+                return await failUnbuilt("Turn on the tailnet (Settings → Tailnet) to use an exit node", started)
             }
             var p: Profile?
             if chain.hop(.PROXY) != nil {
                 guard let acc = store.account(s.provider), acc.ready(s.proxyType) else {
-                    return fail(s.proxyType == .RESIDENTIAL ? "Add your \(s.provider.label) account first"
-                                    : "Add your \(s.provider.label) \(s.proxyType.shortLabel) proxies first (Settings → Providers)", started)
+                    return await failUnbuilt(Self.noAccount(s), started)
                 }
                 p = Profile(account: acc, settings: s)
             }
@@ -786,7 +846,7 @@ final class TunnelController {
                 return fail("Couldn't set up the VPN interface: \(error.localizedDescription)", started)
             }
             started?(nil)
-            workers = [Task { await self.statsLoop() }, Task { await self.healthLoop() }, Task { await self.balanceLoop() }]
+            workers = [Task { await self.statsLoop() }, Task { await self.healthLoop() }, Task { await self.exitWatchLoop() }, Task { await self.balanceLoop() }]
             startPathMonitor()
             guard await reloadChain() else { return }
             do {
@@ -807,13 +867,33 @@ final class TunnelController {
         launchCheck(force: false)
     }
 
+    private static func noAccount(_ s: AppSettings) -> String {
+        s.proxyType == .RESIDENTIAL ? "Add your \(s.provider.label) account first"
+            : "Add your \(s.provider.label) \(s.proxyType.shortLabel) proxies first (Settings → Providers)"
+    }
+
+    /// connect() found nothing it could build. On a running tunnel (a retry, the end of a pause) the routes still have to
+    /// follow the kill switch: after a pause they let everything out, and "traffic blocked" would be untrue.
+    private func failUnbuilt(_ message: String, _ started: ((Error?) -> Void)?) async {
+        if started == nil && capturing != blocking {
+            do { try await applyNetworkSettings(bypassLan: bypassLan, capture: blocking) } catch {
+                log.warning("network settings: \(error.localizedDescription)")
+            }
+        }
+        fail(started != nil || capturing ? message : "\(message) — traffic goes direct", started)
+    }
+
     /// The tunnel stops (the user, iOS): proxy and tailnet node both.
     func disconnect() async {
+        stopped = true
         // A deliberate stop is never a crash: the marker goes before anything that could hang until iOS kills us.
         tailnet.stopping()
         retryTask?.cancel(); retryTask = nil; retries = 0
         pauseTask?.cancel(); pauseTask = nil
+        restartHold = false
         await lock.run { await teardown(keepTun: false) }
+        // A connect that was failing meanwhile may have scheduled another try.
+        retryTask?.cancel(); retryTask = nil
         await tailnet.unbind()
     }
 
@@ -831,6 +911,7 @@ final class TunnelController {
             ns.ipv4Settings = v4
             ns.ipv6Settings = v6
             try await provider.setTunnelNetworkSettings(ns)
+            capturing = false
             return
         }
         v4.includedRoutes = [NEIPv4Route.default()]
@@ -858,6 +939,7 @@ final class TunnelController {
         dns.matchDomains = [""]
         ns.dnsSettings = dns
         try await provider.setTunnelNetworkSettings(ns)
+        capturing = true
         settingsApplied = true
         tunFd = rp_find_tun_fd()
         if tunFd < 0 { throw UserError("Couldn't find the tunnel interface") }
@@ -896,8 +978,43 @@ final class TunnelController {
             // Never fall back to an unchained connection: that would show the real IP to the proxy.
             update { $0.chainName = nil }
             chainBroken = true
-            return await onProxyFailure(UserError("VPN: \(error.localizedDescription)"))
+            chainError = "VPN: \(error.localizedDescription)"
+            // Nor on the chain that ran before: its probe and IP check would pass and open the gate under the new name.
+            await dropChain()
+            return await onProxyFailure(UserError(chainError))
         }
+    }
+
+    /// Stops the active chain in the relay, which then refuses connections (hev, the relay's port and tailnet connections
+    /// stay). For a chain that can't be built: what ran before must not carry traffic in its place.
+    private func dropChain() async {
+        upstreamUp = false
+        relayPort = 0
+        gateOpen = false
+        _ = try? await Bridge.call("stopChain")
+    }
+
+    /// The Mullvad server list: the saved one at once, refreshed in the background every 6 h. Asking first held up every
+    /// rebuild for as long as the API took to time out where it's blocked.
+    private func mullvadRelays() async throws -> [MullvadRelay] {
+        let saved = store.cachedRelays()
+        guard !saved.isEmpty else {
+            let list = try await mullvadClient.relays()
+            store.saveRelays(list)
+            relaysAskedAt = Date()
+            return list
+        }
+        if Date().timeIntervalSince(relaysAskedAt) > 6 * 3600 {
+            relaysAskedAt = Date()
+            Task { [weak self] in
+                guard let self else { return }
+                do { self.store.saveRelays(try await self.mullvadClient.relays()) } catch {
+                    // Again in 5 minutes.
+                    self.relaysAskedAt = Date().addingTimeInterval(-6 * 3600 + 300)
+                }
+            }
+        }
+        return saved
     }
 
     private var mullvadClient: MullvadClient { MullvadClient { try await Bridge.fetch($0) } }
@@ -919,14 +1036,7 @@ final class TunnelController {
                 acc = try await mullvadClient.login(c.number, existing: c.device)
                 store.saveMullvad(acc)
             }
-            var relays: [MullvadRelay]
-            do {
-                relays = try await mullvadClient.relays()
-                store.saveRelays(relays)
-            } catch {
-                relays = store.cachedRelays()
-                if relays.isEmpty { throw error }
-            }
+            let relays = try await mullvadRelays()
             // Same server for this install every time; installs sharing the device land on different ones.
             guard let relay = Mullvad.pickRelay(code, relays, slot: store.vpnSlot()) else { throw UserError("No Mullvad server matches “\(code)”") }
             return ("Mullvad \(relay.city) · \(relay.hostname)", Mullvad.wgQuick(acc!.device!, relay))
@@ -966,12 +1076,30 @@ final class TunnelController {
 
     /// New sticky session (and/or new location / selected proxy from settings) while keeping the TUN up. ISP and
     /// mobile proxies have no session: the selected proxy is (re)applied.
-    private func switchSession(_ sessionId: String) async {
+    /// `gen`: the `gateGen` an automatic switch was decided at; it's dropped when traffic was blocked since (another
+    /// chain, a rebuild), or it would replace that connection's session.
+    private func switchSession(_ sessionId: String, gen: Int? = nil) async {
         await lock.run {
             guard profile != nil else { return }
+            if let gen, gen != gateGen { return }
+            if let built = builtWith, keys().chain != built.chain {
+                // The chain changed a moment ago and isn't built yet (settings are debounced). Swapping the proxy on the
+                // old chain would run the new one without its VPN or exit node.
+                log.info("the chain changed meanwhile: rebuilding it")
+                // The same place (only the VPN, or a Mullvad login just now): the new session still applies.
+                if keys().upstream == built.upstream {
+                    store.updateSettings(notify: false) { if $0.proxyType == .RESIDENTIAL { $0 = $0.withSession(sessionId) } }
+                }
+                await rebuildChain()
+                return
+            }
             await blockTraffic()
             let s = store.updateSettings(notify: false) { if $0.proxyType == .RESIDENTIAL { $0 = $0.withSession(sessionId) } }
-            guard let acc = store.account(s.provider), acc.ready(s.proxyType) else { return }
+            guard let acc = store.account(s.provider), acc.ready(s.proxyType) else {
+                await dropChain()
+                _ = await onProxyFailure(UserError(Self.noAccount(s)))
+                return
+            }
             let p = Profile(account: acc, settings: s, sessionId: sessionId)
             profile = p
             update {
@@ -979,7 +1107,7 @@ final class TunnelController {
                 $0.profileId = profileKey(p)
                 $0.profileName = displayName(p, s)
             }
-            builtWith = keys()
+            markBuilt()
             do {
                 if upstreamUp {
                     // Same VPN and listeners; the relay drops connections of the old session.
@@ -989,6 +1117,8 @@ final class TunnelController {
                 }
                 update { $0.phase = .CONNECTED; $0.message = nil }
             } catch {
+                // Not on with the old session: the health loop rebuilds.
+                await dropChain()
                 _ = await onProxyFailure(error)
             }
         }
@@ -1011,7 +1141,12 @@ final class TunnelController {
                 return false
             }
         }
-        guard let acc = store.account(s.provider), acc.ready(s.proxyType) else { return false }
+        guard let acc = store.account(s.provider), acc.ready(s.proxyType) else {
+            log.warning("upstream restart failed: no usable \(s.provider.label) account")
+            await dropChain()
+            _ = await onProxyFailure(UserError(Self.noAccount(s)))
+            return false
+        }
         if s.proxyType == .RESIDENTIAL && s.connection.sticky && s.sessionId.isEmpty {
             // E.g. back from ISP / mobile: never run a sticky profile without a session (every connection a new IP).
             s = store.updateSettings(notify: false) { $0 = $0.withSession(Presets.newSessionId()) }
@@ -1033,7 +1168,7 @@ final class TunnelController {
     /// traffic go direct and reconnect with backoff. Either way the tunnel stays on. True if the plumbing stays up.
     private func onProxyFailure(_ e: Error) async -> Bool {
         let msg = describe(e)
-        if killSwitch {
+        if blocking {
             update { $0.phase = .PROXY_DOWN; $0.checking = false; $0.message = "\(msg) — traffic blocked" }
             return true
         }
@@ -1044,7 +1179,7 @@ final class TunnelController {
             guard let self else { return }
             await self.lock.run {
                 guard self.connGen == g, self.running else { return }
-                if self.killSwitch {
+                if self.blocking {
                     // Turned on meanwhile: stay up, blocked.
                     self.update { $0.phase = .PROXY_DOWN; $0.checking = false; $0.message = "\(msg) — traffic blocked" }
                     return
@@ -1053,7 +1188,7 @@ final class TunnelController {
                 do { try await self.applyNetworkSettings(bypassLan: self.bypassLan, capture: false) } catch {
                     log.warning("couldn't release traffic: \(error.localizedDescription)")
                 }
-                self.fail("\(msg) — traffic goes direct (kill switch is off)", nil, blocked: false)
+                self.fail(self.capturing ? msg : "\(msg) — traffic goes direct (kill switch is off)", nil)
             }
         }
         return false
@@ -1071,6 +1206,7 @@ final class TunnelController {
         hev.stop()
         _ = try? await Bridge.call("stop")
         upstreamUp = false
+        relayPort = 0
         chainConfig = nil; chainParsed = nil; chainBroken = false
         profile = nil
         running = false
@@ -1088,7 +1224,7 @@ final class TunnelController {
     /// Before the tunnel is up (`started` given), the error goes to iOS and the tunnel doesn't start. After that the
     /// tunnel stays on: PROXY_DOWN "… — retrying" and a reconnect with backoff (5 s … 2 min, forever). Only the user
     /// (Disconnect, iOS Settings) turns it off.
-    private func fail(_ message: String, _ started: ((Error?) -> Void)?, blocked: Bool = true) {
+    private func fail(_ message: String, _ started: ((Error?) -> Void)?) {
         if let started {
             log.warning("failed: \(message) (stopping)")
             status = TunnelStatus(phase: .ERROR, message: message)
@@ -1098,7 +1234,7 @@ final class TunnelController {
         }
         let repairs = status.repairs
         status = TunnelStatus(phase: .PROXY_DOWN, message: "\(message) — retrying")
-        update { $0.trafficBlocked = blocked; $0.repairs = repairs }
+        update { $0.trafficBlocked = capturing; $0.repairs = repairs }
         scheduleRetry()
     }
 
@@ -1135,9 +1271,10 @@ final class TunnelController {
     private var loggedBufferCap = false
 
     private func startUpstream(_ p: Profile?, restartEngine: Bool = false) async throws {
-        if chainBroken { throw UserError("VPN is not available") }
+        if chainBroken { await dropChain(); throw UserError(chainError.isEmpty ? "VPN is not available" : chainError) }
         if restartEngine || hev.died { hev.stop() }
-        upstreamUp = false
+        // The old chain goes first: building the new one can take a while (an exit node) or fail.
+        await dropChain()
         // The active chain's hops in order (shared/FORMAT.md → Chains); the bridge never runs a shorter one.
         let chain = store.settings().chain
         var hops: [[String: Any]] = []
@@ -1167,11 +1304,12 @@ final class TunnelController {
             loggedBufferCap = true
             if capped { log.info("VPN: TCP buffers capped") } else { log.warning("VPN: TCP buffers not capped (wireguard-go changed?)") }
         }
-        if gateOpen { _ = try? await Bridge.call("gate", ["open": true]) }
+        // The gate stays closed (the bridge closed it): whoever rebuilds checks the exit IP next, and that opens it.
         // Same credentials: the bridge keeps the running front (same port). New ones only for a new hev.
         if !hev.running { socksUser = randomId(16); socksPass = randomId(24) }
         let socks = try await Bridge.call("socks", ["user": socksUser, "pass": socksPass, "lanDirect": bypassLan])
         guard let port = socks["port"] as? Int else { throw UserError("Relay didn't start") }
+        relayPort = port
         upstreamUp = true
         // Rule chains riding the active chain's VPN need its new tunnel; the rest only follow settings changes.
         await rules.apply(force: rules.sharesVpn)
@@ -1182,16 +1320,64 @@ final class TunnelController {
         hev.start(fd: tunFd, socksPort: port, user: socksUser, pass: socksPass)
     }
 
-    /// Closes the gate and drops apps' open connections: the exit IP is new or not (yet) known to be clean.
-    private func blockTraffic() async {
+    /// The packet engine carries apps' traffic: hev runs on the utun, attached to the relay's current port.
+    private var engineReady: Bool {
+        tunFd >= 0 && hev.running && !hev.died && relayPort > 0 && hev.socksPort == relayPort
+    }
+
+    /// Starts hev when the upstream is up but the engine isn't (the utun wasn't found, its thread ended). Under the
+    /// lock. False when it still isn't running.
+    private func ensureEngine() async -> Bool {
+        guard running, upstreamUp, relayPort > 0 else { return false }
+        if engineReady { return true }
+        hev.stop()
+        if tunFd < 0 { tunFd = rp_find_tun_fd() }
+        guard tunFd >= 0 else {
+            log.warning("tunnel engine: the tunnel interface wasn't found")
+            return false
+        }
+        hev.start(fd: tunFd, socksPort: relayPort, user: socksUser, pass: socksPass)
+        // A thread that can't start ends at once.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        if engineReady { log.info("tunnel engine started") } else { log.warning("tunnel engine didn't start") }
+        return engineReady
+    }
+
+    private static let handshakeReason = "VPN handshake lost"
+    private static let engineDownMessage = "Tunnel engine didn't start — traffic blocked, retrying"
+    /// Shown after one failed periodic probe while a quick second one confirms (S10).
+    private static let confirmMessage = "Checking the connection…"
+
+    /// The user's Restart (Home): the whole tunnel again (engine, relay, chain, checks) in this extension. The network
+    /// settings stay applied (same utun, traffic captured) and the gate stays closed until the new IP is checked, as
+    /// with any reconnect; the VPN is never turned off. The tailnet node keeps running. Its own task: connect() tears
+    /// down the workers.
+    func restart() {
+        log.info("restart: user")
+        restartHold = true
+        retryTask?.cancel(); retryTask = nil; retries = 0
+        // The exit node's path runs through the tailnet node: a node that hangs would survive the restart.
+        let node = store.settings().chain.hop(.EXIT) != nil
+        Task { [weak self] in
+            if node { await self?.tailnet.restart() }
+            await self?.connect()
+        }
+    }
+
+    /// Closes the gate and drops apps' open connections: the exit IP is new or not (yet) known to be clean. Returns
+    /// this block's generation (reading `gateGen` after the await could get a later block's).
+    @discardableResult
+    private func blockTraffic() async -> Int {
         gateOpen = false
         gateGen += 1
+        let gen = gateGen
         cleanIp = nil
         waitingForUser = false
         update { $0.ipWarning = nil }
         _ = try? await Bridge.call("gate", ["open": false])
         if status.trafficBlocked != true { log.info("gate closed") }
         update { $0.trafficBlocked = true }
+        return gen
     }
 
     /// `gen`: the `gateGen` the caller's check started from; nil only for callers that decided on the current state.
@@ -1203,6 +1389,7 @@ final class TunnelController {
         }
         cleanIp = ip
         waitingForUser = false
+        restartHold = false
         gateOpen = true
         _ = try? await Bridge.call("gate", ["open": true])
         if status.trafficBlocked { log.info("gate open for \(ip ?? "unchecked IP")") }
@@ -1219,14 +1406,22 @@ final class TunnelController {
             let ifaces = path.availableInterfaces.map(\.name).filter { !$0.hasPrefix("utun") && !$0.hasPrefix("ipsec") }
             Task { @MainActor in
                 guard let self else { return }
-                if path.status != .satisfied { lost = true; return }
+                if path.status != .satisfied { lost = true; self.online = false; return }
+                self.online = true
                 // The first update just lists what's there; a different network after one, or after a loss, is a switch.
                 let switched = !lastIfaces.isEmpty && (lost || ifaces.first != lastIfaces.first)
-                self.tailnet.networkChanged(iface: ifaces.first, switched: switched)
+                // Connected without a network, and now there is one: try at once instead of waiting for a backoff.
+                let arrived = lastIfaces.isEmpty && lost
+                self.tailnet.networkChanged(iface: ifaces.first, switched: switched || arrived)
                 // Joining or leaving the network a subnet route covers (home Wi-Fi) changes which routes the tunnel
                 // takes (`tailnetRoutes`); the interface's address may come a moment after the path, so look again.
                 self.localNetworkChanged()
                 Task { @MainActor [weak self] in try? await Task.sleep(nanoseconds: 3_000_000_000); self?.localNetworkChanged() }
+                if arrived && !self.tailnetOnly {
+                    log.info("network is back (\(ifaces.first ?? "?"))")
+                    pending?.cancel()
+                    pending = Task { try? await Task.sleep(nanoseconds: 2_000_000_000); if !Task.isCancelled { await self.repair("network is back", force: true, probeFirst: true) } }
+                }
                 if switched {
                     log.info("network switched to \(ifaces.first ?? "?")")
                     if self.tailnetOnly {
@@ -1248,7 +1443,7 @@ final class TunnelController {
     /// Device woke up: sockets may be stale.
     func wake() {
         if status.phase == .PAUSED {
-            if store.pausedUntil() == nil { Task { await self.endPause() } }
+            if store.pausedUntil() == nil, let t = pauseTask { t.cancel(); Task { await self.endPause() } }
             return
         }
         guard status.isActive, !light else { return }
@@ -1280,13 +1475,30 @@ final class TunnelController {
         // "proxy down"; the repair starts a fresh one.
         checkTask?.cancel()
         let mullvad: Bool = { if case .mullvad = VpnExit.parse(store.settings().vpnExit) { return true }; return false }()
+        let g = connGen
         await lock.run {
-            guard running else { return }
+            // A reconnect meanwhile: this repair was for a connection that's gone.
+            guard running, connGen == g else { return }
+            // The rebuilt chain may come out at another IP: apps wait for its check.
+            await blockTraffic()
             if chainConfig != nil && mullvad && reason.hasPrefix("VPN") { await verifyMullvadDevice() }
+            if reason == Self.handshakeReason && online {
+                // The same server is chosen every time: one that's gone would be tried forever.
+                handshakeRepairs += 1
+                if handshakeRepairs > 2, nextVpnServer() {
+                    handshakeRepairs = 0
+                    log.info("VPN: this server doesn't answer, switching to another one of the location")
+                }
+            }
             chainBroken = false
+            markBuilt()
             guard await reloadChain() else { return }
-            builtWith = keys()
             if await rebuild(restartEngine: reason.hasPrefix(Self.engineReason)) {
+                let ready = engineReady ? true : await ensureEngine()
+                guard ready else {
+                    update { $0.phase = .PROXY_DOWN; $0.message = Self.engineDownMessage }
+                    return
+                }
                 update {
                     $0.phase = .CONNECTED
                     if retry { $0.message = nil } else { $0.repairs += 1; $0.message = "Connection repaired (\(reason))" }
@@ -1294,6 +1506,7 @@ final class TunnelController {
             }
         }
         launchCheck(force: false)
+        rules.lookSoon()
     }
 
     // MARK: background work
@@ -1383,11 +1596,10 @@ final class TunnelController {
         var lastPing = Date.distantPast
         var lastExitPing = Date.distantPast
         var seenOk = 0, seenFail = 0
+        var flows = FlowOutcomes()
         var failingSince: Date?
         var failsInStreak = 0
-        var quietSince: Date?
-        var appUpAtQuiet: Int64 = 0
-        var acceptedAtQuiet = -1
+        var engine = EngineWatch()
         var engineDeadLogged = false
         var staleSeen = 0
         var staleLoggedAt = Date.distantPast
@@ -1406,15 +1618,19 @@ final class TunnelController {
             var suspect: String?
 
             let st = upstreamUp ? ((try? await Bridge.call("status")) ?? [:]) : [:]
-            // 1. Real traffic: only failures and no successes for 20 s means apps have no internet.
+            // 1. Real traffic: only failures and no successes for 20 s means apps have no internet. A success is a
+            //    connection that got a reply (`answered`), not a dial the proxy accepted (`conns`): proxies accept
+            //    CONNECTs to sites that never answer (stability review S2). Failures: dials that failed, and
+            //    connections that sent data and got nothing back within 20 s (`unanswered`).
             let ok = st["conns"] as? Int ?? seenOk, failed = st["connFails"] as? Int ?? seenFail
-            let newOk = max(0, ok - seenOk), newFail = max(0, failed - seenFail)
+            let newFail = failed >= seenFail ? failed - seenFail : failed // the bridge restarts its counters with each upstream start
             seenOk = ok; seenFail = failed
-            if newOk > 0 {
+            let outcome = flows.delta(answered: st["answered"] as? Int, unanswered: st["unanswered"] as? Int)
+            if outcome.answered > 0 {
                 failingSince = nil; failsInStreak = 0; failedRepairs = 0
-            } else if newFail > 0 {
+            } else if newFail + outcome.unanswered > 0 {
                 if failingSince == nil { failingSince = now }
-                failsInStreak += newFail
+                failsInStreak += newFail + outcome.unanswered
             }
             if !gateOpen { failingSince = nil; failsInStreak = 0 }
             if let since = failingSince, now.timeIntervalSince(since) > 20, failsInStreak >= 3, (st["failedHosts"] as? Int ?? 0) >= 2 {
@@ -1430,17 +1646,17 @@ final class TunnelController {
                 suspect = "\(Self.engineReason) stopped"
             } else if hev.running, let accepted = st["socksAccepted"] as? Int {
                 engineDeadLogged = false
-                let open = st["socksOpen"] as? Int ?? 0
-                let appUp = hevLast.1 // apps' upload: packets hev read from the TUN
-                if accepted != acceptedAtQuiet || open > 0 || !gateOpen || quietSince == nil {
-                    quietSince = now; acceptedAtQuiet = accepted; appUpAtQuiet = appUp
-                } else if now.timeIntervalSince(quietSince!) > 30 {
-                    if appUp - appUpAtQuiet > 8_000 {
-                        log.info("tunnel engine: apps sent \(appUp - appUpAtQuiet) B in \(Int(now.timeIntervalSince(quietSince!))) s, no relay connection")
-                        suspect = "\(Self.engineReason) stalled"
-                    }
-                    quietSince = nil
+                // An open but idle connection is no sign of life (it hid an engine that stopped passing new
+                // connections, S6): only new relay connections or bytes moving through the relay are.
+                let relayBytes = ["up", "down", "tailnetUp", "tailnetDown", "rulesUp", "rulesDown"]
+                    .reduce(Int64(0)) { $0 + Int64(st[$1] as? Int ?? 0) }
+                // hevLast.1: apps' upload, packets hev read from the TUN.
+                if let sent = engine.observe(now: now, accepted: accepted, relayBytes: relayBytes, appUp: hevLast.1, gateOpen: gateOpen) {
+                    log.info("tunnel engine: apps sent \(sent) B with no new relay connection or relay traffic")
+                    suspect = "\(Self.engineReason) stalled"
                 }
+            } else {
+                engine.reset()
             }
             if let stale = st["staleFakeIps"] as? Int, stale < staleSeen { staleSeen = stale } // new front, new count
             if let stale = st["staleFakeIps"] as? Int, stale > staleSeen, now.timeIntervalSince(staleLoggedAt) > 60 {
@@ -1473,7 +1689,8 @@ final class TunnelController {
                     }
                 }
                 let age = st["handshakeAgeSec"] as? Int
-                if (age == nil && now.timeIntervalSince(chainStartedAt) > 20) || (age ?? 0) > 200 { suspect = "VPN handshake lost" }
+                if (age == nil && now.timeIntervalSince(chainStartedAt) > 20) || (age ?? 0) > 200 { suspect = Self.handshakeReason }
+                else if age != nil { handshakeRepairs = 0 }
                 if now.timeIntervalSince(lastPing) > 10, let target = chain.pingTarget {
                     lastPing = now
                     if let r = try? await Bridge.call("vpnPing", ["ip": target]), let ms = r["ms"] as? Int { update { $0.vpnPingMs = ms } }
@@ -1500,22 +1717,37 @@ final class TunnelController {
             let backoff = min(5.0 * Double(fails + 1), interval)
             if !upstreamUp {
                 // Upstream never came up (e.g. no network / VPN down at connect): keep retrying.
-                if down && now.timeIntervalSince(lastProbe) >= backoff {
+                // Whatever the phase says (a mobile "New IP" sets it by itself): nobody else brings it up.
+                if !lock.busy && now.timeIntervalSince(lastProbe) >= backoff {
                     lastProbe = now; fails += 1
                     await repair("retrying", force: true)
                 }
                 continue
             }
-            if suspect == nil && now.timeIntervalSince(lastProbe) < (down ? backoff : interval) { continue }
+            // After one failed probe, confirm quickly (backoff: 10 s) instead of a whole interval later (S10).
+            if suspect == nil && now.timeIntervalSince(lastProbe) < (down || fails > 0 ? backoff : interval) { continue }
             lastProbe = now
+            let gen = gateGen
             do {
                 let r = try await Bridge.call("probe")
+                if Task.isCancelled { return }
+                guard upstreamUp else { continue } // stopped meanwhile (a rebuild): this answer is the old chain's
                 fails = 0; deadExitProbes = 0
-                // Upstream up but hev never started (e.g. the utun wasn't found): start it.
-                if !hev.running && !hev.died && running { await lock.run { _ = await rebuild() } }
+                if status.message == Self.confirmMessage { update { $0.message = nil } }
+                // The proxy answers, but apps go through hev: without it nothing is "reachable again" (S1). Retried
+                // every few seconds (`down`) until it runs.
+                if !engineReady && !hev.died {
+                    let started = await lock.run { await ensureEngine() }
+                    if Task.isCancelled { return }
+                    if !started {
+                        update { $0.phase = .PROXY_DOWN; $0.message = Self.engineDownMessage }
+                        continue
+                    }
+                }
                 if status.phase == .PROXY_DOWN {
                     update { $0.phase = .CONNECTED; $0.message = "Proxy reachable again" }
-                    if (status.exitIp == nil || !gateOpen) && checkTask == nil { launchCheck(force: false) }
+                    // The exit may have changed during the outage, whatever the gate says.
+                    if checkTask == nil { launchCheck(force: false) }
                 }
                 update { $0.latencyMs = r["ms"] as? Int }
                 if let s = suspect {
@@ -1524,24 +1756,56 @@ final class TunnelController {
                     await repair(s, force: hev.died)
                 }
             } catch {
+                if Task.isCancelled { return }
+                guard upstreamUp, gen == gateGen else { continue } // rebuilt meanwhile: the old chain's failure
                 fails += 1
                 let code = (error as? BridgeError)?.code
                 // The proxy logged us in but couldn't reach the probe target: the sticky session's exit node is gone.
                 // Repairs and reconnects reuse the same session, so they'd never get past it.
                 deadExitProbes = code == "refused" ? deadExitProbes + 1 : 0
-                if deadExitProbes >= 2, profile?.sticky == true {
+                if deadExitProbes >= 2, profile?.sticky == true, !store.settings().ipLocked {
                     log.info("exit node not answering (\(error.localizedDescription)), switching to a new session")
                     deadExitProbes = 0; fails = 0
-                    await switchSession(Presets.newSessionId())
+                    await switchSession(Presets.newSessionId(), gen: gen)
                     update { $0.message = "Exit IP stopped working — switched to a new one" }
                     launchCheck(force: false)
                     continue
                 }
                 let auth = code == "auth"
+                if fails == 1 && !auth && !down && suspect == nil {
+                    // One failed probe isn't an outage yet: say so and check again shortly.
+                    log.info("probe failed (\(error.localizedDescription)), checking again shortly")
+                    update { $0.message = Self.confirmMessage }
+                }
                 if fails >= 2 || auth || down || suspect != nil {
                     if !(await onProxyFailure(error)) { return }
                     if !auth && (fails % 3 == 0 || suspect != nil) { await repair(suspect ?? "proxy unreachable", force: fails % 3 == 0) }
                 }
+            }
+        }
+    }
+
+    /// Every 5 minutes: is the exit IP still the one that was checked? A provider can move a sticky session to another
+    /// IP with every probe still passing. Quiet (no "checking"); failures are the health loop's business.
+    private func exitWatchLoop() async {
+        var watch = ExitWatch()
+        var wait: UInt64 = 300
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
+            if Task.isCancelled { return }
+            wait = 300
+            guard status.phase == .CONNECTED, gateOpen, upstreamUp, checkTask == nil, let clean = cleanIp,
+                  let p = profile, p.sticky || p.isStatic, store.settings().recheckOnConnect else { watch = ExitWatch(); continue }
+            let gen = gateGen
+            guard let ip = try? await exitIp() else { continue }
+            if Task.isCancelled { return }
+            guard gen == gateGen, checkTask == nil else { watch = ExitWatch(); continue }
+            switch watch.found(ip, checked: clean) {
+            case .confirm: wait = 10
+            case .changed:
+                log.info("the exit IP changed from \(clean) to \(ip): checking it")
+                launchCheck(force: false)
+            case .none, .failed: break
             }
         }
     }
@@ -1597,7 +1861,8 @@ final class TunnelController {
     }
 
     /// Switches to the next proxy of the same type that isn't in `skip` (wrapping around); false when there is none.
-    private func nextStatic(_ cur: StaticProxy, skip: Set<String>) async -> Bool {
+    private func nextStatic(_ cur: StaticProxy, skip: Set<String>, gen: Int? = nil) async -> Bool {
+        if let gen, gen != gateGen { return true } // another connection took over: nothing to switch, not "none left"
         let s = store.settings()
         let list = store.account(s.provider)?.proxies(cur.type) ?? []
         guard !list.isEmpty else { return false }
@@ -1606,7 +1871,7 @@ final class TunnelController {
         guard let next = (1...n).map({ list[(i + $0 + n) % n] }).first(where: { $0.id != cur.id && !skip.contains($0.id) }) else { return false }
         log.info("switching to \(cur.type.rawValue) proxy \(next.label)")
         store.updateSettings(notify: false) { $0.proxyId = next.id }
-        await switchSession("")
+        await switchSession("", gen: gen)
         return true
     }
 
@@ -1697,14 +1962,25 @@ final class TunnelController {
             } catch {
                 if Task.isCancelled { return }
                 update { $0.checking = false }
+                // Rebuilt or switched while it ran: that closed the old connection, nothing failed. Whoever did it checks.
+                guard gen == gateGen, upstreamUp else { return }
                 _ = await onProxyFailure(error)
                 return
             }
             if Task.isCancelled { return }
-            update {
-                if $0.phase == .PROXY_DOWN { $0.phase = .CONNECTED; $0.message = nil }
-                $0.latencyMs = latency
+            guard upstreamUp else { update { $0.checking = false }; return }
+            update { $0.latencyMs = latency }
+            // The proxy answered our probe, which doesn't use the TUN: green only once the engine carries apps' traffic
+            // too (S1). The health loop keeps starting it and checks again once it runs.
+            if !engineReady {
+                let started = await lock.run { await ensureEngine() }
+                if Task.isCancelled { return }
+                if !started {
+                    update { $0.checking = false; $0.phase = .PROXY_DOWN; $0.message = Self.engineDownMessage }
+                    return
+                }
             }
+            update { if $0.phase == .PROXY_DOWN { $0.phase = .CONNECTED; $0.message = nil } }
             let s = store.settings()
             if !s.recheckOnConnect && !force {
                 // Checks are turned off: nothing to wait for.
@@ -1724,12 +2000,15 @@ final class TunnelController {
             do {
                 let ip = try await exitIp()
                 if Task.isCancelled { return }
+                // Another session or chain meanwhile: this IP was the old one's. Start over with the new one.
+                guard gen == gateGen else { continue }
                 // New IP, or it changed under us (provider ended the session).
-                if ip != cleanIp && p != nil { await blockTraffic(); gen = gateGen }
+                if ip != cleanIp && p != nil { gen = await blockTraffic() }
                 update { $0.exitIp = ip }
                 report = await check(ip, force: force)
             } catch {
                 if Task.isCancelled { return }
+                guard gen == gateGen else { continue }
                 if warnOnly {
                     await allowTraffic(nil, gen: gen)
                     update { $0.checking = false; $0.message = nil; $0.ipWarning = "Couldn't check the IP (\(error.localizedDescription))" }
@@ -1741,6 +2020,7 @@ final class TunnelController {
                 return
             }
             if Task.isCancelled { return }
+            guard gen == gateGen else { continue }
             update { $0.report = report; $0.checking = false }
             if report.verdict == .UNKNOWN {
                 if warnOnly {
@@ -1748,7 +2028,9 @@ final class TunnelController {
                     update { $0.message = nil; $0.ipWarning = "No reputation source answered" }
                     return
                 }
-                update { $0.message = "No reputation source answered — traffic blocked, retrying" }
+                // A re-check of the IP in use: its last verdict stands.
+                let passed = gateOpen && cleanIp == report.ip
+                update { $0.message = passed ? "No reputation source answered; this IP passed its last check" : "No reputation source answered — traffic blocked, retrying" }
                 return
             }
             if report.verdict.severity < s.rotateThreshold.severity {
@@ -1767,7 +2049,7 @@ final class TunnelController {
                 update { $0.message = nil; $0.ipWarning = "IP is \(word)" }
                 return
             }
-            await blockTraffic()
+            let decided = await blockTraffic()
             let st = p.staticProxy
             // ISP IPs are often listed as hosting, which counts as suspicious.
             let hint = st?.type == .ISP && report.verdict == .SUSPICIOUS
@@ -1810,13 +2092,13 @@ final class TunnelController {
                 if mobileLink {
                     let err = await requestMobileIp(st)
                     guard await waitForModem(err) else { return }
-                } else if !(await nextStatic(st, skip: tried)) {
+                } else if !(await nextStatic(st, skip: tried, gen: decided)) {
                     waitingForUser = true
                     update { $0.message = "None of your \(st.type.shortLabel) proxies passed — traffic blocked.\(hint)" }
                     return
                 }
             } else {
-                await switchSession(Presets.newSessionId())
+                await switchSession(Presets.newSessionId(), gen: decided)
             }
         }
     }
@@ -1824,6 +2106,7 @@ final class TunnelController {
     private func exitIp(proxy: Bool = true) async throws -> String {
         var last: Error = UserError("no answer")
         for url in Reputation.ipEcho {
+            if Task.isCancelled { throw CancellationError() }
             do {
                 let r = try await Bridge.fetch(HTTPRequest(url: url), proxy: proxy)
                 guard r.ok else { throw UserError("HTTP \(r.status)") }
@@ -1837,7 +2120,7 @@ final class TunnelController {
     }
 
     func check(_ ip: String, force: Bool) async -> ReputationReport {
-        if !force, let c = reportCache[ip], nowMs() - c.checkedAt < Reputation.reportCacheMs { return c }
+        if !force, let c = reportCache.get(ip, now: nowMs()) { return c }
         let keys = store.apiKeys()
         let results = await withTaskGroup(of: SourceResult.self) { group -> [SourceResult] in
             for src in Reputation.sourceRequests(ip: ip, keys: keys) {
@@ -1859,7 +2142,7 @@ final class TunnelController {
         let order = SourceId.allCases
         let sorted = results.sorted { order.firstIndex(of: $0.source)! < order.firstIndex(of: $1.source)! }
         let report = Reputation.aggregate(ip: ip, results: sorted)
-        reportCache[ip] = report
+        reportCache.put(report)
         return report
     }
 
@@ -1907,6 +2190,9 @@ final class TunnelController {
             // Only a running proxy pauses: a pause from off would turn it on when it ends.
             if status.isActive || status.phase == .PAUSED { await pause(until: PauseRecord.until(minutes: msg.minutes ?? 15)) }
         case .resume: await resume()
+        case .restart:
+            // Only a tunnel that runs (or retries); a paused one stays paused (connect() re-enters the pause).
+            if status.isActive || status.phase == .PAUSED { restart() }
         case .speedTest:
             // Light Direct has no chain: apps go out directly, so the test does too (the extension's own sockets).
             guard upstreamUp || light else { return TunnelReply(status: status, text: "Not connected") }

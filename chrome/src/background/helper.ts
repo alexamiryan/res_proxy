@@ -16,6 +16,10 @@ export interface HelperStatus {
   conns: number
   connFails: number
   failedHosts: number
+  /** Flows that got their first byte back / sent data and got no reply within 20 s (or closed without one), since
+   * start. Absent from helpers older than the stability review (S2): then only the dial outcomes above exist. */
+  answered?: number
+  unanswered?: number
   lastError?: string
   /** EWMA of the proxy handshake round trip in ms. */
   rttMs?: number
@@ -25,19 +29,26 @@ export class HelperError extends Error {
   constructor(message: string, readonly code?: string) { super(message) }
 }
 
+/** Commands that start, stop or reconfigure the proxy: the helper runs them one at a time, so a stuck one blocks the rest. */
+const LIFECYCLE = new Set(['start', 'upstream', 'stop', 'closeConns'])
+
 type Pending = { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
 
 export class Helper {
   private port: chrome.runtime.Port | null = null
   private seq = 0
   private pending = new Map<number, Pending>()
-  /** Called when the helper exits or the connection drops (the local proxy is gone with it). */
+  private closed = false
+  /** `start` calls under way: commands after one wait for it, which doesn't make the helper hung. */
+  private starting = 0
+  /** Called when the helper exits, hangs or the connection drops (the local proxy is gone with it). */
   onDisconnect: ((reason: string) => void) | null = null
 
   get connected() { return this.port !== null }
 
   private ensure(): chrome.runtime.Port {
     if (this.port) return this.port
+    if (this.closed) throw new Error('Helper is not running')
     const port = chrome.runtime.connectNative(HOST_NAME)
     port.onMessage.addListener((msg: Record<string, unknown>) => {
       const p = this.pending.get(msg.id as number)
@@ -49,9 +60,8 @@ export class Helper {
     })
     port.onDisconnect.addListener(() => {
       const reason = chrome.runtime.lastError?.message || 'Helper exited without an answer'
-      this.port = null
-      for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new HelperError(reason, 'gone')) }
-      this.pending.clear()
+      if (this.port !== port) return
+      this.disconnect(reason)
       this.onDisconnect?.(reason)
     })
     this.port = port
@@ -61,7 +71,15 @@ export class Helper {
   call(cmd: string, args: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<Record<string, unknown>> {
     const id = ++this.seq
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new HelperError(`Helper didn't answer (${cmd})`, 'timeout')) }, timeoutMs)
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new HelperError(`Helper didn't answer (${cmd})`, 'timeout'))
+        // Stuck for good: drop this process, so the next start gets a new one.
+        if (this.port && LIFECYCLE.has(cmd) && (cmd === 'start' || !this.starting)) {
+          this.disconnect(`Helper didn't answer (${cmd})`)
+          this.onDisconnect?.(`no answer to ${cmd}`)
+        }
+      }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer })
       try {
         this.ensure().postMessage({ id, cmd, ...args })
@@ -73,10 +91,14 @@ export class Helper {
     })
   }
 
-  disconnect() {
+  /** Ends the helper process; calls still waiting fail now (their timers would keep the tunnel's lock for up to 45 s). */
+  disconnect(reason = 'Helper stopped') {
     const p = this.port
     this.port = null
-    p?.disconnect()
+    this.closed = true
+    for (const w of this.pending.values()) { clearTimeout(w.timer); w.reject(new HelperError(reason, 'gone')) }
+    this.pending.clear()
+    try { p?.disconnect() } catch { /* already gone */ }
   }
 
   /** Generous timeout: the first start of a new helper binary can wait on an antivirus scan. */
@@ -87,14 +109,19 @@ export class Helper {
 
   /** Starts (or restarts) the local proxy; returns its port. [wg] is a wg-quick config to chain through. */
   async start(upstream: Endpoint, wg: string | null, token: string): Promise<number> {
-    const r = await this.call('start', { upstream, wg, token }, 45_000)
-    return Number(r.port)
+    this.starting++
+    try {
+      const r = await this.call('start', { upstream, wg, token }, 45_000)
+      return Number(r.port)
+    } finally {
+      this.starting--
+    }
   }
 
   /** Switches to new upstream credentials (new session) and closes open connections. */
-  async setUpstream(upstream: Endpoint) { await this.call('upstream', { upstream }) }
+  async setUpstream(upstream: Endpoint) { await this.call('upstream', { upstream }, 10_000) }
 
-  async closeConnections() { await this.call('closeConns') }
+  async closeConnections() { await this.call('closeConns', {}, 5000) }
 
   /** End-to-end probe of the upstream (and its credentials). Returns latency ms; throws HelperError code 'auth' on bad credentials. */
   async probe(): Promise<number> { return Number((await this.call('probe', {}, 25_000)).ms) }

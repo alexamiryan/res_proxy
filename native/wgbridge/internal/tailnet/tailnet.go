@@ -178,28 +178,50 @@ type Node struct {
 	demandAt  time.Time
 	refreshes atomic.Int64 // refreshes made (tests)
 
-	dialMu        sync.Mutex
-	dialFails     int64
-	dialTargets   map[netip.Addr]bool
-	dialError     string
-	dialFailingAt int64
+	// Dials to devices and dials through the exit node are separate runs: a working exit node says nothing about a
+	// device whose path is stuck, and the other way round.
+	dialMu            sync.Mutex
+	devDials, exDials dialRun
+}
+
+// dialRun: the dials that failed since the last one that worked.
+type dialRun struct {
+	fails     int64
+	targets   map[netip.Addr]bool
+	err       string
+	failingAt int64
+}
+
+func (d *dialRun) done(target netip.Addr, err error) {
+	if err == nil {
+		*d = dialRun{}
+		return
+	}
+	if d.fails == 0 {
+		d.failingAt = time.Now().UnixMilli()
+		d.targets = map[netip.Addr]bool{}
+	}
+	d.targets[target] = true
+	d.fails++
+	d.err = err.Error()
 }
 
 // dialDone records a dial to a known device: a success clears the failure run.
 func (n *Node) dialDone(target netip.Addr, err error) {
 	n.dialMu.Lock()
 	defer n.dialMu.Unlock()
-	if err == nil {
-		n.dialFails, n.dialError, n.dialFailingAt, n.dialTargets = 0, "", 0, nil
-		return
+	n.devDials.done(target, err)
+}
+
+// worstDials is the run the status reports: the one failing to more addresses.
+func (n *Node) worstDials() (fails int64, err string, since int64, targets int) {
+	n.dialMu.Lock()
+	defer n.dialMu.Unlock()
+	d := &n.devDials
+	if a, b := len(d.targets), len(n.exDials.targets); b > a || (b == a && n.exDials.fails > d.fails) {
+		d = &n.exDials
 	}
-	if n.dialFails == 0 {
-		n.dialFailingAt = time.Now().UnixMilli()
-		n.dialTargets = map[netip.Addr]bool{}
-	}
-	n.dialTargets[target] = true
-	n.dialFails++
-	n.dialError = err.Error()
+	return d.fails, d.err, d.failingAt, len(d.targets)
 }
 
 type counter struct {
@@ -306,7 +328,7 @@ func Start(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	n.socks, n.socksPass = ln, hex.EncodeToString(pw[:])
-	s5 := &socks5.Server{Username: SocksUser, Password: n.socksPass, Dialer: n.dialPeer, Logf: func(string, ...any) {}}
+	s5 := &socks5.Server{Username: SocksUser, Password: n.socksPass, Dialer: n.dialFront, Logf: func(string, ...any) {}}
 	go s5.Serve(ln)
 	// RPC stays off until explicitly enabled by the app.
 	go n.poll()
@@ -713,9 +735,7 @@ func (n *Node) status0() Status {
 	s.Inbox = n.shares.count()
 	s.Pushes = n.pushCount()
 	s.AcceptingPushes = n.pushAccepting()
-	n.dialMu.Lock()
-	s.DialFails, s.DialError, s.DialFailingAt, s.DialFailTargets = n.dialFails, n.dialError, n.dialFailingAt, len(n.dialTargets)
-	n.dialMu.Unlock()
+	s.DialFails, s.DialError, s.DialFailingAt, s.DialFailTargets = n.worstDials()
 	return s
 }
 
@@ -818,6 +838,12 @@ func normHost(h string) string {
 }
 
 // dialPeer is the SOCKS5 front's dialer: tailnet peers only.
+// dialFront is dialPeer for the SOCKS5 front: tailscale's server gives a dial 5 s, too short for a device first reached
+// over DERP or behind a subnet router; dialPeer has its own limit.
+func (n *Node) dialFront(ctx context.Context, network, addr string) (net.Conn, error) {
+	return n.dialPeer(context.WithoutCancel(ctx), network, addr)
+}
+
 func (n *Node) dialPeer(ctx context.Context, network, addr string) (net.Conn, error) {
 	if !strings.HasPrefix(network, "tcp") {
 		return nil, errors.New("tailnet: TCP only")

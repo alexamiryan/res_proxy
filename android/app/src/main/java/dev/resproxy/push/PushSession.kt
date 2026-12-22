@@ -125,6 +125,8 @@ class PushReceiver(
     private val onCode: (LanIncoming?) -> Unit,
     /** A payload arrived, was decrypted and (code sessions) confirmed: queue it for the user. [peer] = the address. */
     private val onPush: (from: String, via: String, peer: String, payload: PushPayload) -> Unit,
+    /** The window is open by the clock: the timer that closes it stands still while the phone sleeps (F7). */
+    private val open: () -> Boolean = { true },
     /** Too many sessions got this side's key without delivering anything: the window should close. */
     private val onTooMany: () -> Unit = {},
 ) {
@@ -142,13 +144,9 @@ class PushReceiver(
     fun reset() { failed = 0 }
 
     fun accept(link: PushLink) {
+        if (!open()) return refuse(link, NOT_ACCEPTING)
         val busy = synchronized(lock) { if (session != null) true else { session = link; false } }
-        if (busy) {
-            scope.launch(Dispatchers.IO) {
-                runCatching { link.use { Frames.write(it.output, Frames.err("Busy with another device, try again in a moment")) } }
-            }
-            return
-        }
+        if (busy) return refuse(link, "Busy with another device, try again in a moment")
         scope.launch(Dispatchers.IO) {
             try { serve(link) } finally {
                 synchronized(lock) { if (session === link) session = null }
@@ -156,6 +154,10 @@ class PushReceiver(
                 runCatching { link.close() }
             }
         }
+    }
+
+    private fun refuse(link: PushLink, why: String) {
+        scope.launch(Dispatchers.IO) { runCatching { link.use { Frames.write(it.output, Frames.err(why)) } } }
     }
 
     /** The confirm code the user typed (checked by the session). */
@@ -249,7 +251,7 @@ class PushReceiver(
 
     /** QR pairing: one frame encrypted to the window key. A wrong one isn't a guess (128-bit secret). */
     private fun serveQr(c: PushLink, f: JsonObject) {
-        val w = qr() ?: run { Frames.write(c.output, Frames.err("Not accepting configs any more")); return }
+        val w = qr()?.takeIf { open() } ?: run { Frames.write(c.output, Frames.err(NOT_ACCEPTING)); return }
         var sender = ByteArray(0)
         val plain = runCatching {
             with(Frames) {
@@ -281,6 +283,7 @@ class PushReceiver(
         /** Within the sender's 3 minutes of waiting for the answer. */
         const val CONFIRM_MS = 170_000L
         private const val CANCELLED = "\u0000cancel"
+        private const val NOT_ACCEPTING = "Not accepting configs any more"
     }
 }
 

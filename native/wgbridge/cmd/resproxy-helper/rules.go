@@ -76,7 +76,7 @@ type ruleState struct {
 	skipped int
 	// Bytes of DIRECT and rule-chain traffic (in hev's totals, but not the default chain's usage).
 	up, down atomic.Int64
-	direct   sync.Map // DIRECT connections (kept apart, never dropped by the default chain)
+	direct   sync.Map // DIRECT connections → their host (kept apart, never dropped by the default chain)
 }
 
 // compileRules turns the app's rules into the matcher's. Entries it can't use (see normalizeMatch) and rules without a
@@ -236,7 +236,7 @@ func (s *state) serveRule(c net.Conn, br *bufio.Reader, target, host string, por
 		socksReply(c, 2) // not allowed by ruleset
 		return
 	case ruleDirect:
-		s.rules.direct.Store(c, struct{}{})
+		s.rules.direct.Store(c, host)
 		defer s.rules.direct.Delete(c)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		up, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
@@ -246,8 +246,12 @@ func (s *state) serveRule(c net.Conn, br *bufio.Reader, target, host string, por
 			return
 		}
 		defer up.Close()
-		s.rules.direct.Store(up, struct{}{})
+		s.rules.direct.Store(up, host)
 		defer s.rules.direct.Delete(up)
+		if s.matchRule(host) != ruleDirect {
+			socksReply(c, 2) // the rule went away while we were dialling
+			return
+		}
 		s.relayRule(c, br, up)
 		return
 	}
@@ -257,7 +261,7 @@ func (s *state) serveRule(c net.Conn, br *bufio.Reader, target, host string, por
 		socksReply(c, 2)
 		return
 	}
-	rc.conns.Store(c, struct{}{})
+	rc.conns.Store(c, host)
 	defer rc.conns.Delete(c)
 	if !rc.gate.wait(gateHold) {
 		socksReply(c, 2)
@@ -275,9 +279,9 @@ func (s *state) serveRule(c net.Conn, br *bufio.Reader, target, host string, por
 		}
 		return
 	}
-	rc.conns.Store(up, struct{}{})
+	rc.conns.Store(up, host)
 	defer func() { rc.conns.Delete(up); up.Close() }()
-	if !rc.gate.isOpen() || s.ruleChainFor(target) != rc {
+	if !rc.gate.isOpen() || s.ruleChainFor(target) != rc || s.matchRule(host) != target {
 		socksReply(c, 2)
 		return
 	}
@@ -357,6 +361,30 @@ func (s *state) stopRules() {
 	})
 }
 
+// dropRerouted closes rule connections whose site the rules now send another way: a site taken off DIRECT kept using
+// the real IP for as long as its connection stayed open.
+func (s *state) dropRerouted() {
+	drop := func(conns *sync.Map, target string) {
+		conns.Range(func(k, host any) bool {
+			if s.matchRule(host.(string)) != target {
+				k.(net.Conn).Close()
+				conns.Delete(k)
+			}
+			return true
+		})
+	}
+	drop(&s.rules.direct, ruleDirect)
+	s.rules.mu.Lock()
+	chains := make([]*ruleChain, 0, len(s.rules.chains))
+	for _, rc := range s.rules.chains {
+		chains = append(chains, rc)
+	}
+	s.rules.mu.Unlock()
+	for _, rc := range chains {
+		drop(&rc.conns, rc.id)
+	}
+}
+
 func (s *state) ruleClient(id string) (*ruleChain, error) {
 	rc := s.ruleChainFor(id)
 	if rc == nil {
@@ -382,6 +410,7 @@ func (s *state) ruleCommand(req request) (map[string]any, error, bool) {
 		s.rules.rules = rs
 		s.rules.skipped = skipped
 		s.rules.mu.Unlock()
+		s.dropRerouted()
 		return map[string]any{"skipped": skipped}, nil, true
 	case "ruleChain":
 		var a struct {

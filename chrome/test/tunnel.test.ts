@@ -100,7 +100,11 @@ beforeEach(() => {
   vi.stubGlobal('fetch', fakeFetch)
   vi.resetModules()
 })
-afterEach(() => vi.unstubAllGlobals())
+afterEach(async () => {
+  // log.ts writes to chrome.storage.session 300 ms later: write now, before the fake chrome goes away (S12).
+  ;(await import('../src/background/log')).flushLog()
+  vi.unstubAllGlobals()
+})
 
 describe('resume after a restart', () => {
   it('extension reload / update while connected reconnects (gate closed, dead PAC first) instead of clearing the proxy', async () => {
@@ -260,5 +264,139 @@ describe('chains Chrome can\'t build', () => {
     expect(pac).toBeNull()
     expect(fetched).toEqual([])
     expect(ops.filter((o) => o === 'proxy.set')).toHaveLength(1) // only the dead PAC
+  })
+})
+
+describe('Restart button', () => {
+  it('rebuilds without opening the gate: dead PAC first, gate closed until the new check passes', async () => {
+    const { Tunnel } = await import('../src/background/tunnel')
+    const t = new Tunnel()
+    await t.connect(true)
+    await until(() => t.status.phase === 'CONNECTED' && !t.status.trafficBlocked, 'connected and checked')
+    const probe = defer()
+    netHold = { generate_204: probe.p }
+    const before = ops.length
+    const pacs: (string | null)[] = []
+    const watch = setInterval(() => pacs.push(pac), 1)
+    await t.restart()
+    await until(() => fetched.filter((u) => u.includes('generate_204')).length >= 2, 'new check probing')
+    await sleep(30)
+    clearInterval(watch)
+    const after = ops.slice(before)
+    expect(after[0]).toBe('gate.close')
+    expect(after).not.toContain('proxy.clear')
+    expect(after).not.toContain('gate.open')
+    expect(pacs.every((x) => x !== null)).toBe(true)
+    expect(gateClosed).toBe(true)
+    expect(t.status.trafficBlocked).toBe(true)
+    expect(settings.wasConnected).toBe(true)
+    probe.release()
+    await until(() => !gateClosed && !t.status.trafficBlocked, 'new check opened the gate')
+  })
+
+  it('a restart that can\'t be built stays blocked and retrying, even with the kill switch off', async () => {
+    settings = { ...settings, killSwitch: false }
+    const { Tunnel } = await import('../src/background/tunnel')
+    const t = new Tunnel()
+    await t.connect(true)
+    await until(() => t.status.phase === 'CONNECTED' && !t.status.trafficBlocked, 'connected and checked')
+    unreadable = true
+    await t.restart()
+    expect(t.status.phase).toBe('PROXY_DOWN')
+    expect(pac).toContain(BLACKHOLE)
+    expect(gateClosed).toBe(true)
+    expect(settings.wasConnected).toBe(true)
+  })
+
+  it('kill switch off: a probe that fails after the restart was built still keeps traffic blocked', async () => {
+    settings = { ...settings, killSwitch: false }
+    const { Tunnel } = await import('../src/background/tunnel')
+    const t = new Tunnel()
+    await t.connect(true)
+    await until(() => t.status.phase === 'CONNECTED' && !t.status.trafficBlocked, 'connected and checked')
+    const dead = Promise.reject(new Error('proxy gone'))
+    dead.catch(() => undefined)
+    netHold = { generate_204: dead }
+    const before = ops.length
+    await t.restart()
+    await until(() => t.status.phase === 'PROXY_DOWN', 'the new check failed')
+    await sleep(30)
+    expect(ops.slice(before)).not.toContain('proxy.clear')
+    expect(ops.slice(before)).not.toContain('gate.open')
+    expect(gateClosed).toBe(true)
+    expect(settings.wasConnected).toBe(true)
+  })
+
+  it('does nothing while disconnected', async () => {
+    const { Tunnel } = await import('../src/background/tunnel')
+    const t = new Tunnel()
+    await t.restart()
+    expect(ops).toEqual([])
+    expect(t.status.phase).toBe('DISCONNECTED')
+  })
+})
+
+describe('log', () => {
+  it('flushLog writes the pending lines at once and leaves no delayed write behind (S12)', async () => {
+    const { log, flushLog } = await import('../src/background/log')
+    log.info('one')
+    flushLog()
+    expect(session.log).toEqual([expect.stringMatching(/I one$/)])
+    session = {}
+    await sleep(350)
+    expect(session.log).toBeUndefined()
+  })
+
+  it('a delayed write after chrome went away does not throw', async () => {
+    const { log } = await import('../src/background/log')
+    log.info('two')
+    vi.unstubAllGlobals()
+    await sleep(350) // an uncaught "chrome is not defined" would fail the run
+  })
+})
+
+describe('health probe confirmation (S10)', () => {
+  async function connectedWithFailingProbe() {
+    settings = { ...settings, healthIntervalSec: 600 }
+    const { Tunnel } = await import('../src/background/tunnel')
+    const t = new Tunnel()
+    await t.connect(true)
+    await until(() => t.status.phase === 'CONNECTED' && !t.status.trafficBlocked, 'connected and checked')
+    let failing = true
+    vi.stubGlobal('fetch', (url: string) => (failing && url.includes('generate_204') ? Promise.reject(new Error('net down')) : fakeFetch(url)))
+    const probes = () => fetched.length
+    const back = (ms: number) => { (t as any).lastProbe = Date.now() - ms }
+    return { t, heal: () => { failing = false }, back, probes }
+  }
+
+  it('one failed probe: checking again within seconds, not after the 600 s interval; two = down', async () => {
+    const { t, back } = await connectedWithFailingProbe()
+    back(601_000)
+    await t.alarm()
+    expect(t.status.phase).toBe('CONNECTED')
+    expect(t.status.message).toMatch(/checking again/)
+    const session = t.status.sessionId
+    back(2000)
+    await t.alarm() // too soon even for the confirmation
+    expect(t.status.phase).toBe('CONNECTED')
+    back(9000)
+    await t.alarm()
+    expect(t.status.phase).toBe('PROXY_DOWN')
+    expect(t.status.sessionId).toBe(session) // no new session from failed probes alone
+  })
+
+  it('a confirmation that works clears the warning and changes nothing else', async () => {
+    const { t, back, heal } = await connectedWithFailingProbe()
+    back(601_000)
+    await t.alarm()
+    expect(t.status.message).toMatch(/checking again/)
+    heal()
+    const session = t.status.sessionId
+    back(9000)
+    await t.alarm()
+    expect(t.status.phase).toBe('CONNECTED')
+    expect(t.status.message).toBeUndefined()
+    expect(t.status.trafficBlocked).toBe(false)
+    expect(t.status.sessionId).toBe(session)
   })
 })

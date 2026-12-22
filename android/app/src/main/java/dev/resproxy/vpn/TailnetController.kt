@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -89,10 +90,25 @@ class TailnetController(
         runCatching { routesFile.readLines().map { it.trim() }.filter { it.isNotEmpty() } }.getOrDefault(emptyList())
     )
     val routes: StateFlow<List<String>> = _routes.asStateFlow()
-    @Volatile private var acceptRoutes = true
+
+    /**
+     * The tailnet settings as last seen while bound: set before the debounce that (re)starts the node, so the relays and
+     * a TUN being built don't take the tailnet for off meanwhile. Null = not seen yet.
+     */
+    @Volatile private var wanted: TailnetSettings? = null
+    private val bound: Boolean get() = job?.isActive == true
+
+    /**
+     * [wanted], read now when the first settings haven't come through yet (the service connects as soon as it is
+     * created; a TUN without the remembered routes was rebuilt 3 s later). The service has read them itself by then.
+     */
+    private fun wantedNow(): TailnetSettings? = when {
+        !bound -> null
+        else -> wanted ?: runCatching { runBlocking { settings.current().tailnet } }.getOrNull()
+    }
 
     /** The routes for a TUN being built now: none while the tailnet or routes are off. */
-    fun tunRoutes(): List<String> = if (enabled && acceptRoutes) _routes.value else emptyList()
+    fun tunRoutes(): List<String> = if (wantedNow()?.let { it.enabled && it.acceptRoutes } == true) _routes.value else emptyList()
 
     private fun setRoutes(r: List<String>) {
         if (r == _routes.value) return
@@ -102,7 +118,7 @@ class TailnetController(
     }
 
     private val lock = Mutex()
-    private var job: Job? = null
+    @Volatile private var job: Job? = null
     /**
      * The exit node the service wants (an EXIT hop of the chain it runs; "" = none). Only this node's own setting: re-applied
      * whenever the node (re)starts, cleared when the service tears down or runs without an exit node.
@@ -111,7 +127,6 @@ class TailnetController(
     /** The node started or the network switched: the status is polled fast for a while after (routes, DNS). */
     @Volatile private var fastSince = 0L
     private var netCallback: ConnectivityManager.NetworkCallback? = null
-    @Volatile private var enabled = false
 
     val dir: File get() = File(context.filesDir, "tailnet")
     /**
@@ -123,32 +138,41 @@ class TailnetController(
     private var settleJob: Job? = null
     private var crashChecked = false
 
-    /**
-     * The names the node last had in this process (MagicDNS suffix, device short names), so the relays refuse them
-     * while it is down instead of sending them to the proxy or the LAN (A10).
-     */
-    @Volatile private var down: Tailnet.Down = Tailnet.Down.EMPTY
-    private var downKey: Pair<String, Set<String>>? = null
+    /** A start that failed is tried again by this job (only touched with [lock] held). */
+    private var retryJob: Job? = null
+    private val backoff = StartBackoff()
+    private val dials = DialWatch()
+    /** The default network when the callback was last heard, to tell a switch from other changes. */
+    @Volatile private var lastNet: Network? = null
 
-    /** For the relays: the tailnet route while the tailnet is on (fail-fast while it isn't running), else null. */
+    /**
+     * The names the node last had (MagicDNS suffix, device short names), so the relays refuse them while it is down or
+     * doesn't know its devices yet, instead of sending them to the proxy or the LAN (A10). Kept in `files/tailnet_names`
+     * across restarts, like the routes.
+     */
+    private val namesFile: File get() = File(context.filesDir, "tailnet_names")
+    @Volatile private var lastNames: TailnetNames = runCatching { TailnetNames.parse(namesFile.readText()) }.getOrDefault(TailnetNames())
+        set(v) { field = v; down = v.down() }
+    @Volatile private var down: Tailnet.Down = lastNames.down()
+
+    /** For the relays: the tailnet route while the tailnet is on (names it can't resolve yet are refused), else null. */
     fun route(): TailnetRoute? = when {
-        !enabled -> null
-        Tailnet.running -> Tailnet
+        wantedNow()?.enabled != true -> null
+        Tailnet.running -> Tailnet.Running(Tailnet, down)
         else -> down
     }
 
-    private fun rememberNames(st: dev.resproxy.net.TailnetStatus) {
-        val suffix = st.magicDnsSuffix.ifEmpty { st.dnsName.substringAfter('.', "") }
-        val names = st.peers.filter { !it.mullvad }.map { it.shortName }.filter { it.isNotEmpty() }.toSet()
-        if (suffix.isEmpty() && names.isEmpty()) return
-        val key = suffix to names
-        if (key == downKey) return
-        downKey = key
-        down = Tailnet.Down(suffix, names)
+    private fun rememberNames(st: TailnetStatus) {
+        val next = lastNames.next(st)
+        if (next == lastNames) return
+        lastNames = next
+        runCatching { namesFile.writeText(next.text()) }
     }
 
     /** What the node is (re)started from: a change restarts it. */
-    private data class Spec(val s: TailnetSettings, val authKey: String)
+    private data class Spec(val s: TailnetSettings, val authKey: String?)
+    /** What was applied last (with [lock] held). */
+    private var spec: Spec? = null
 
     @OptIn(FlowPreview::class)
     fun bind(scope: CoroutineScope) {
@@ -158,21 +182,17 @@ class TailnetController(
             // The config-push window (Backup & transfer → Accept configs): the node's listener follows it.
             launch { push.until.collect { applyPushWindow() } }
             launch { ControlRpc(context).run() }
+            var key: String? = null
             // Debounced: text fields save as you type, and every change of the spec restarts the node.
-            combine(settings.settings, secrets.current) { s, k -> Spec(s.tailnet, k.authKey) }
+            combine(settings.settings, secrets.authKey) { s, k ->
+                wanted = s.tailnet
+                // A key that can't be read just now isn't a change (null at the start: read again by the start itself).
+                if (k != null) key = k
+                Spec(s.tailnet, key)
+            }
                 .distinctUntilChanged()
                 .debounce(1500)
-                .collect { spec ->
-                    // A tailnet problem must never reach the service's crash handler (which reconnects the tunnel).
-                    try {
-                        apply(spec)
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        DiagLog.log("tailnet: couldn't start", e)
-                        _ui.update { it.copy(running = Tailnet.running, error = e.message ?: e.javaClass.simpleName) }
-                    }
-                }
+                .collect { spec -> apply(spec) }
         }
     }
 
@@ -180,26 +200,54 @@ class TailnetController(
     fun unbindNow() {
         job?.cancel()
         job = null
-        enabled = false
+        wanted = null
+        // A start in progress can't be interrupted: it finds its job cancelled and stops the node itself (F9).
         stopLocked()
         _ui.update { it.copy(running = false, status = null) }
     }
 
-    private suspend fun apply(spec: Spec) = lock.withLock {
+    /** The settings changed: the node starts, restarts or stops to match. */
+    private suspend fun apply(next: Spec) = lock.withLock {
+        spec = next
+        retryJob?.cancel()
+        retryJob = null
+        restartLocked(next)
+    }
+
+    /** Starts the node again [afterMs] from now, unless the settings change first. With [lock] held. */
+    private fun scheduleRetry(afterMs: Long) {
+        retryJob?.cancel()
+        val j = job ?: return
+        retryJob = CoroutineScope(j).launch {
+            delay(afterMs)
+            lock.withLock {
+                // Replaced while it waited for the lock.
+                if (retryJob !== coroutineContext[Job]) return@withLock
+                retryJob = null
+                val s = spec ?: return@withLock
+                if (Tailnet.running) return@withLock
+                DiagLog.log("tailnet: trying to start again")
+                restartLocked(s)
+            }
+        }
+    }
+
+    /** Never throws (but for cancellation): a tailnet problem must not reach the service's crash handler. */
+    private suspend fun restartLocked(spec: Spec) {
         val run = spec.s.enabled
-        enabled = run
-        acceptRoutes = spec.s.acceptRoutes
         if (!run || !spec.s.acceptRoutes) setRoutes(emptyList())
         stopLocked()
         _ui.update { TailnetUi(enabled = spec.s.enabled) }
         if (!run) {
             // Turned off: a marker left from earlier is stale, and turning it on again should just try.
-            if (!spec.s.enabled) { startingMarker.delete(); crashChecked = true }
-            return@withLock
+            startingMarker.delete()
+            crashChecked = true
+            backoff.reset()
+            return
         }
         if (!Tailnet.available) {
             _ui.update { it.copy(error = "This build has no tailnet support") }
-            return@withLock
+            return
         }
         if (!crashChecked) {
             crashChecked = true
@@ -207,38 +255,57 @@ class TailnetController(
                 startingMarker.delete()
                 DiagLog.log("tailnet: the app stopped while the tailnet was starting last time; leaving it off")
                 _ui.update { it.copy(error = "The tailnet stopped the app when it last started, so it stays off. Turn it off and on to try again.") }
-                return@withLock
+                return
             }
         }
-        registerNetworkCallback()
-        Tailnet.reportInterfaces(TUN_ADDRESSES)
-        Tailnet.setDefaultInterface(underlyingInterface())
         val host = spec.s.hostname.trim().ifEmpty { defaultHostname() }
-        runCatching { startingMarker.writeText(System.currentTimeMillis().toString()) }
-        val err = Tailnet.start(
-            dir = dir.absolutePath,
-            hostname = host,
-            authKey = spec.authKey,
-            controlUrl = spec.s.controlUrl.trim(),
-            stateKeyHex = secrets.stateKey(),
-            localAddr = if (spec.s.acceptInbound) HevConfig.TUN_V4 else "",
-            loopbackPorts = spec.s.loopbackPorts,
-            acceptRoutes = spec.s.acceptRoutes,
-        )
+        val err = try {
+            registerNetworkCallback()
+            Tailnet.reportInterfaces(TUN_ADDRESSES)
+            Tailnet.setDefaultInterface(underlyingInterface())
+            // Throw while the Keystore can't be read: tried again, never a new state key.
+            val authKey = spec.authKey ?: secrets.get().authKey
+            val stateKey = secrets.stateKey()
+            runCatching { startingMarker.writeText(System.currentTimeMillis().toString()) }
+            Tailnet.start(
+                dir = dir.absolutePath,
+                hostname = host,
+                authKey = authKey,
+                controlUrl = spec.s.controlUrl.trim(),
+                stateKeyHex = stateKey,
+                localAddr = if (spec.s.acceptInbound) HevConfig.TUN_V4 else "",
+                loopbackPorts = spec.s.loopbackPorts,
+                acceptRoutes = spec.s.acceptRoutes,
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            stopLocked()
+            throw e
+        } catch (e: Exception) {
+            e.message ?: e.javaClass.simpleName
+        }
+        if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
+            // unbindNow() came while the node was starting, and had nothing to stop yet (F9).
+            startingMarker.delete()
+            stopLocked()
+            return
+        }
         if (err != null) {
             startingMarker.delete()
-            DiagLog.log("tailnet: start failed: $err")
-            _ui.update { it.copy(error = err) }
-        } else {
-            settleJob?.cancel()
-            settleJob = job?.let { j -> CoroutineScope(j).launch { delay(SETTLE_MS); startingMarker.delete() } }
-            fastSince = System.currentTimeMillis()
-            DiagLog.log("tailnet: started as $host (" + (spec.s.controlUrl.trim().ifEmpty { "Tailscale" }) + ")")
-            // The pref lives in the node's state: a node that ran with an exit node before keeps it unless told otherwise.
-            Tailnet.setExitNode(desiredExit)?.let { DiagLog.log("tailnet: exit node ${desiredExit.ifEmpty { "none" }}: $it") }
-            applyPushWindowLocked()
-            _ui.update { it.copy(running = true, error = null) }
+            val wait = backoff.next()
+            DiagLog.log("tailnet: start failed: $err; trying again in ${wait / 1000} s")
+            _ui.update { it.copy(error = "${err.trimEnd('.', ' ')}. Trying again in ${wait / 1000} s.") }
+            scheduleRetry(wait)
+            return
         }
+        backoff.reset()
+        settleJob?.cancel()
+        settleJob = job?.let { j -> CoroutineScope(j).launch { delay(SETTLE_MS); startingMarker.delete() } }
+        fastSince = System.currentTimeMillis()
+        DiagLog.log("tailnet: started as $host (" + (spec.s.controlUrl.trim().ifEmpty { "Tailscale" }) + ")")
+        // The pref lives in the node's state: a node that ran with an exit node before keeps it unless told otherwise.
+        Tailnet.setExitNode(desiredExit)?.let { DiagLog.log("tailnet: exit node ${desiredExit.ifEmpty { "none" }}: $it") }
+        runCatching { applyPushWindowLocked() }.onFailure { DiagLog.log("tailnet: push window", it) }
+        _ui.update { it.copy(running = Tailnet.running, error = null) }
     }
 
     /**
@@ -297,6 +364,10 @@ class TailnetController(
      */
     suspend fun logout(): String? {
         val err = lock.withLock {
+            // No start in between: it would write into the state that is deleted below.
+            retryJob?.cancel()
+            retryJob = null
+            spec = null
             val e = if (Tailnet.running) Tailnet.logout() else null
             stopLocked()
             e
@@ -308,6 +379,8 @@ class TailnetController(
             secrets.clear()
             joinedFile.delete()
             _joined.value = null
+            namesFile.delete()
+            lastNames = TailnetNames()
             setRoutes(emptyList())
             _ui.update { TailnetUi() }
         }
@@ -354,11 +427,14 @@ class TailnetController(
             val st = if (Tailnet.running) runCatching { Tailnet.status() }.getOrNull() else null
             if (st != null) _ui.update { it.copy(status = st, running = true) }
             if (st != null) rememberNames(st)
-            if (st != null && st.inbox > 0) Tailnet.takeShares().forEach(::received)
-            if (st != null && st.pushes > 0) push.takeTailnet()
+            // One bad share mustn't end this job (nothing would start the node again until the service restarts).
+            if (st != null && st.inbox > 0) Tailnet.takeShares().forEach { sh ->
+                runCatching { received(sh) }.onFailure { DiagLog.log("tailnet: couldn't show a chain from ${sh.from} (${it.javaClass.simpleName})") }
+            }
+            if (st != null && st.pushes > 0) runCatching { push.takeTailnet() }.onFailure { DiagLog.log("tailnet: couldn't take a push (${it.javaClass.simpleName})") }
             if (st != null && st.running) {
                 markJoined(st.dnsName.substringBefore('.').ifEmpty { st.ips.firstOrNull() ?: "this phone" })
-                if (enabled && acceptRoutes) setRoutes(st.routes)
+                if (wanted?.let { it.enabled && it.acceptRoutes } == true) setRoutes(st.routes)
             }
             val word = st?.let { s -> s.state + (s.ips.firstOrNull()?.let { " $it" } ?: "") }
             if (word != null && word != last) {
@@ -370,6 +446,11 @@ class TailnetController(
                 summaryAt = now
                 DiagLog.log("tailnet: ${st.state}, ${st.peers.count { it.online }}/${st.peers.size} devices online, " +
                     "connections in ${st.inboundConns} out ${st.outboundConns}")
+            }
+            if (st != null && dials.check(st, now)) lock.withLock {
+                // Not when the settings turned it off or restarted it meanwhile.
+                val s = spec
+                if (s != null && s.s.enabled && Tailnet.running) restartLocked(s)
             }
             // A restarted node says "running" at once (saved state), before control sent any device: fast until the
             // first devices arrive (at most 30 s after a start or a network switch), so routes reach the TUN within a
@@ -397,6 +478,7 @@ class TailnetController(
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             private fun changed() {
+                if (switched()) onSwitch()
                 Tailnet.reportInterfaces(TUN_ADDRESSES)
                 Tailnet.setDefaultInterface(underlyingInterface())
                 Tailnet.networkChanged()
@@ -405,10 +487,37 @@ class TailnetController(
             override fun onAvailable(network: Network) = changed()
             override fun onLost(network: Network) = changed()
             override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) = changed()
+            // Wi-Fi becomes the default network only once it is validated, after onAvailable. Comes often (signal
+            // strength): only a switch counts.
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (cm.activeNetwork.let { it != null && it != lastNet }) changed()
+            }
+
+            /** The default network is another one than last time (losing it isn't a switch yet). */
+            private fun switched(): Boolean {
+                val n = cm.activeNetwork ?: return false
+                if (n == lastNet) return false
+                lastNet = n
+                return true
+            }
         }
+        lastNet = cm.activeNetwork
         runCatching { cm.registerNetworkCallback(request, cb) }
             .onSuccess { netCallback = cb }
             .onFailure { DiagLog.log("tailnet: network callback", it) }
+    }
+
+    /** Dials failing right after a switch restart the node sooner; a start that failed is worth trying now. */
+    private fun onSwitch() {
+        dials.switched(System.currentTimeMillis())
+        val j = job ?: return
+        CoroutineScope(j).launch {
+            lock.withLock {
+                if (retryJob == null || Tailnet.running) return@withLock
+                backoff.reset()
+                scheduleRetry(1_000)
+            }
+        }
     }
 
     private fun unregisterNetworkCallback() {
@@ -428,5 +537,87 @@ class TailnetController(
             val base = "resproxy-" + model.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "android" }
             return (if (userId != 0) "$base-u$userId" else base).take(63).trimEnd('-')
         }
+    }
+}
+
+/** Waits between starts of a node that doesn't start: 5 s, doubling to 2 min (as iOS). */
+internal class StartBackoff {
+    private var ms = FIRST_MS
+
+    fun next(): Long = ms.also { ms = minOf(ms * 2, MAX_MS) }
+    fun reset() { ms = FIRST_MS }
+
+    private companion object {
+        const val FIRST_MS = 5_000L
+        const val MAX_MS = 120_000L
+    }
+}
+
+/** The tailnet's MagicDNS suffix and its devices' short names. */
+internal data class TailnetNames(val suffix: String = "", val names: Set<String> = emptySet()) {
+    /** After status [st]. A node without any device yet (just started, not logged in) doesn't make us forget them. */
+    fun next(st: TailnetStatus): TailnetNames {
+        val sfx = st.magicDnsSuffix.ifEmpty { st.dnsName.substringAfter('.', "") }.trimEnd('.').lowercase()
+        if (st.peers.isEmpty()) return if (sfx.isEmpty() || sfx == suffix) this else TailnetNames(sfx)
+        // Bare names are this tailnet's own devices only: a shared-in `nas` must not take the name from the LAN's.
+        val own = st.peers.filter { !it.mullvad && it.dnsName.isNotEmpty() }
+            .filter { it.dnsName.trimEnd('.').substringAfter('.', "").equals(sfx, ignoreCase = true) }
+        return TailnetNames(sfx, own.map { it.shortName.lowercase() }.filter { it.isNotEmpty() }.toSet())
+    }
+
+    fun down() = Tailnet.Down(suffix, names)
+
+    /** The file: the suffix, then one name per line. */
+    fun text() = (listOf(suffix) + names.sorted()).joinToString("\n")
+
+    companion object {
+        fun parse(text: String): TailnetNames {
+            val l = text.lines().map { it.trim() }
+            return TailnetNames(l.firstOrNull().orEmpty(), l.drop(1).filter { it.isNotEmpty() }.toSet())
+        }
+    }
+}
+
+/**
+ * Dials to devices that keep failing while the node says it's running: its paths went stale (seen on iOS after several
+ * Wi-Fi ↔ cellular switches: nothing loaded until the tailnet was turned off and on). [check] logs them and says when to
+ * restart the node, once per run of failures. Port of iOS `TailnetNode.watchDials`, same thresholds.
+ */
+internal class DialWatch(private val log: (String) -> Unit = { DiagLog.log(it) }) {
+    private var logged = 0L
+    /** The node was restarted for the current run of failures: not again until a dial works. */
+    private var restarted = false
+    private var restartedAt = 0L
+    @Volatile private var switchedAt = 0L
+
+    fun switched(now: Long) { switchedAt = now }
+
+    /** With every status poll; [now] = unix ms. True: restart the node. */
+    fun check(st: TailnetStatus, now: Long): Boolean {
+        if (st.dialFails == 0L) {
+            // A restarted node starts with no failures too: only a dial that got through ends the run (a device that is
+            // simply offline must not restart the node over and over).
+            if (logged > 0 && st.outboundConns > 0) { log("tailnet: dials work again"); logged = 0 }
+            if (!restarted) logged = 0
+            if (st.outboundConns > 0) restarted = false
+            return false
+        }
+        if (logged == 0L || st.dialFails >= logged * 2) {
+            logged = st.dialFails
+            log("tailnet: ${st.dialFails} dial(s) failed: ${st.dialError}")
+        }
+        val failingMs = now - st.dialFailingAt
+        // Failures to one address are most likely that device being offline: a restart would only drop the other
+        // connections. Within 3 min of a network switch they are most likely the switch (even to a single device, e.g. a
+        // camera behind a subnet router): sooner then, and regardless of the 10-minute limit.
+        val afterSwitch = switchedAt > 0 && now - switchedAt < 180_000 && st.dialFailingAt >= switchedAt
+        val due = if (afterSwitch) st.dialFails >= 3 && failingMs >= 15_000
+            else st.dialFails >= 3 && st.dialFailTargets >= 2 && failingMs >= 45_000 && now - restartedAt > 600_000
+        if (!st.running || restarted || !due) return false
+        if (afterSwitch) switchedAt = 0
+        restarted = true
+        restartedAt = now
+        log("tailnet: dials keep failing for ${failingMs / 1000} s (${st.dialError}); restarting the node")
+        return true
     }
 }

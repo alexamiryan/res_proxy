@@ -36,7 +36,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -79,7 +78,7 @@ fun tailnetSummary(s: TailnetSettings, st: TailnetStatus?): String = when {
 fun TailnetCard(s: TailnetSettings, onOpen: () -> Unit) {
     val ctx = LocalContext.current
     val c = ctx.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val ui by c.tailnet.ui.collectAsState()
     val joinedAs by c.tailnet.joined.collectAsState()
     val start = rememberTailnetStart()
@@ -151,11 +150,11 @@ private enum class SignIn { KEY, BROWSER }
 @Composable
 private fun TailnetSetup(s: AppSettings, update: ((AppSettings) -> AppSettings) -> Unit) {
     val c = LocalContext.current.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val start = rememberTailnetStart()
     var method by rememberSaveable { mutableStateOf(SignIn.KEY) }
     var key by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) { if (key == null) key = c.tailnetSecrets.get().authKey }
+    LaunchedEffect(Unit) { if (key == null) key = orNull("tailnet key") { c.tailnetSecrets.get().authKey } }
     val k = key.orEmpty().trim()
     val keyLooksRight = k.startsWith("tskey-") && k.length > 12
     val canAdd = method == SignIn.BROWSER || keyLooksRight
@@ -233,7 +232,7 @@ private fun MethodRow(title: String, subtitle: String, selected: Boolean, onClic
 private fun TailnetJoined(s: AppSettings, joinedAs: String?, update: ((AppSettings) -> AppSettings) -> Unit) {
     val ctx = LocalContext.current
     val c = ctx.container
-    val scope = rememberCoroutineScope()
+    val scope = rememberSafeScope()
     val ui by c.tailnet.ui.collectAsState()
     val tunnel by TunnelState.status.collectAsState()
     val t = s.tailnet

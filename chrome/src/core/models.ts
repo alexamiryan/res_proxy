@@ -625,7 +625,10 @@ export function reconcile(before: AppSettings, s: AppSettings): AppSettings {
       s = { ...s, chains }
     }
   }
-  return normalizeChains(s)
+  const out = normalizeChains(s)
+  // Another residential place (chain switch, edited hop, import): its own remembered session, never the old place's.
+  const moved = proxyTypeOf(out) === 'RESIDENTIAL' && (sessionKey(out) !== sessionKey(before) || proxyTypeOf(before) !== 'RESIDENTIAL')
+  return moved ? restoreSession(out) : out
 }
 
 // ---------- sticky sessions per provider + location ----------
