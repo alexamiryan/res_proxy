@@ -59,6 +59,7 @@ def ftype(name):
     return {
         ".swift": "sourcecode.swift", ".c": "sourcecode.c.c", ".h": "sourcecode.c.h", ".plist": "text.plist.xml",
         ".entitlements": "text.plist.entitlements", ".xcassets": "folder.assetcatalog",
+        ".xcprivacy": "text.xml",
     }.get(ext, "text")
 
 
@@ -159,11 +160,12 @@ ext_dep, ext_core_bf = core_dep("ext")
 ext_sources = obj(uid("phase", "ext", "sources"), "PBXSourcesBuildPhase", buildActionMask=2147483647, files=build_files("ext", "Tunnel", {".swift", ".c"}), runOnlyForDeploymentPostprocessing=0)
 ne_bf_ext = obj(uid("bf", "ext", "NE"), "PBXBuildFile", fileRef=fw[0])
 ext_frameworks = obj(uid("phase", "ext", "frameworks"), "PBXFrameworksBuildPhase", buildActionMask=2147483647, files=[ext_core_bf, ne_bf_ext], runOnlyForDeploymentPostprocessing=0)
+ext_resources = obj(uid("phase", "ext", "resources"), "PBXResourcesBuildPhase", buildActionMask=2147483647, files=build_files("ext", "Tunnel", {".xcprivacy"}), runOnlyForDeploymentPostprocessing=0)
 native_script = obj(uid("phase", "ext", "native"), "PBXShellScriptBuildPhase", buildActionMask=2147483647, files=[], inputPaths=[],
                     name="Build native libs (hev + Go bridge)", outputPaths=[], runOnlyForDeploymentPostprocessing=0,
                     shellPath="/bin/bash", shellScript='"$SRCROOT/scripts/build-native.sh" "$PLATFORM_NAME"\n', alwaysOutOfDate=1)
 ext_target = obj(uid("target", "ext"), "PBXNativeTarget", buildConfigurationList=config_list("ext", ext_settings),
-                 buildPhases=[native_script, ext_sources, ext_frameworks], buildRules=[], dependencies=[], name="ResProxyTunnel",
+                 buildPhases=[native_script, ext_sources, ext_frameworks, ext_resources], buildRules=[], dependencies=[], name="ResProxyTunnel",
                  packageProductDependencies=[ext_dep], productName="ResProxyTunnel", productReference=ext_product,
                  productType="com.apple.product-type.app-extension")
 
@@ -171,7 +173,7 @@ ext_target = obj(uid("target", "ext"), "PBXNativeTarget", buildConfigurationList
 app_dep, app_core_bf = core_dep("app")
 app_sources = obj(uid("phase", "app", "sources"), "PBXSourcesBuildPhase", buildActionMask=2147483647,
                   files=build_files("app", "App", {".swift"}) + build_files("app", "Shared", {".swift"}), runOnlyForDeploymentPostprocessing=0)
-app_resources = obj(uid("phase", "app", "resources"), "PBXResourcesBuildPhase", buildActionMask=2147483647, files=build_files("app", "App", {".xcassets"}), runOnlyForDeploymentPostprocessing=0)
+app_resources = obj(uid("phase", "app", "resources"), "PBXResourcesBuildPhase", buildActionMask=2147483647, files=build_files("app", "App", {".xcassets", ".xcprivacy"}), runOnlyForDeploymentPostprocessing=0)
 ne_bf_app = obj(uid("bf", "app", "NE"), "PBXBuildFile", fileRef=fw[0])
 app_frameworks = obj(uid("phase", "app", "frameworks"), "PBXFrameworksBuildPhase", buildActionMask=2147483647, files=[app_core_bf, ne_bf_app], runOnlyForDeploymentPostprocessing=0)
 embed_widget_bf = obj(uid("bf", "app", "embedwidget"), "PBXBuildFile", fileRef=widget_product, settings={"ATTRIBUTES": ["RemoveHeadersOnCopy"]})

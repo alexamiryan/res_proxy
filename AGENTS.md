@@ -793,6 +793,13 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 - Signing the widget (`dev.resproxy.widget`, with the App Group and Network Extension capabilities) needs an Apple ID in
   Xcode → Settings → Accounts once, for `-allowProvisioningUpdates` to create its profile. Without one,
   `RP_NO_WIDGET=1 python3 scripts/gen-project.py` writes the project without the widget target (re-run without it after).
+- TestFlight: `cd ios && xcodebuild … -configuration Release -destination 'generic/platform=iOS' -archivePath
+  build/ResProxy.xcarchive -allowProvisioningUpdates archive`, then `xcodebuild -exportArchive -archivePath …
+  -exportPath … -exportOptionsPlist scripts/ExportOptions.plist -allowProvisioningUpdates` makes the signed ipa (add
+  `destination` = `upload` to a copy of the plist to upload it). Each upload needs a new build number (the commit
+  count). Uploaded so far: 0.1.79, 0.1.91 and 0.1.101 (22 Dec 2026); external testers are in the group "Friends
+  Family". `PrivacyInfo.xcprivacy` in `App/` and `Tunnel/` declares what Apple asks for (file timestamps and boot
+  time: the Go runtime and tailscale); a new use of such an API needs its reason there.
 - Packet tunnels don't run in the Simulator; test the VPN on a device. The UI does: Debug builds take launch env
   `RP_DEMO=1` (sample account + connected status in memory, nothing saved), `RP_SCREEN=settings|import|share|push|vpn|protection|reputation|advanced|backup|account|vpnpicker|exitpicker|dns|rules|providers|proxypicker|tailnet|tailnetsetup`
   (`import` shows the text in `RP_IMPORT`) and `RP_SCROLL=1` (Home scrolled to the bottom), e.g. `SIMCTL_CHILD_RP_DEMO=1 xcrun simctl launch <sim> dev.resproxy`,
