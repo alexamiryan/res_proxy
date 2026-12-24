@@ -7,7 +7,7 @@ import {
   proxyTypeOf, selectedProxy,
 } from '../src/core/models'
 import {
-  applyOrderExpiry, dueAlerts, mergePasted, mergeRemote, nextAlerts, parseGeonodeTrafficLeft, parseIpRoyalMe, parseIpRoyalOrders,
+  IPROYAL_ORDERS_URL, applyOrderExpiry, dueAlerts, expiryHint, mergePasted, mergeRemote, nextAlerts, parseGeonodeTraffic, parseIpRoyalMe, parseIpRoyalOrders,
   parseMobileproxyBalance, parseMobileproxyList, parseProxyList, rotateRequestUrl, soonestOrder,
 } from '../src/core/providers'
 
@@ -28,13 +28,19 @@ describe('providers (shared vectors)', () => {
 
   it('IPRoyal /me', () => expect(parseIpRoyalMe(JSON.stringify(v.iproyalMe.body))).toEqual({ trafficLeftBytes: v.iproyalMe.trafficLeftBytes }))
   it('IPRoyal orders', () => expect(parseIpRoyalOrders(JSON.stringify(v.iproyalOrders.body))).toEqual(v.iproyalOrders.orders))
+  it('IPRoyal orders URL', () => expect(IPROYAL_ORDERS_URL).toBe(v.iproyalOrders.url))
   it('mobileproxy.space proxy list', () => same(parseMobileproxyList(JSON.stringify(v.mobileproxyList.body)), v.mobileproxyList.proxies))
   it('mobileproxy.space balance and errors', () => {
     expect(parseMobileproxyBalance(JSON.stringify(v.mobileproxyBalance.body))).toBe(v.mobileproxyBalance.balance)
     expect(() => parseMobileproxyBalance(JSON.stringify(v.mobileproxyError.body))).toThrow(v.mobileproxyError.error)
     expect(() => parseMobileproxyList(JSON.stringify(v.mobileproxyError.body))).toThrow(v.mobileproxyError.error)
   })
-  it('Geonode traffic left', () => expect(parseGeonodeTrafficLeft(JSON.stringify(v.geonodeUsage.body))).toBe(v.geonodeUsage.leftBytes))
+  it('Geonode traffic left', () => expect(parseGeonodeTraffic(JSON.stringify(v.geonodeUsage.body))).toEqual({ left: v.geonodeUsage.leftBytes, total: v.geonodeUsage.totalBytes }))
+  it('Geonode: overused = 0, no total = an error', () => {
+    const body = (d: object) => JSON.stringify({ data: { bandwidth: { data: d } } })
+    expect(parseGeonodeTraffic(body({ default: 2e9, totalBandwidthInGB: 1 }))).toEqual({ left: 0, total: 1e9 })
+    expect(() => parseGeonodeTraffic(body({ default: 2e9 }))).toThrow()
+  })
 
   it('applies IPRoyal order expiry by host', () => {
     const orders = parseIpRoyalOrders(JSON.stringify(v.iproyalOrders.body))
@@ -103,11 +109,33 @@ describe('balance alerts', () => {
     // Geonode reports traffic left too: same alert.
     expect(dueAlerts(defaultSettings(), { GEONODE: acc('GEONODE') }, { GEONODE: { provider: 'GEONODE', trafficLeftBytes: 1, fetchedAt: now } }, now).map((a) => a.key)).toEqual(['traffic:GEONODE'])
   })
+
+  it('warns below 5% of the traffic bought, one alert at a time (the lowest limit crossed)', () => {
+    const keys = (left: number, total?: number) => dueAlerts(defaultSettings(), { GEONODE: acc('GEONODE') },
+      { GEONODE: { provider: 'GEONODE', trafficLeftBytes: left, trafficTotalBytes: total, fetchedAt: now } }, now).map((a) => a.key)
+    expect(keys(3e9, 60e9)).toEqual([])
+    expect(keys(2.999e9, 60e9)).toEqual(['traffic5:GEONODE'])
+    expect(keys(0.52e9, 60e9)).toEqual(['traffic:GEONODE'])
+    // A small plan: the MB limit comes first, then 5%.
+    expect(keys(0.9e9, 10e9)).toEqual(['traffic:GEONODE'])
+    expect(keys(0.4e9, 10e9)).toEqual(['traffic5:GEONODE'])
+    expect(keys(2.999e9)).toEqual([])
+  })
+})
+
+describe('expiry', () => {
+  const acc = emptyAccount
+  it('asks for the Main API token only when that is why the expiry is unknown', () => {
+    expect(expiryHint(acc('IPROYAL'), 0)).toMatch(/Main API token/)
+    expect(expiryHint(acc('IPROYAL'), 5)).toBe('')
+    expect(expiryHint({ ...acc('IPROYAL'), apiToken2: 't' }, 0)).toBe('')
+    expect(expiryHint(acc('GEONODE'), 0)).toBe('')
+  })
 })
 
 describe('proxy types', () => {
   it('normalizes the new settings fields with defaults', () => {
-    expect(normSettings({ schema: 3 })).toMatchObject({ proxyType: 'RESIDENTIAL', proxyId: '', keepIp: ['ISP'], balanceAlerts: true, lowTrafficMb: 1024, lowDays: 3 })
+    expect(normSettings({ schema: 3 })).toMatchObject({ proxyType: 'RESIDENTIAL', proxyId: '', keepIp: ['ISP'], balanceAlerts: true, lowTrafficMb: 1024, lowDays: 5 })
     expect(normSettings({ schema: 3, keepIp: [] }).keepIp).toEqual([])
     expect(normSettings({ schema: 3, keepIp: ['MOBILE', 'BOGUS', 'MOBILE'], proxyType: 'NOPE' })).toMatchObject({ keepIp: ['MOBILE'], proxyType: 'RESIDENTIAL' })
     expect(normSettings({ provider: 'MOBILEPROXY' }).provider).toBe('MOBILEPROXY')

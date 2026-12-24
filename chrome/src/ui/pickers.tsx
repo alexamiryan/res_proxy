@@ -4,7 +4,7 @@ import {
   accountProxies, emptyLocation, ipLocked, proxyTypeOf, readyTypes, selectedProxy, staticLabel, vpnExitImported, vpnExitMullvad,
 } from '../core/models'
 import { type LocationCatalog, type Place, flagEmoji } from '../core/locations'
-import { balanceSummary, fmtDate } from '../core/providers'
+import { balanceSummary, expiryHint, fmtDate } from '../core/providers'
 import { type MullvadRelay, relayCountry } from '../core/vpn'
 import type { UiState } from '../shared/protocol'
 import { ConfirmTwice, Picker, type PickItem, Switch, Hint } from './components'
@@ -74,6 +74,7 @@ export function IpPicker({ state }: { state: UiState }) {
           else pick(p)
         }} />
       {cur && detail(cur) && <p class="hint">{detail(cur)}</p>}
+      {cur && type === 'ISP' && expiryHint(account, cur.expiresAt || plan || 0) && <p class="hint">{expiryHint(account, cur.expiresAt || plan || 0)}</p>}
       {pending && (
         <ConfirmTwice title={`Switch to ${staticLabel(pending)}?`} confirm="Switch IP"
           text={<p>Keep IP is on for {PROXY_TYPE_LABEL[type]} proxies. Sites you're logged in to will see a different IP.</p>}

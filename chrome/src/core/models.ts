@@ -29,13 +29,13 @@ export interface ProviderInfo {
 export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
   IPROYAL: {
     label: 'IPRoyal', types: ['RESIDENTIAL', 'ISP', 'MOBILE'], locations: true,
-    api: { apiToken: 'Residential API token', apiToken2: 'Main API token (ISP / mobile orders)' }, importsProxies: false,
+    api: { apiToken: 'Residential API token', apiToken2: 'Main API token (ISP expiry dates)' }, importsProxies: false,
     hint: 'Both optional. Residential API token (dashboard → Residential → API): city list and traffic left. Main API token (dashboard → Settings → API): ISP / mobile expiry dates.',
   },
   GEONODE: {
     label: 'Geonode', types: ['RESIDENTIAL', 'ISP'], locations: true,
     api: { dashboardLogin: true }, importsProxies: false,
-    hint: 'Optional: location list and traffic used. Without it the proxy login is tried.',
+    hint: 'Optional: location list and traffic left. Without it the proxy login is tried.',
   },
   MOBILEPROXY: {
     label: 'mobileproxy.space', types: ['MOBILE'], locations: false,
@@ -203,7 +203,7 @@ export interface MullvadDevice {
  */
 export interface MullvadAccount { number: string; expiry: string; device: MullvadDevice | null; signedOut?: boolean }
 
-export const SCHEMA = 4
+export const SCHEMA = 5
 
 export const emptyLocation = (): Location => ({ country: '', countryName: '', state: '', stateName: '', city: '', cityName: '' })
 
@@ -270,7 +270,7 @@ export const defaultSettings = (): AppSettings => normalizeChains({
   keepIp: ['ISP'],
   balanceAlerts: true,
   lowTrafficMb: 1024,
-  lowDays: 3,
+  lowDays: 5,
   chains: [],
   activeChain: '',
   rules: [],
@@ -457,6 +457,8 @@ export function normSettings(v: unknown): AppSettings {
   if (!isObj(v)) return d
   if (s.schema < 2) s = { ...s, killSwitch: true, autoConnect: true, autoRotate: true, rotateThreshold: 'SUSPICIOUS', maxRotations: 10 }
   if (s.schema < 3 && s.connection.lifetimeMinutes === 1440) s = { ...s, connection: { ...s.connection, lifetimeMinutes: MAX_LIFETIME_MINUTES } }
+  // The old 3-day default becomes 5; another number the user picked is kept.
+  if (s.schema < 5 && s.lowDays === 3) s = { ...s, lowDays: 5 }
   return normalizeChains({ ...s, schema: Math.max(s.schema, SCHEMA) })
 }
 

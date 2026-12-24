@@ -25,7 +25,7 @@ syntax, verdict rules) changes on every platform in the same commit, with the ve
 fields get defaults and are added to Android's `Models.kt` even when only one platform uses them, so backups
 round-trip (e.g. `connection.sites` is Chrome-only, `connection.apps` Android-only).
 
-## Chains (schema 4, in progress)
+## Chains (since schema 4, in progress)
 
 - DNS: saved servers in `dnsServers` (DoH / DoT / plain, Settings → DNS), the default in `dns` (AUTO, TAILNET or CUSTOM)
   and each chain's `dns` (DEFAULT = the default, AUTO, TAILNET, or CUSTOM with server ids in order, literal addresses
@@ -365,13 +365,19 @@ Bug hunt of 22 Dec 2026 (`docs/bughunt-2026-12-22.md`), rules that follow from i
   save, and every account save goes through `saveSecrets` (`main.ts`) → `accountsChanged`, which removes a changed
   provider's saved figures (`test/balances.test.ts`).
 - Balances (`provider/Providers.kt`, Chrome `core/providers.ts` + `background/balances.ts`, iOS `Providers.swift`):
-  IPRoyal residential traffic (`resi-api /v1/me`), IPRoyal ISP / mobile order expiry (`apid` orders, `apiToken2`),
-  Geonode traffic left (`data.bandwidth.data.default`, matched to the dashboard by the user; low-traffic alert as IPRoyal), mobileproxy.space proxies + expiry + money (also imports its proxies). Fetched about hourly
-  (Android: `KeepAliveJob`; Chrome: `balances` alarm; iOS: app + tunnel); low-balance alerts once per crossing (notified
+  IPRoyal residential traffic (`resi-api /v1/me`), IPRoyal ISP order expiry (`apid` orders, product 9, `apiToken2`),
+  Geonode traffic left (`totalBandwidthInGB` × 1e9 − `default`, which is bytes *used*: confirmed with a live reply on 24 Dec 2026, it was once
+  shown as left; low-traffic alert as IPRoyal), mobileproxy.space proxies + expiry + money (also imports its proxies). Fetched about every
+  30 min (after a failure again from 2 min on); Home shows it on the route card's Proxy row
+  (Android: `KeepAliveJob`; Chrome: `balances` alarm; iOS: app + tunnel); low-balance alerts (`lowTrafficMb`; also 5% of the
+  traffic bought, Geonode only: `trafficTotalBytes`; only the lowest limit crossed is due) once per crossing (notified
   keys stored, re-armed when the condition clears). Not in backups. Endpoints and quirks: `shared/FORMAT.md` → Balances.
-- None of the provider APIs have been called live yet (no credentials when written): parsers follow the docs and
-  `shared/test-vectors/providers.json`. IPRoyal doesn't document the per-proxy fields of ISP orders, so ISP proxies are
+- Confirmed with live replies (24 Dec 2026): Geonode's usage, IPRoyal's `/me` and ISP orders (`proxies` = objects with `ip`;
+  the docs are wrong about optional parameters). The other provider APIs are not (no credentials when written): parsers follow the docs and
+  `shared/test-vectors/providers.json`. ISP proxies are
   pasted (`host:port:user:pass` lines) and the API only supplies expiry, matched by host.
+  It needs `apiToken2` (Main API token); without it Home says so (`expiryHint`, all platforms). Expiry warnings: `lowDays`,
+  default 5 (schema 5 upgraded the old 3).
 
 ## Android traffic path
 
@@ -536,7 +542,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
   last status / usage as files in the App Group. `SharedStore.updateSettings` holds a `flock` on `settings.lock` in
   the App Group across processes and never overwrites a `settings.json` it can't read.
 - ISP / mobile: as on Android (New IP per type, mobile change-IP link with a 15 s wait inside the check task, kept IPs).
-  The tunnel refreshes balances about hourly and posts low-balance notifications; balance calls and the change-IP GET
+  The tunnel refreshes balances about every 30 min and posts low-balance notifications; balance calls and the change-IP GET
   go direct (not through the VPN chain). No dead exit-node session switch on iOS.
 - The ISP / mobile / balances code (Dec 2026) was written on Windows without a Swift compiler: build it on the Mac and
   regenerate `backup-ios.txt` (`WRITE_VECTORS=1 swift test`) before relying on it.
@@ -734,7 +740,7 @@ DNS hev mapdns 198.18.0.2 for matchDomains [MagicDNS suffix, device short names]
 | Path | What |
 |---|---|
 | `src/core/` | Platform-neutral ports of the Kotlin logic: `models` (settings, normalization, sessions, `PROVIDER_INFO`), `backup`, `presets`, `providers` (proxy lists, provider API parsing, alerts), `locations`, `reputation` (parsers, DNSBL, verdict), `vpn` (wg-quick parser, Mullvad API/relays), `pac`, `net` (IPv4 / IPv6 / host name checks), `rules` (`normalizeMatch`), `mask` (page-facing secret placeholders) |
-| `src/background/` | `main.ts` (listeners, message API, catalogs, backup), `tunnel.ts` (controller), `browser.ts` (PAC, DNR gate, WebRTC, badge), `helper.ts` (native messaging client), `balances.ts` (hourly balances, alerts; `chrome.storage.local` keys `balances` / `balanceAlerted`), `store.ts`, `log.ts` |
+| `src/background/` | `main.ts` (listeners, message API, catalogs, backup), `tunnel.ts` (controller), `browser.ts` (PAC, DNR gate, WebRTC, badge), `helper.ts` (native messaging client), `balances.ts` (balances every 30 min, alerts; `chrome.storage.local` keys `balances` / `balanceAlerted`), `store.ts`, `log.ts` |
 | `src/ui/` | `popup.tsx` (home), `options.tsx` (settings pages), `pickers.tsx` (location, VPN), `components.tsx`, `blocked.ts` |
 | `src/shared/protocol.ts` | Status type and the page ↔ worker message API |
 | `static/` | manifest (version and `key` stamped by `build.mjs`), HTML, `styles.css` |

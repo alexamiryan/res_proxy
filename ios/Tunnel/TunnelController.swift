@@ -1565,13 +1565,13 @@ final class TunnelController {
         if let key = profile?.provider.rawValue { store.addUsage(key, down: status.sessionDown - saved.0, up: status.sessionUp - saved.1) }
     }
 
-    /// About hourly: providers' balances (traffic / time / money left) into the App Group, and low-balance alerts
+    /// About every 30 min: providers' balances (traffic / time / money left) into the App Group, and low-balance alerts
     /// (once per crossing; the app shares the record). The app also refreshes them when opened.
     private func balanceLoop() async {
         try? await Task.sleep(nanoseconds: 60_000_000_000)
         while !Task.isCancelled {
             await refreshBalances()
-            try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(Providers.balanceMaxAgeMs) * 1_000_000)
         }
     }
 
@@ -1581,7 +1581,7 @@ final class TunnelController {
         for a in store.accounts() where a.hasBalanceApi {
             if Task.isCancelled { return }
             // Fetched recently (by the app): don't ask again.
-            if let b = saved[a.provider.rawValue], nowMs() - b.fetchedAt < Providers.balanceMaxAgeMs - 120_000 { continue }
+            if let b = saved[a.provider.rawValue], b.errors.isEmpty, nowMs() - b.fetchedAt < Providers.balanceMaxAgeMs - 120_000 { continue }
             if let b = await client.balance(a) {
                 store.saveBalance(b)
                 if !b.errors.isEmpty { log.info("balance \(a.provider.label): \(b.errors.joined(separator: "; "))") }

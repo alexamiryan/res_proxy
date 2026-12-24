@@ -172,10 +172,10 @@ fun AccountScreen(provider: Provider, canGoBack: Boolean, onDone: () -> Unit) {
                         Provider.IPROYAL -> {
                             Hint("Both tokens are in the IPRoyal dashboard → Settings → API. Optional.", Modifier)
                             SecretField("Residential API token", token, "Traffic left and the list of available cities") { token = it }
-                            SecretField("Main API token", token2, "Expiry dates of your ISP and mobile proxies") { token2 = it }
+                            SecretField("Main API token", token2, "Expiry dates of your ISP proxies") { token2 = it }
                         }
                         Provider.GEONODE -> {
-                            Hint("Your dashboard login (app.geonode.com) for the list of states and cities and the traffic used. " +
+                            Hint("Your dashboard login (app.geonode.com) for the list of states and cities and the traffic left. " +
                                 "Without it the proxy login is tried.", Modifier)
                             OutlinedTextField(apiLogin, { apiLogin = it.trim() }, label = { Text("Dashboard login (email)") },
                                 singleLine = true, modifier = Modifier.fillMaxWidth())

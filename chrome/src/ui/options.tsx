@@ -168,13 +168,12 @@ function BalanceGroup({ state, provider }: { state: UiState; provider: Provider 
   return (
     <Group title="Balance">
       <Row title={text || (b ? 'No figures yet' : 'Not fetched yet')}
-        sub={<>{b?.fetchedAt ? `Updated ${new Date(b.fetchedAt).toLocaleString()}` : 'Fetched about hourly'}{b?.error && <><br /><span class="bad">{b.error}</span></>}</>}>
+        sub={<>{b?.fetchedAt ? `Updated ${new Date(b.fetchedAt).toLocaleString()}` : 'Fetched about every 30 min'}{b?.error && <><br /><span class="bad">{b.error}</span></>}</>}>
         <button class="btn small" disabled={busy} onClick={() => {
           setBusy(true); setErr('')
           send({ type: 'refreshBalances' }).catch((e: Error) => setErr(e.message)).finally(() => setBusy(false))
         }}>{busy ? 'Refreshing…' : 'Refresh'}</button>
       </Row>
-      {provider === 'GEONODE' && <div class="form"><Hint>Geonode reports traffic used, not what's left, so there's no low-traffic alert.</Hint></div>}
       {err && <div class="form"><ErrorText>{err}</ErrorText></div>}
     </Group>
   )
@@ -645,7 +644,7 @@ function ProtectionPage({ state }: { state: UiState }) {
               <NumberField label="Traffic left below" suffix="MB" min={0} max={1_000_000} value={s.lowTrafficMb} onSave={(v) => void patch({ lowTrafficMb: v })} />
               <NumberField label="Expiring within" suffix="days" min={0} max={90} value={s.lowDays} onSave={(v) => void patch({ lowDays: v })} />
             </div>
-            <Hint>Needs the provider's API credentials (Settings → Providers). Checked about hourly.</Hint>
+            <Hint>Needs the provider's API credentials (Settings → Providers). Checked about every 30 min. Geonode also warns when less than 5% of the traffic you bought is left.</Hint>
           </div>
         )}
       </Group>

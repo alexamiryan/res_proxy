@@ -186,7 +186,7 @@ final class SecurityTests: XCTestCase {
     }
 
     func testHugeProviderNumbersDoNotTrap() throws {
-        XCTAssertEqual(try Providers.geonodeTrafficLeft(#"{"data":{"bandwidth":{"data":{"default":1e300}}}}"#), Int64.max)
+        XCTAssertEqual(try Providers.geonodeTraffic(#"{"data":{"bandwidth":{"data":{"default":0,"totalBandwidthInGB":1e290}}}}"#).left, Int64.max)
         XCTAssertEqual(try Providers.ipRoyalTrafficLeft(#"{"available_traffic":1e300}"#), Int64.max)
         XCTAssertEqual(Providers.int(["x": "1e300"], "x"), Int.max)
     }

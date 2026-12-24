@@ -163,7 +163,8 @@ export function mergeRemote(existing: StaticProxy[], fetched: StaticProxy[]): St
 export class ProviderApiError extends Error {}
 
 export const IPROYAL_ME_URL = 'https://resi-api.iproyal.com/v1/me'
-export const IPROYAL_ORDERS_URL = 'https://apid.iproyal.com/v1/reseller/orders?per_page=100&status=confirmed'
+/** IPRoyal's ISP orders (product 9 = ISP; the API requires product_id and page although its docs say optional). */
+export const IPROYAL_ORDERS_URL = 'https://apid.iproyal.com/v1/reseller/orders?product_id=9&page=1&per_page=100&status=confirmed'
 export const GEONODE_USAGE_URL = 'https://monitor.geonode.com/monitor-light/proxies'
 export const mobileproxyUrl = (command: string) => `https://mpsapi.com/api.html?command=${encodeURIComponent(command)}`
 
@@ -263,13 +264,14 @@ export function parseMobileproxyBalance(body: string): number {
   return b
 }
 
-/** Geonode `monitor-light/proxies`: traffic left in bytes (`data.bandwidth.data.default`). */
-export function parseGeonodeTrafficLeft(body: string): number {
+/** Geonode `monitor-light/proxies`: traffic left and bought in bytes; left = bought (`totalBandwidthInGB`, GB = 1e9) minus used (`default`, bytes). */
+export function parseGeonodeTraffic(body: string): { left: number; total: number } {
   const o = JSON.parse(body) as J
-  const d = (((o?.data as J | undefined)?.bandwidth as J | undefined)?.data as J | undefined)?.default
-  const n = float(d)
-  if (n === undefined) throw new ProviderApiError('Geonode returned no traffic figure')
-  return Math.round(n)
+  const d = (((o?.data as J | undefined)?.bandwidth as J | undefined)?.data as J | undefined)
+  const used = float(d?.default)
+  const totalGb = float(d?.totalBandwidthInGB)
+  if (used === undefined || totalGb === undefined) throw new ProviderApiError('Geonode returned no traffic figure')
+  return { left: Math.max(0, Math.round(totalGb * GB - used)), total: Math.round(totalGb * GB) }
 }
 
 /** Adds `format=json` to mobileproxy.space's change-IP link (it answers HTML otherwise). */
@@ -303,6 +305,8 @@ export function rotateRequestUrl(url: string): string {
 export interface Balance {
   provider: Provider
   trafficLeftBytes?: number
+  /** Traffic bought, where the provider says (Geonode): the 5% alert needs it. */
+  trafficTotalBytes?: number
   money?: number
   currency?: string
   /** Soonest ISP / mobile plan expiry (epoch ms) from the provider's orders. */
@@ -334,6 +338,8 @@ export function hasBalanceApi(a: Account | undefined): boolean {
 export interface Alert { key: string; title: string; text: string }
 
 const MIB = 1024 * 1024
+/** Alert when less than this share of the traffic bought is left. */
+const LOW_TRAFFIC_PERCENT = 5
 const DAY = 86_400_000
 
 const fmtGb = (bytes: number) => `${(bytes / GB).toFixed(bytes < 10 * GB ? 2 : 1)} GB`
@@ -344,7 +350,8 @@ const inDays = (at: number, now: number) => {
 }
 
 /**
- * Conditions that are low right now: traffic left below lowTrafficMb, or a proxy / plan of a type expiring within
+ * Conditions that are low right now: traffic left below lowTrafficMb or 5% of the traffic bought (only the lowest
+ * limit crossed, so passing both at once is one notification), or a proxy / plan of a type expiring within
  * lowDays (one per provider and type, the soonest). Keys carry no values, so the same condition keeps its key.
  */
 export function dueAlerts(s: AppSettings, accounts: Partial<Record<Provider, Account>>, balances: Partial<Record<Provider, Balance>>, now: number): Alert[] {
@@ -355,8 +362,16 @@ export function dueAlerts(s: AppSettings, accounts: Partial<Record<Provider, Acc
     if (!a) continue
     const b = balances[provider]
     const name = PROVIDER_LABEL[provider]
-    if (b?.trafficLeftBytes !== undefined && b.trafficLeftBytes < s.lowTrafficMb * MIB) {
-      out.push({ key: `traffic:${provider}`, title: `${name}: traffic running low`, text: `${fmtGb(b.trafficLeftBytes)} left. Top up to keep the proxy working.` })
+    if (b?.trafficLeftBytes !== undefined) {
+      const left = b.trafficLeftBytes
+      const total = b.trafficTotalBytes ?? 0
+      const low = s.lowTrafficMb * MIB
+      const pct = (total / 100) * LOW_TRAFFIC_PERCENT
+      if (left < pct && !(left < low && low <= pct)) {
+        out.push({ key: `traffic5:${provider}`, title: `${name}: less than ${LOW_TRAFFIC_PERCENT}% traffic left`, text: `${fmtGb(left)} of ${fmtGb(total)} left. Top up to keep the proxy working.` })
+      } else if (left < low) {
+        out.push({ key: `traffic:${provider}`, title: `${name}: traffic running low`, text: `${fmtGb(left)} left. Top up to keep the proxy working.` })
+      }
     }
     for (const type of ['ISP', 'MOBILE'] as const) {
       const mine = a.proxies.filter((p) => p.type === type && p.expiresAt > 0)
@@ -377,6 +392,12 @@ export function dueAlerts(s: AppSettings, accounts: Partial<Record<Provider, Acc
 export function nextAlerts(due: Alert[], notified: string[]): { show: Alert[]; notified: string[] } {
   const was = new Set(notified)
   return { show: due.filter((a) => !was.has(a.key)), notified: due.map((a) => a.key) }
+}
+
+/** What to do when a static proxy's expiry ([expiresAt], 0 = unknown) is missing for lack of IPRoyal's Main API token; '' otherwise. */
+export function expiryHint(a: Account | undefined, expiresAt: number): string {
+  return a?.provider === 'IPROYAL' && !a.apiToken2.trim() && !expiresAt
+    ? 'Expiry unknown: add the Main API token in Settings → Providers → IPRoyal' : ''
 }
 
 /** One line for the UI, e.g. "32.6 GB left · ISP until 20 Apr · 1500 RUB". */

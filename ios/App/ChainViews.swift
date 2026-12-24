@@ -255,7 +255,7 @@ struct RouteCard: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(kindLabel(h.kind)).font(.caption).foregroundStyle(.secondary)
                         Text(value(h)).font(.headline).lineLimit(1).foregroundStyle(missing(h) ? Brand.down : Color.primary)
-                        if h.kind == .PROXY, let line = model.balances[h.provider.rawValue]?.summary(), !line.isEmpty {
+                        if h.kind == .PROXY, case let line = balanceLine(h), !line.isEmpty {
                             Text(line).font(.caption)
                                 .foregroundStyle(model.balances[h.provider.rawValue]?.errors.isEmpty == false ? Brand.down : Color.secondary)
                         }
@@ -290,6 +290,22 @@ struct RouteCard: View {
     }
 
     /// A hop whose VPN is gone (removed elsewhere, e.g. by a backup import): the tunnel refuses it, tap to choose.
+    /// Under a proxy hop: an ISP / mobile proxy's own expiry (or how to get it), otherwise what's left on the account.
+    private func balanceLine(_ h: Hop) -> String {
+        let b = model.balances[h.provider.rawValue]
+        if h.proxyType != .RESIDENTIAL {
+            let a = model.account(h.provider)
+            let list = a.proxies(h.proxyType)
+            if let p = list.first(where: { $0.id == h.proxyId }) ?? list.first {
+                let at = p.expiresAt > 0 ? p.expiresAt : b?.soonestExpiry(h.proxyType) ?? 0
+                if at > 0 { return Providers.describeExpiry(at).prefix(1).uppercased() + Providers.describeExpiry(at).dropFirst() }
+                if let hint = Providers.expiryHint(a, type: h.proxyType, expiresAt: at) { return hint }
+                if let e = b?.errors.first { return "Expiry unknown: \(e)" }
+            }
+        }
+        return b?.summary() ?? ""
+    }
+
     private func missing(_ h: Hop) -> Bool {
         if h.kind == .EXIT { return model.tailnetJoined == nil || h.exitNode.isEmpty }
         guard h.kind == .VPN else { return false }

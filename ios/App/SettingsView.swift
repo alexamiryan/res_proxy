@@ -167,7 +167,7 @@ struct ProtectionView: View {
                     }
                 }
             } header: { Text("Balances") } footer: {
-                Text("Checked about hourly for providers with API access (Settings → Providers). Each alert comes once and again only after the balance recovered and ran low again.")
+                Text("Checked about every 30 min for providers with API access (Settings → Providers). Geonode also warns when less than 5% of the traffic you bought is left. Each alert comes once and again only after the balance recovered and ran low again.")
             }
         }
         .navigationTitle("Protection")

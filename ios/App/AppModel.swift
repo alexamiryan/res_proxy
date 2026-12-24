@@ -593,14 +593,14 @@ final class AppModel: ObservableObject {
 
     var providerClient: ProviderClient { ProviderClient(fetch: appFetch) }
 
-    /// Fetches balances older than an hour (all with `force`), applies order expiries to the proxies, and notifies
-    /// low balances not notified yet (the tunnel does the same about hourly; they share the record).
+    /// Fetches balances older than 30 min (all with `force`), applies order expiries to the proxies, and notifies
+    /// low balances not notified yet (the tunnel does the same; they share the record).
     func refreshBalances(force: Bool, only: Provider? = nil) async {
         #if DEBUG
         if demo { return }
         #endif
         for a in accounts where a.hasBalanceApi && (only == nil || only == a.provider) {
-            if !force, let b = balances[a.provider.rawValue], nowMs() - b.fetchedAt < Providers.balanceMaxAgeMs { continue }
+            if !force, let b = balances[a.provider.rawValue], nowMs() - b.fetchedAt < (b.errors.isEmpty ? Providers.balanceMaxAgeMs : Providers.balanceRetryMs) { continue }
             guard let fetched = await providerClient.balance(a) else { continue }
             let b = store.saveBalance(fetched)
             balances[a.provider.rawValue] = b

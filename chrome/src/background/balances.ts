@@ -1,4 +1,4 @@
-// Provider balances (traffic left, plan / proxy expiry, money) and low-balance notifications. Fetched about hourly
+// Provider balances (traffic left, plan / proxy expiry, money) and low-balance notifications. Fetched about every 30 min
 // (alarm "balances") and on demand from the options page. Balances and the set of shown alerts live in
 // chrome.storage.local (`balances`, `balanceAlerted`): not secret, not in backups. Proxy expiry dates found on the
 // way are written into the (encrypted) accounts.
@@ -7,7 +7,7 @@ import { type Account, type Provider, PROVIDER_LABEL } from '../core/models'
 import { geonodeAuth } from '../core/locations'
 import {
   type Balance, GEONODE_USAGE_URL, IPROYAL_ME_URL, IPROYAL_ORDERS_URL, ProviderApiError, apiIdentity, applyOrderExpiry, dueAlerts, hasBalanceApi,
-  mergeRemote, mobileproxyUrl, nextAlerts, parseGeonodeTrafficLeft, parseIpRoyalMe, parseIpRoyalOrders, parseMobileproxyBalance,
+  mergeRemote, mobileproxyUrl, nextAlerts, parseGeonodeTraffic, parseIpRoyalMe, parseIpRoyalOrders, parseMobileproxyBalance,
   parseMobileproxyList, soonestOrder,
 } from '../core/providers'
 import { notify } from './browser'
@@ -18,7 +18,10 @@ export type Balances = Partial<Record<Provider, Balance>>
 type ApiFetch = (url: string, init?: RequestInit) => Promise<Response>
 
 export const BALANCE_ALARM = 'balances'
-const MAX_AGE_MS = 55 * 60_000
+export const BALANCE_PERIOD_MIN = 30
+const MAX_AGE_MS = 25 * 60_000
+/** After a failed fetch. */
+const RETRY_MS = 2 * 60_000
 /** On-demand refreshes closer together than this reuse the last answer (mobileproxy.space allows one per 5 s). */
 const MIN_GAP_MS = 10_000
 
@@ -45,7 +48,7 @@ export async function refreshBalances(apiFetch: ApiFetch, force: boolean): Promi
     ids[a.provider] = id
     const old = prev[a.provider]
     const age = old ? Date.now() - old.fetchedAt : Infinity
-    if (old && age < (force ? MIN_GAP_MS : MAX_AGE_MS)) { got[a.provider] = old; return }
+    if (old && age < (force ? MIN_GAP_MS : old.error ? RETRY_MS : MAX_AGE_MS)) { got[a.provider] = old; return }
     let f = inflight.get(a.provider)
     if (!f || f.id !== id) {
       const p = fetchBalance(apiFetch, a, old).finally(() => { if (inflight.get(a.provider)?.p === p) inflight.delete(a.provider) })
@@ -132,7 +135,9 @@ async function fetchBalance(apiFetch: ApiFetch, a: Account, old: Balance | undef
     if (auth) {
       await part(async () => {
         const basic = btoa(String.fromCharCode(...new TextEncoder().encode(`${auth[0]}:${auth[1]}`)))
-        b.trafficLeftBytes = parseGeonodeTrafficLeft(await apiText(apiFetch, a.provider, GEONODE_USAGE_URL, { Authorization: `Basic ${basic}` }))
+        const t = parseGeonodeTraffic(await apiText(apiFetch, a.provider, GEONODE_USAGE_URL, { Authorization: `Basic ${basic}` }))
+        b.trafficLeftBytes = t.left
+        b.trafficTotalBytes = t.total
       })
     }
   } else if (a.provider === 'MOBILEPROXY') {
@@ -145,7 +150,7 @@ async function fetchBalance(apiFetch: ApiFetch, a: Account, old: Balance | undef
       const list = parseMobileproxyList(await apiText(apiFetch, a.provider, mobileproxyUrl('get_my_proxy'), auth))
       const exp = list.map((p) => p.expiresAt).filter((t) => t > 0)
       b.mobileExpiry = exp.length ? Math.min(...exp) : undefined
-      // Hourly: only the expiry of proxies already imported ("Refresh from provider" imports new ones).
+      // Regular refresh: only the expiry of proxies already imported ("Refresh from provider" imports new ones).
       await updateProxies(a.provider, id, (cur) => {
         let changed = false
         const out = cur.map((p) => {

@@ -466,4 +466,12 @@ class NetFixesTest {
         repo.remember(report(Verdict.CLEAN))
         assertEquals(Verdict.CLEAN, repo.cached("9.9.9.9")!!.verdict)
     }
+
+    /** Schema 5: the old 3-day default for expiry warnings becomes 5; other numbers stay. */
+    @Test fun expiryWarningDaysAreUpgraded() {
+        val repo = SettingsRepository(MemStore(), FakeSecrets())
+        assertEquals(5, repo.upgrade(dev.resproxy.data.AppSettings(schema = 4, lowDays = 3)).lowDays)
+        assertEquals(7, repo.upgrade(dev.resproxy.data.AppSettings(schema = 4, lowDays = 7)).lowDays)
+        assertEquals(3, repo.upgrade(dev.resproxy.data.AppSettings(schema = 5, lowDays = 3)).lowDays)
+    }
 }

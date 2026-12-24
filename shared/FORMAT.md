@@ -86,11 +86,11 @@ keep the ones added by hand). All strings default `""`, numbers `0`, `id` random
 Proxy types per provider (first = default): IPRoyal `RESIDENTIAL, ISP, MOBILE`; Geonode `RESIDENTIAL, ISP`;
 mobileproxy.space `MOBILE`; Custom `RESIDENTIAL`.
 
-### AppSettings (schema 4)
+### AppSettings (schema 5)
 
 | Field | Type / default | Notes |
 |---|---|---|
-| `schema` | int, 4 | below 2: kill switch, auto-connect, auto-rotate on, threshold SUSPICIOUS, 10 rotations. Below 3: lifetime 1440 → 10080. Below 4 (or `chains` empty): one chain is built from the legacy fields (see Chains) |
+| `schema` | int, 5 | below 2: kill switch, auto-connect, auto-rotate on, threshold SUSPICIOUS, 10 rotations. Below 3: lifetime 1440 → 10080. Below 4 (or `chains` empty): one chain is built from the legacy fields (see Chains). Below 5: `lowDays` 3 (the old default) → 5 |
 | `provider` | `IPROYAL` \| `GEONODE` \| `MOBILEPROXY` \| `GENERIC` | `GENERIC` is "Custom" in the UI |
 | `location` | `{country, countryName, state, stateName, city, cityName}` | codes are provider targeting tokens, names for display |
 | `sessionId` | string | current sticky session |
@@ -119,7 +119,7 @@ mobileproxy.space `MOBILE`; Custom `RESIDENTIAL`.
 | `keepIp` | `[ProxyType]`, `["ISP"]` | never change the IP on its own (no auto-rotate, no dead-exit switch); New IP / picking another IP asks twice |
 | `balanceAlerts` | bool, true | notify when traffic or time runs low |
 | `lowTrafficMb` | int, 1024 | traffic left below this (MiB) |
-| `lowDays` | int, 3 | a proxy / plan expiring within this many days |
+| `lowDays` | int, 5 | a proxy / plan expiring within this many days |
 | `chains` | `[Chain]` | saved chains (see Chains), in the order the apps show them (chips, widget; the user can reorder them); never empty after decoding |
 | `activeChain` | string | `Chain.id` in use; unknown or empty = the first chain |
 | `rules` | `[Rule]`, `[]` | site rules, first match wins (see Rules) |
@@ -168,8 +168,8 @@ Legacy fields: the active chain is mirrored into `provider`, `proxyType`, `proxy
 unchanged when it has none), `chainEnabled` and `vpnExit` (from its `VPN` hop: `chainEnabled` = it has one; `vpnExit`
 unchanged when it hasn't) on every save, so Chrome and older builds keep working. Decoding a schema < 4 settings or
 backup (or `chains` empty) builds one chain `{id: "main", name: "My chain"}` with a `VPN` hop (`vpn` = `vpnExit`) when
-`chainEnabled` and `vpnExit` is set, then a `PROXY` hop from the legacy fields, and makes it active. A schema-4 import
-keeps its `chains`; the legacy fields are derived again.
+`chainEnabled` and `vpnExit` is set, then a `PROXY` hop from the legacy fields, and makes it active. An import of schema 4 or
+later keeps its `chains`; the legacy fields are derived again.
 
 One tailnet node has one exit-node setting: every chain in use at once (the active chain and the targets of rules)
 must name the same exit node (or none). Only one WireGuard tunnel runs at a time: a rule's chain may use the active
@@ -437,18 +437,23 @@ normalized to lowercase `[a-z0-9]` ("New York" → `newyork`); empty means "any"
 
 ## Balances (not in backups)
 
-Fetched about hourly while an account has API access; shown per provider; alerts once per crossing (re-armed when the
-value recovers).
+Fetched about every 30 min (after a failure again from 2 min on) while an account has API access; shown per provider; alerts once per crossing (re-armed when the
+value recovers). Traffic alerts: below `lowTrafficMb`, and below 5% of the traffic bought where the provider reports
+it (Geonode only). Each limit has its own alert, but only the lowest one crossed is due, so passing both at once
+notifies once. Proxies with the same expiry (one order) share one expiry alert.
 
 - IPRoyal residential: `GET https://resi-api.iproyal.com/v1/me`, `Authorization: Bearer <apiToken>` → `available_traffic`
   (GB, float) = traffic left.
-- IPRoyal ISP / mobile: `GET https://apid.iproyal.com/v1/reseller/orders?per_page=100&status=confirmed`,
+- IPRoyal ISP: `GET https://apid.iproyal.com/v1/reseller/orders?product_id=9&page=1&per_page=100&status=confirmed`
+  (product 9 = "ISP Dedicated"; `product_id` and `page` are required although the docs call them optional, else 422; the
+  product list has no mobile proxies, so their expiry isn't available),
   `X-Access-Token: <apiToken2>` → `data[].expire_date` (`YYYY-MM-DD HH:MM:SS`, taken as UTC), `product_name`,
   `proxy_data.ports` (`"http|https"`, `socks5`), `proxy_data.proxies` (strings `ip:port:user:pass` or `ip`, or objects with
   `ip`/`host`, `username`, `password`). A proxy whose host appears in an order gets that order's expiry; otherwise the
   soonest expiry of the matching product type (`product_name` containing "mobile"/"4g" = mobile, else ISP) is shown.
 - Geonode: `GET https://monitor.geonode.com/monitor-light/proxies`, Basic auth (dashboard login, else proxy login) →
-  `data.bandwidth.data.default` = traffic left in bytes (what the dashboard shows as remaining; low-traffic alert like IPRoyal).
+  `data.bandwidth.data`: `default` = bytes used, `totalBandwidthInGB` = GB bought (GB = 1e9). Traffic left = total − used,
+  at least 0; without a total it's an error, never the used figure. Low-traffic alert like IPRoyal.
 - mobileproxy.space: `GET https://mpsapi.com/api.html?command=get_my_proxy`, `Authorization: Bearer <apiToken>` → JSON
   array (numbers may be strings): `proxy_id`, `proxy_exp` (`YYYY-MM-DD HH:MM:SS`, taken as UTC+3), `proxy_hostname`,
   `proxy_host_ip`, `proxy_http_port`, `proxy_socks5_port`, `proxy_login`, `proxy_pass`, `proxy_geo`, `proxy_operator`,

@@ -7,7 +7,7 @@ import {
   emptyApiKeys, normStaticProxy, restoreSession, vpnExitImported,
 } from '../core/models'
 import { mergePasted, parseProxyList } from '../core/providers'
-import { BALANCE_ALARM, accountsChanged, checkAlerts, importProxies, loadBalances, refreshBalances } from './balances'
+import { BALANCE_ALARM, BALANCE_PERIOD_MIN, accountsChanged, checkAlerts, importProxies, loadBalances, refreshBalances } from './balances'
 import { normalizeMullvad as normMv } from '../core/vpn'
 import { open as openBackup, seal } from '../core/backup'
 import { type LocationCatalog, CATALOG_MAX_AGE_MS, authError, builtInCatalog, canFetch, catalogRequest, parseCatalog } from '../core/locations'
@@ -36,7 +36,7 @@ void refreshHelper()
 chrome.runtime.onStartup.addListener(() => { void tunnel.resume('startup') })
 chrome.runtime.onInstalled.addListener((d) => {
   void chrome.alarms.create('health', { periodInMinutes: 0.5 })
-  void chrome.alarms.create(BALANCE_ALARM, { periodInMinutes: 60, delayInMinutes: 1 })
+  void chrome.alarms.create(BALANCE_ALARM, { periodInMinutes: BALANCE_PERIOD_MIN, delayInMinutes: 1 })
   if (d.reason === 'install') void chrome.runtime.openOptionsPage()
   // After an update or reload the worker starts over with empty session storage: a connection that was on comes
   // back (connect() closes the gate and sets the dead PAC first). A Chrome update is a browser start: onStartup decides.
@@ -49,7 +49,7 @@ chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === 'health') { void tunnel.alarm().catch((e) => log.warn('health', e)); void reloadIfRebuilt() }
   if (a.name === BALANCE_ALARM) void refreshBalances(tunnel.apiFetch, false).catch((e) => log.warn('balances', e))
 })
-void chrome.alarms.get(BALANCE_ALARM).then((a) => { if (!a) void chrome.alarms.create(BALANCE_ALARM, { periodInMinutes: 60, delayInMinutes: 1 }) })
+void chrome.alarms.get(BALANCE_ALARM).then((a) => { if (a?.periodInMinutes !== BALANCE_PERIOD_MIN) void chrome.alarms.create(BALANCE_ALARM, { periodInMinutes: BALANCE_PERIOD_MIN, delayInMinutes: 1 }) })
 
 // Unpacked installs never update on their own: when a new build is copied over this folder, reload ourselves.
 // A running connection resumes after the reload (helper mode reconnects).
@@ -67,7 +67,7 @@ async function reloadIfRebuilt() {
     chrome.runtime.reload()
   }
 }
-void chrome.alarms.get('health').then((a) => { if (!a) void chrome.alarms.create('health', { periodInMinutes: 0.5 }) })
+void chrome.alarms.get('health').then((a) => { if (a?.periodInMinutes !== BALANCE_PERIOD_MIN) void chrome.alarms.create('health', { periodInMinutes: 0.5 }) })
 // A plain worker restart (suspended and woken): carry on. With empty session storage it does nothing: then this is a
 // browser start or an extension reload, and onStartup / onInstalled decide.
 void tunnel.resume('wake')

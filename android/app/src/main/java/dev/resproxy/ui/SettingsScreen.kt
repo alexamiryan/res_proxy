@@ -226,7 +226,7 @@ fun SettingsPageScreen(page: SettingsPage, onBack: () -> Unit, onPage: (Settings
                     }
                 }
                 SettingsGroup("Low balance alerts") {
-                    SwitchRow("Notify when running low", "Residential traffic or ISP / mobile proxy time, checked about hourly", s.balanceAlerts) { v ->
+                    SwitchRow("Notify when running low", "Residential traffic or ISP / mobile proxy time, checked about every 30 min. Geonode also at 5% left.", s.balanceAlerts) { v ->
                         update { it.copy(balanceAlerts = v) }
                     }
                     if (s.balanceAlerts) Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

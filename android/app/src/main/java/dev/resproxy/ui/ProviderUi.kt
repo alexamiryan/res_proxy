@@ -59,12 +59,11 @@ fun ConfirmTwice(what: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
 
 fun productLabel(p: Provider, t: ProxyType) = if (p.types.size > 1) "${p.label} · ${t.label}" else p.label
 
-/** Home: which provider and product, the IP for ISP / mobile, and what's left on the account. */
+/** Home: which provider and product, the IP for ISP / mobile, (what's left is on the route card). */
 @Composable
 fun ProxyCard(
     s: AppSettings,
     accounts: Map<Provider, Account>,
-    balances: Map<Provider, Balance>,
     onPickProduct: () -> Unit,
     onPickIp: () -> Unit,
 ) {
@@ -76,20 +75,17 @@ fun ProxyCard(
                 val sel = s.selectedProxy(a)
                 PickerRow("IP" + if (s.ipLocked) " · kept" else "", sel?.label ?: "Add proxies in Settings → Providers", onClick = onPickIp)
             }
-            balanceLine(s, a, balances[s.provider])?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 8.dp))
-            }
         }
     }
 }
 
-/** One line under the proxy picker: traffic left, or the selected proxy's expiry. */
+/** The route card's line under the proxy: traffic left, or the selected proxy's expiry; why it isn't known if a check failed. */
 fun balanceLine(s: AppSettings, a: Account?, b: Balance?): String? {
     val sel = if (s.proxyType == ProxyType.RESIDENTIAL) null else s.selectedProxy(a)
     val parts = listOfNotNull(
         if (s.proxyType == ProxyType.RESIDENTIAL) b?.trafficLeftBytes?.let { "${Providers.formatBytes(it)} left" } else null,
-        sel?.let { p -> Providers.expiryOf(p, b).takeIf { it > 0 }?.let { expiryText(it).replaceFirstChar(Char::uppercase) } },
+        sel?.let { p -> Providers.expiryOf(p, b).takeIf { it > 0 }?.let { expiryText(it).replaceFirstChar(Char::uppercase) } ?: Providers.expiryHint(a, p, b)
+            ?: b?.error?.let { "Expiry unknown: $it" } },
         b?.money?.let { String.format(java.util.Locale.US, "Balance %.2f %s", it, b.currency).trim() },
     )
     return parts.joinToString(" · ").ifEmpty { null }

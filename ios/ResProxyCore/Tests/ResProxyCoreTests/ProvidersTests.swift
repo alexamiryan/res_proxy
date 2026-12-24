@@ -50,6 +50,7 @@ final class ProvidersTests: XCTestCase {
 
     func testIpRoyalOrders() throws {
         let got = try Providers.ipRoyalOrders(try body("iproyalOrders"))
+        XCTAssertEqual(section("iproyalOrders")["url"] as? String, Providers.ipRoyalOrdersURL)
         let want = section("iproyalOrders")["orders"] as! [[String: Any]]
         XCTAssertEqual(got.count, want.count)
         for (g, w) in zip(got, want) {
@@ -94,7 +95,11 @@ final class ProvidersTests: XCTestCase {
     }
 
     func testGeonodeTrafficLeft() throws {
-        XCTAssertEqual(try Providers.geonodeTrafficLeft(try body("geonodeUsage")), (section("geonodeUsage")["leftBytes"] as! NSNumber).int64Value)
+        let t = try Providers.geonodeTraffic(try body("geonodeUsage"))
+        XCTAssertEqual(t.left, (section("geonodeUsage")["leftBytes"] as! NSNumber).int64Value)
+        XCTAssertEqual(t.total, (section("geonodeUsage")["totalBytes"] as! NSNumber).int64Value)
+        XCTAssertEqual(try Providers.geonodeTraffic(#"{"data":{"bandwidth":{"data":{"default":2000000000,"totalBandwidthInGB":1}}}}"#).left, 0)
+        XCTAssertThrowsError(try Providers.geonodeTraffic(#"{"data":{"bandwidth":{"data":{"default":2000000000}}}}"#))
     }
 
     func testRefreshKeepsHandAddedAndSelection() {
@@ -134,6 +139,44 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(Providers.alertsToSend(due, fired: recovered.fired).send.map(\.key), ["IPROYAL|traffic"])
         s.balanceAlerts = false
         XCTAssertTrue(Providers.dueAlerts(settings: s, accounts: [a], balances: ["IPROYAL": b], now: now).isEmpty)
+    }
+
+    /// 5% of the traffic bought and the user's MB limit: one alert at a time, for the lowest limit crossed.
+    func testFivePercentAlert() {
+        func keys(_ left: Int64, _ total: Int64?) -> [String] {
+            var b = Balance(provider: .GEONODE, fetchedAt: 1)
+            b.trafficLeftBytes = left * 1_000_000
+            b.trafficTotalBytes = total.map { $0 * 1_000_000_000 }
+            return Providers.dueAlerts(settings: AppSettings(), accounts: [Account(provider: .GEONODE, username: "u", password: "p")],
+                                       balances: ["GEONODE": b], now: 0).map(\.key)
+        }
+        XCTAssertEqual(keys(3000, 60), [])
+        XCTAssertEqual(keys(2999, 60), ["GEONODE|traffic5"])
+        XCTAssertEqual(keys(521, 60), ["GEONODE|traffic"])
+        // A small plan: the MB limit comes first, then 5%.
+        XCTAssertEqual(keys(900, 10), ["GEONODE|traffic"])
+        XCTAssertEqual(keys(400, 10), ["GEONODE|traffic5"])
+        XCTAssertEqual(keys(2999, nil), [])
+    }
+
+    /// Proxies of one order expire together: one alert, not one each.
+    func testProxiesOfOneOrderAlertOnce() {
+        let now: Int64 = 1_800_000_000_000, day: Int64 = 86_400_000
+        var a = Account(provider: .IPROYAL, username: "", password: "")
+        a.proxies = (1...5).map { StaticProxy(type: .ISP, host: "h\($0)", expiresAt: now + 5 * day - 1) }
+            + [StaticProxy(type: .ISP, host: "later", expiresAt: now + 5 * day)]
+        let due = Providers.dueAlerts(settings: AppSettings(), accounts: [a], balances: [:], now: now)
+        XCTAssertEqual(due.count, 1)
+        XCTAssertTrue(due[0].body.contains("5 of your proxies"))
+    }
+
+    func testExpiryHint() {
+        var a = Account(provider: .IPROYAL, username: "", password: "")
+        XCTAssertNotNil(Providers.expiryHint(a, expiresAt: 0))
+        XCTAssertNil(Providers.expiryHint(a, expiresAt: 5))
+        a.apiToken2 = "t"
+        XCTAssertNil(Providers.expiryHint(a, expiresAt: 0))
+        XCTAssertNil(Providers.expiryHint(Account(provider: .GEONODE, username: "", password: ""), expiresAt: 0))
     }
 
     func testDates() {

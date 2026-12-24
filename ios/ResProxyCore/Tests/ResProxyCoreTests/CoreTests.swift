@@ -57,7 +57,7 @@ final class BackupTests: XCTestCase {
 
     func testIgnoresUnknownFieldsAndMigratesLegacyChain() throws {
         var p = try JSONDecoder().decode(BackupPayload.self, from: Data(#"{"futureTop":1,"settings":{"futureSetting":"x","connection":{"futureConn":true}},"chain":{"name":"Old","config":"[Interface]"}}"#.utf8))
-        XCTAssertEqual(p.settings.schema, 4)
+        XCTAssertEqual(p.settings.schema, 5)
         XCTAssertEqual(p.settings.chain.hops.map(\.kind), [.PROXY])
         p.migrateLegacyChain()
         XCTAssertEqual(p.vpnProfiles.count, 1)
@@ -123,7 +123,10 @@ final class SettingsTests: XCTestCase {
         let s = try decode(#"{"schema":1,"killSwitch":false,"connection":{"lifetimeMinutes":1440}}"#)
         XCTAssertTrue(s.killSwitch)
         XCTAssertEqual(s.connection.lifetimeMinutes, MAX_LIFETIME_MINUTES)
-        XCTAssertEqual(s.schema, 4)
+        XCTAssertEqual(s.schema, 5)
+        XCTAssertEqual(try decode(#"{"schema":4,"lowDays":3}"#).lowDays, 5)
+        XCTAssertEqual(try decode(#"{"schema":4,"lowDays":7}"#).lowDays, 7)
+        XCTAssertEqual(try decode(#"{"schema":5,"lowDays":3}"#).lowDays, 3)
         XCTAssertEqual(try decode(#"{"schema":3,"connection":{"lifetimeMinutes":1440}}"#).connection.lifetimeMinutes, 1440)
     }
 

@@ -64,6 +64,8 @@ public struct Balance: Codable, Equatable, Sendable {
     public var fetchedAt: Int64 = 0
     /// Residential traffic left (bytes, GB = 1e9): IPRoyal, Geonode.
     public var trafficLeftBytes: Int64?
+    /// Traffic bought, where the provider says (Geonode): the 5% alert needs it.
+    public var trafficTotalBytes: Int64?
     /// mobileproxy.space: account balance (RUB).
     public var money: Double?
     public var currency: String?
@@ -79,6 +81,7 @@ public struct Balance: Codable, Equatable, Sendable {
         provider = c.e("provider", Provider.GENERIC)
         fetchedAt = c.int64("fetchedAt", 0)
         trafficLeftBytes = try? c.decodeIfPresent(Int64.self, forKey: AnyKey("trafficLeftBytes"))
+        trafficTotalBytes = try? c.decodeIfPresent(Int64.self, forKey: AnyKey("trafficTotalBytes"))
         money = try? c.decodeIfPresent(Double.self, forKey: AnyKey("money"))
         currency = try? c.decodeIfPresent(String.self, forKey: AnyKey("currency"))
         orders = c.v("orders", [ProxyOrder]())
@@ -91,6 +94,7 @@ public struct Balance: Codable, Equatable, Sendable {
         guard let old, !errors.isEmpty else { return self }
         var b = self
         b.trafficLeftBytes = trafficLeftBytes ?? old.trafficLeftBytes
+        b.trafficTotalBytes = trafficTotalBytes ?? old.trafficTotalBytes
         b.money = money ?? old.money
         b.currency = currency ?? old.currency
         if b.orders.isEmpty { b.orders = old.orders }
@@ -128,11 +132,16 @@ public struct BalanceAlert: Equatable, Sendable {
 
 public enum Providers {
     public static let ipRoyalMeURL = "https://resi-api.iproyal.com/v1/me"
-    public static let ipRoyalOrdersURL = "https://apid.iproyal.com/v1/reseller/orders?per_page=100&status=confirmed"
+    /// IPRoyal's ISP orders (product 9 = ISP; the API requires product_id and page although its docs say optional).
+    public static let ipRoyalOrdersURL = "https://apid.iproyal.com/v1/reseller/orders?product_id=9&page=1&per_page=100&status=confirmed"
     public static let mobileProxyURL = "https://mpsapi.com/api.html"
     public static let geonodeUsageURL = "https://monitor.geonode.com/monitor-light/proxies"
     /// Polling period for balances (app and tunnel).
-    public static let balanceMaxAgeMs: Int64 = 3_600_000
+    public static let balanceMaxAgeMs: Int64 = 1_800_000
+    /// After a failed fetch.
+    public static let balanceRetryMs: Int64 = 120_000
+    /// Alert when less than this share of the traffic bought is left.
+    static let lowTrafficPercent: Int64 = 5
 
     typealias O = [String: Any]
 
@@ -385,12 +394,13 @@ public enum Providers {
 
     // MARK: Geonode
 
-    /// `GET /monitor-light/proxies` → `data.bandwidth.data.default` = traffic left (bytes).
-    public static func geonodeTrafficLeft(_ body: String) throws -> Int64 {
+    /// `GET /monitor-light/proxies` → `data.bandwidth.data`: traffic left and bought (bytes); left = bought (`totalBandwidthInGB`,
+    /// GB = 1e9) minus used (`default`, bytes).
+    public static func geonodeTraffic(_ body: String) throws -> (left: Int64, total: Int64) {
         let o = try json(body) as? O
         let d = ((o?["data"] as? O)?["bandwidth"] as? O)?["data"] as? O
-        guard let v = double(d?["default"]), v.isFinite else { throw UserError("Geonode didn't report the traffic left") }
-        return clamp(v.rounded())
+        guard let used = double(d?["default"]), let totalGb = double(d?["totalBandwidthInGB"]), used.isFinite, totalGb.isFinite else { throw UserError("Geonode didn't report the traffic left") }
+        return (max(0, clamp((totalGb * 1e9 - used).rounded())), clamp((totalGb * 1e9).rounded()))
     }
 
     // MARK: alerts
@@ -414,8 +424,15 @@ public enum Providers {
         return "until " + f.string(from: Date(timeIntervalSince1970: TimeInterval(at) / 1000))
     }
 
-    /// Low-balance conditions right now: residential traffic below `lowTrafficMb`, ISP / mobile proxies (or orders)
-    /// expiring within `lowDays`. Geonode's usage and mobileproxy.space's money balance have no threshold.
+    /// What to do when a static proxy's expiry (0 = unknown) is missing for lack of IPRoyal's Main API token; nil otherwise.
+    public static func expiryHint(_ a: Account, type: ProxyType = .ISP, expiresAt: Int64) -> String? {
+        guard a.provider == .IPROYAL, type == .ISP, expiresAt <= 0, a.apiToken2.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        return "Expiry unknown: add the Main API token in Settings → Providers → IPRoyal"
+    }
+
+    /// Low-balance conditions right now: residential traffic below `lowTrafficMb` or 5% of the traffic
+    /// bought (only the lowest limit crossed, so passing both at once is one notification), ISP / mobile proxies (or orders)
+    /// expiring within `lowDays`. mobileproxy.space's money balance has no threshold.
     public static func dueAlerts(settings s: AppSettings, accounts: [Account], balances: [String: Balance], now: Int64) -> [BalanceAlert] {
         guard s.balanceAlerts else { return [] }
         var out: [BalanceAlert] = []
@@ -424,14 +441,29 @@ public enum Providers {
         for a in accounts {
             let p = a.provider
             let b = balances[p.rawValue]
-            if let left = b?.trafficLeftBytes, left < lowBytes {
-                out.append(BalanceAlert(key: "\(p.rawValue)|traffic", title: "\(p.label): traffic running low",
-                                        body: "\(formatGB(max(0, left))) of residential traffic left."))
+            if let left = b?.trafficLeftBytes {
+                let total = b?.trafficTotalBytes ?? 0
+                let pct = total / 100 * lowTrafficPercent
+                if left < pct && !(left < lowBytes && lowBytes <= pct) {
+                    out.append(BalanceAlert(key: "\(p.rawValue)|traffic5", title: "\(p.label): less than \(lowTrafficPercent)% traffic left",
+                                            body: "\(formatGB(max(0, left))) of \(formatGB(total)) left."))
+                } else if left < lowBytes {
+                    out.append(BalanceAlert(key: "\(p.rawValue)|traffic", title: "\(p.label): traffic running low",
+                                            body: "\(formatGB(max(0, left))) of residential traffic left."))
+                }
             }
             let proxies = b.map { applyOrderExpiries(a.proxies, $0.orders) } ?? a.proxies
+            // Proxies of one order expire together: one alert for them.
+            var seen: [(type: ProxyType, at: Int64)] = []
             for x in proxies where x.expiresAt > 0 && x.expiresAt < horizon {
-                out.append(BalanceAlert(key: "\(p.rawValue)|proxy|\(x.id)", title: "\(p.label): \(x.type.shortLabel) proxy \(x.expiresAt <= now ? "expired" : "expiring")",
-                                        body: "\(x.label) \(describeExpiry(x.expiresAt, now: now)). Renew it with \(p.label)."))
+                if seen.contains(where: { $0.type == x.type && $0.at == x.expiresAt }) { continue }
+                seen.append((x.type, x.expiresAt))
+                let n = proxies.filter { $0.type == x.type && $0.expiresAt == x.expiresAt }.count
+                let state = x.expiresAt <= now ? "expired" : "expiring"
+                out.append(BalanceAlert(key: "\(p.rawValue)|proxy|\(x.id)",
+                                        title: "\(p.label): \(x.type.shortLabel) \(n == 1 ? "proxy" : "proxies") \(state)",
+                                        body: n == 1 ? "\(x.label) \(describeExpiry(x.expiresAt, now: now)). Renew it with \(p.label)."
+                                            : "The order with \(n) of your proxies \(describeExpiry(x.expiresAt, now: now)). Renew it with \(p.label)."))
             }
             // Orders of a type none of the account's proxies carries an expiry for.
             for t in [ProxyType.ISP, .MOBILE] where !proxies.contains(where: { $0.type == t && $0.expiresAt > 0 }) {
@@ -522,7 +554,9 @@ public struct ProviderClient: Sendable {
             do {
                 let req = HTTPRequest(url: Providers.geonodeUsageURL,
                                       headers: ["Authorization": "Basic \(Data("\(u):\(p)".utf8).base64EncodedString())", "Accept": "application/json"])
-                b.trafficLeftBytes = try Providers.geonodeTrafficLeft(try await get(req, "Geonode"))
+                let t = try Providers.geonodeTraffic(try await get(req, "Geonode"))
+                b.trafficLeftBytes = t.left
+                b.trafficTotalBytes = t.total
             } catch {
                 b.errors.append(error.localizedDescription)
             }

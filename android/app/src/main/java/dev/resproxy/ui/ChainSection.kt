@@ -171,6 +171,8 @@ fun RouteCard(
     status: TunnelStatus,
     profiles: List<VpnProfile>,
     relays: List<MullvadRelay>,
+    /** Under the proxy: its expiry or the traffic left. */
+    proxyNote: String?,
     onPickVpn: () -> Unit,
     onPickProxy: () -> Unit,
 ) {
@@ -202,6 +204,10 @@ fun RouteCard(
                         val place = if (h.proxyType == ProxyType.RESIDENTIAL) " · " + h.location.label else ""
                         HopRow("↓ Proxy", productLabel(h.provider, h.proxyType) + place, missing = false, onClick = onPickProxy,
                             onRemove = { remove(HopKind.PROXY) })
+                        proxyNote?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(bottom = 8.dp))
+                        }
                     }
                     null -> Unit
                 }

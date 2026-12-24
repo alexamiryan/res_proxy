@@ -77,7 +77,10 @@ describe('settings', () => {
     const s = normSettings({ schema: 1, killSwitch: false, connection: { lifetimeMinutes: 1440 } })
     expect(s.killSwitch).toBe(true)
     expect(s.connection.lifetimeMinutes).toBe(MAX_LIFETIME_MINUTES)
-    expect(s.schema).toBe(4)
+    expect(s.schema).toBe(5)
+    expect(normSettings({ schema: 4, lowDays: 3 }).lowDays).toBe(5)
+    expect(normSettings({ schema: 4, lowDays: 7 }).lowDays).toBe(7)
+    expect(normSettings({ schema: 5, lowDays: 3 }).lowDays).toBe(3)
     expect(normSettings({ schema: 3, connection: { lifetimeMinutes: 1440 } }).connection.lifetimeMinutes).toBe(1440)
   })
 

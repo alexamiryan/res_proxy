@@ -7,7 +7,7 @@ final class ChainsTests: XCTestCase {
 
     func testSchema3BuildsOneChainFromLegacyFields() throws {
         let s = try decode(#"{"schema":3,"provider":"GEONODE","location":{"country":"fr"},"chainEnabled":true,"vpnExit":"mullvad:se","proxyType":"RESIDENTIAL"}"#)
-        XCTAssertEqual(s.schema, 4)
+        XCTAssertEqual(s.schema, 5)
         XCTAssertEqual(s.chains.count, 1)
         XCTAssertEqual(s.activeChain, "main")
         XCTAssertEqual(s.chain.hops.map(\.kind), [.VPN, .PROXY])

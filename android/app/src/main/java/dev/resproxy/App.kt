@@ -42,7 +42,10 @@ import kotlinx.coroutines.sync.withLock
 import dev.resproxy.provider.keepingFrom
 import java.io.File
 
-private const val BALANCE_EVERY_MS = 60 * 60 * 1000L
+/** Balances are fetched every 30 min: the 15-min job runs a little early or late, so slightly less here. */
+private const val BALANCE_EVERY_MS = 25 * 60 * 1000L
+/** After a failed check: sooner, so a fixed token, network or app update shows soon. */
+private const val BALANCE_RETRY_MS = 2 * 60 * 1000L
 
 private val Context.dataStore by preferencesDataStore("resproxy")
 
@@ -267,7 +270,7 @@ class AppContainer(context: Context) {
     private val balanceLock = kotlinx.coroutines.sync.Mutex()
 
     /**
-     * Asks every provider with API access what's left (at most hourly unless [force]), stores it, updates proxy lists
+     * Asks every provider with API access what's left (about every 30 min unless [force]), stores it, updates proxy lists
      * the provider's API reports (mobileproxy.space, IPRoyal order expiries) and notifies low balances once.
      */
     suspend fun refreshBalances(force: Boolean = false, only: Provider? = null) = balanceLock.withLock {
@@ -276,7 +279,8 @@ class AppContainer(context: Context) {
         for (a in accounts.accounts.first().values) {
             if (only != null && a.provider != only) continue
             if (!dev.resproxy.provider.Providers.canFetchBalance(a)) continue
-            if (!force && now - (known[a.provider]?.fetchedAt ?: 0) < BALANCE_EVERY_MS) continue
+            val last = known[a.provider]
+            if (!force && last != null && now - last.fetchedAt < (if (last.error != null) BALANCE_RETRY_MS else BALANCE_EVERY_MS)) continue
             val (b, updated) = kotlinx.coroutines.withContext(Dispatchers.IO) { dev.resproxy.provider.Providers.fetch(a, now) }
             balances.save(b.keepingFrom(known[a.provider]))
             accounts.applyFetched(a, updated)

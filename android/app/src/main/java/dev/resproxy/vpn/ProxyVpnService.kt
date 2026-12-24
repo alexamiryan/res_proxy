@@ -457,7 +457,7 @@ class ProxyVpnService : VpnService() {
                 // The residential place: a pushed or edited chain can change only that (the pickers apply it through
                 // switchSession, which stores the new keys, so one change is one update).
                 if (s.chain.hop(HopKind.PROXY) != null && s.proxyType == ProxyType.RESIDENTIAL) s.sessionKey else "",
-                // Endpoint only: the hourly balance refresh updates names and expiry dates.
+                // Endpoint only: the regular balance refresh updates names and expiry dates.
                 s.selectedProxy(acc)?.let { listOf(it.id, it.host, it.httpPort, it.socksPort, it.username, it.password) },
             ).toString(),
             // Block / Warn only, and what decides a verdict: a change re-checks the current IP (J4).

@@ -57,6 +57,7 @@ class ProvidersTest {
     @Test fun ipRoyalOrders() {
         val o = v["iproyalOrders"]!!.jsonObject
         val got = Providers.parseIpRoyalOrders(o["body"].toString())
+        assertEquals(o["url"]!!.jsonPrimitive.content, Providers.IPROYAL_ORDERS_URL)
         val want = o["orders"]!!.jsonArray
         assertEquals(want.size, got.size)
         want.forEachIndexed { i, w ->
@@ -89,7 +90,10 @@ class ProvidersTest {
 
     @Test fun geonodeUsage() {
         val o = v["geonodeUsage"]!!.jsonObject
-        assertEquals(o["leftBytes"]!!.jsonPrimitive.long, Providers.parseGeonodeTrafficLeft(o["body"].toString()))
+        assertEquals(o["leftBytes"]!!.jsonPrimitive.long to o["totalBytes"]!!.jsonPrimitive.long, Providers.parseGeonodeTraffic(o["body"].toString()))
+        // Used more than bought = nothing left; without the total there's no figure (never the used traffic as "left").
+        assertEquals(0L to 1_000_000_000L, Providers.parseGeonodeTraffic("""{"data":{"bandwidth":{"data":{"default":2000000000,"totalBandwidthInGB":1}}}}"""))
+        assertTrue(runCatching { Providers.parseGeonodeTraffic("""{"data":{"bandwidth":{"data":{"default":2000000000}}}}""") }.isFailure)
     }
 
     @Test fun refreshKeepsHandAddedProxiesAndLocalIds() {
@@ -144,6 +148,42 @@ class ProvidersTest {
         assertTrue(Providers.dueAlerts(s.copy(balanceAlerts = false), listOf(a), mapOf(Provider.IPROYAL to b), now).isEmpty())
         val plenty = b.copy(trafficLeftBytes = 5 * Providers.GB, mobileExpiry = null)
         assertEquals(listOf("IPROYAL:exp:soon"), Providers.dueAlerts(s, listOf(a), mapOf(Provider.IPROYAL to plenty), now).map { it.key })
+    }
+
+    /** Proxies of one order expire together: one alert, not one each. */
+    @Test fun proxiesOfOneOrderAlertOnce() {
+        val now = 1_800_000_000_000L
+        val day = 86_400_000L
+        val a = Account(Provider.IPROYAL, "", "", proxies = (1..5).map { StaticProxy(id = "p$it", host = "h$it", expiresAt = now + 5 * day - 1) } +
+            StaticProxy(id = "later", host = "x", expiresAt = now + 5 * day))
+        val due = Providers.dueAlerts(AppSettings(), listOf(a), emptyMap(), now)
+        assertEquals(listOf("IPROYAL:exp:p1"), due.map { it.key })
+        assertEquals("5 ISP (static) proxies expire in 4 days", due[0].text)
+    }
+
+    @Test fun expiryHintAsksForTheMainToken() {
+        val p = StaticProxy(id = "i", host = "h")
+        val a = Account(Provider.IPROYAL, "", "", proxies = listOf(p))
+        assertTrue(Providers.expiryHint(a, p, null)!!.contains("Main API token"))
+        assertNull(Providers.expiryHint(a, p.copy(expiresAt = 5), null))
+        assertNull(Providers.expiryHint(a.copy(apiToken2 = "t"), p, null))
+        assertNull(Providers.expiryHint(a.copy(provider = Provider.GEONODE), p, null))
+    }
+
+    /** 5% of the traffic bought and the user's MB limit: one alert at a time, for the lowest limit crossed. */
+    @Test fun fivePercentAlert() {
+        val a = Account(Provider.GEONODE, "u", "p")
+        fun keys(leftMb: Long, totalGb: Long?) = Providers.dueAlerts(
+            AppSettings(), listOf(a),
+            mapOf(Provider.GEONODE to Balance(Provider.GEONODE, trafficLeftBytes = leftMb * 1_000_000, trafficTotalBytes = totalGb?.times(Providers.GB))), 0,
+        ).map { it.key }
+        assertEquals(emptyList<String>(), keys(3000, 60))
+        assertEquals(listOf("GEONODE:traffic5"), keys(2999, 60))
+        assertEquals(listOf("GEONODE:traffic"), keys(521, 60))
+        // A small plan: the MB limit comes first, then 5%.
+        assertEquals(listOf("GEONODE:traffic"), keys(900, 10))
+        assertEquals(listOf("GEONODE:traffic5"), keys(400, 10))
+        assertEquals(emptyList<String>(), keys(2999, null))
     }
 
     /** ISP / mobile lists, tokens and the new settings survive a backup (Android → Android). */

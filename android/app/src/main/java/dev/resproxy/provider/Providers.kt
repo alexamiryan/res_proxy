@@ -34,6 +34,8 @@ import kotlin.math.roundToLong
 data class Balance(
     val provider: Provider,
     val trafficLeftBytes: Long? = null,
+    /** Traffic bought, where the provider says (Geonode): the 5% alert needs it. */
+    val trafficTotalBytes: Long? = null,
     val money: Double? = null,
     val currency: String = "",
     val ispExpiry: Long? = null,
@@ -48,6 +50,7 @@ data class Balance(
  */
 fun Balance.keepingFrom(prev: Balance?): Balance = if (error == null || prev == null) this else copy(
     trafficLeftBytes = trafficLeftBytes ?: prev.trafficLeftBytes,
+    trafficTotalBytes = trafficTotalBytes ?: prev.trafficTotalBytes,
     money = money ?: prev.money,
     currency = currency.ifEmpty { prev.currency },
     ispExpiry = ispExpiry ?: prev.ispExpiry,
@@ -62,6 +65,8 @@ data class Alert(val key: String, val title: String, val text: String)
 /** Pasting proxy lists, parsing provider API answers, balances and low-balance alerts. See shared/FORMAT.md. */
 object Providers {
     const val GB = 1_000_000_000L
+    /** Alert when less than this share of the traffic bought is left. */
+    const val LOW_TRAFFIC_PERCENT = 5
     private const val DAY_MS = 24 * 60 * 60 * 1000L
 
     /** Whether [a] has what's needed to ask the provider for a balance. */
@@ -262,10 +267,17 @@ object Providers {
         return e["balance"].num() ?: throw IOException("mobileproxy.space didn't report the balance")
     }
 
-    /** Geonode `monitor-light/proxies`: traffic left in bytes (`data.bandwidth.data.default`). */
-    fun parseGeonodeTrafficLeft(body: String): Long =
-        json.parseToJsonElement(body)["data"]["bandwidth"]["data"]["default"].num()?.toLong()
-            ?: throw IOException("Geonode didn't report the traffic left")
+    /**
+     * Geonode `monitor-light/proxies`: traffic left and bought, in bytes. Left = bought (`totalBandwidthInGB`,
+     * GB = 1e9) minus used (`default`, bytes), both under `data.bandwidth.data`.
+     */
+    fun parseGeonodeTraffic(body: String): Pair<Long, Long> {
+        val d = json.parseToJsonElement(body)["data"]["bandwidth"]["data"]
+        val used = d["default"].num()
+        val totalGb = d["totalBandwidthInGB"].num()
+        if (used == null || totalGb == null) throw IOException("Geonode didn't report the traffic left")
+        return (totalGb * GB - used).toLong().coerceAtLeast(0) to (totalGb * GB).toLong()
+    }
 
     // endregion
 
@@ -298,8 +310,11 @@ object Providers {
     fun fetchMobileproxyList(token: String): List<StaticProxy> =
         parseMobileproxyList(get("$MPS_API?command=get_my_proxy", mapOf("Authorization" to "Bearer ${token.trim()}"), "mobileproxy.space"))
 
+    /** IPRoyal's ISP orders (product 9 = ISP; the API requires product_id and page although its docs say optional). */
+    const val IPROYAL_ORDERS_URL = "https://apid.iproyal.com/v1/reseller/orders?product_id=9&page=1&per_page=100&status=confirmed"
+
     fun fetchIpRoyalOrders(token2: String): List<ProviderOrder> =
-        parseIpRoyalOrders(get("https://apid.iproyal.com/v1/reseller/orders?per_page=100&status=confirmed", mapOf("X-Access-Token" to token2.trim()), "IPRoyal"))
+        parseIpRoyalOrders(get(IPROYAL_ORDERS_URL, mapOf("X-Access-Token" to token2.trim()), "IPRoyal"))
 
     /**
      * Asks the provider what's left. Blocking (call on IO). Returns the balance and, when the provider's API lists the
@@ -324,7 +339,8 @@ object Providers {
             }
             Provider.GEONODE -> ProviderLocations.geonodeAuth(a)?.let { (u, p) ->
                 attempt {
-                    b = b.copy(trafficLeftBytes = parseGeonodeTrafficLeft(get("https://monitor.geonode.com/monitor-light/proxies", mapOf("Authorization" to Credentials.basic(u, p)), "Geonode")))
+                    val (left, total) = parseGeonodeTraffic(get("https://monitor.geonode.com/monitor-light/proxies", mapOf("Authorization" to Credentials.basic(u, p)), "Geonode"))
+                    b = b.copy(trafficLeftBytes = left, trafficTotalBytes = total)
                 }
             }
             Provider.MOBILEPROXY -> if (a.apiToken.isNotBlank()) {
@@ -367,6 +383,11 @@ object Providers {
     fun expiryOf(p: StaticProxy, b: Balance?): Long =
         p.expiresAt.takeIf { it > 0 } ?: (if (p.type == ProxyType.MOBILE) b?.mobileExpiry else b?.ispExpiry) ?: 0
 
+    /** What to do when [p]'s expiry isn't known because IPRoyal's Main API token is missing; null otherwise. */
+    fun expiryHint(a: Account?, p: StaticProxy, b: Balance?): String? =
+        if (a?.provider == Provider.IPROYAL && p.type == ProxyType.ISP && a.apiToken2.isBlank() && expiryOf(p, b) <= 0)
+            "Expiry unknown: add the Main API token in Settings → Providers → IPRoyal" else null
+
     /** Low-balance conditions true right now; the caller notifies the ones it hasn't notified yet. */
     fun dueAlerts(s: AppSettings, accounts: Collection<Account>, balances: Map<Provider, Balance>, now: Long): List<Alert> {
         if (!s.balanceAlerts) return emptyList()
@@ -375,17 +396,30 @@ object Providers {
             val b = balances[a.provider]
             val label = a.provider.label
             b?.trafficLeftBytes?.let { left ->
-                if (left < s.lowTrafficMb.toLong() * 1024 * 1024) {
+                // Two limits, each with its own alert: the user's MB and 5% of the traffic bought. Only the lowest one
+                // crossed is due, so passing both at once is one notification.
+                val low = s.lowTrafficMb.toLong() * 1024 * 1024
+                val total = b.trafficTotalBytes ?: 0
+                val pct = total / 100 * LOW_TRAFFIC_PERCENT
+                val underLow = left < low
+                val underPct = left < pct
+                if (underPct && !(underLow && low <= pct)) {
+                    out += Alert("${a.provider}:traffic5", "$label: less than $LOW_TRAFFIC_PERCENT% traffic left",
+                        "${formatBytes(left)} of ${formatBytes(total)} left")
+                } else if (underLow) {
                     out += Alert("${a.provider}:traffic", "$label: traffic running low", "${formatBytes(left)} of residential traffic left")
                 }
             }
-            for (p in a.proxies) {
-                val exp = expiryOf(p, b).takeIf { it > 0 } ?: continue
-                if (exp - now < s.lowDays * DAY_MS) {
-                    val what = "${p.type.label} proxy ${p.label}"
-                    out += Alert("${a.provider}:exp:${p.id}", "$label: proxy expiring",
-                        if (exp <= now) "$what has expired" else "$what expires in ${formatLeft(exp - now)}")
-                }
+            // Proxies of one order expire together: one alert for them.
+            for ((k, group) in a.proxies.groupBy { it.type to expiryOf(it, b) }) {
+                val (type, exp) = k
+                if (exp <= 0 || exp - now >= s.lowDays * DAY_MS) continue
+                val one = group.size == 1
+                val what = if (one) "${type.label} proxy ${group[0].label}" else "${group.size} ${type.label} proxies"
+                out += Alert("${a.provider}:exp:${group[0].id}", "$label: ${if (one) "proxy" else "proxies"} expiring", when {
+                    exp <= now -> "$what ${if (one) "has" else "have"} expired"
+                    else -> "$what ${if (one) "expires" else "expire"} in ${formatLeft(exp - now)}"
+                })
             }
         }
         return out

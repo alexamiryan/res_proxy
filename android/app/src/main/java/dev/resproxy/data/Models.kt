@@ -257,7 +257,7 @@ data class AppSettings(
     /** Notify when a provider's balance runs low: traffic below [lowTrafficMb] or time below [lowDays]. */
     val balanceAlerts: Boolean = true,
     val lowTrafficMb: Int = 1024,
-    val lowDays: Int = 3,
+    val lowDays: Int = 5,
     /** Saved chains (never empty after [normalizeChains]), the one in use, site rules. See Chains.kt. */
     val chains: List<Chain> = emptyList(),
     val activeChain: String = "",
@@ -313,7 +313,7 @@ data class AppSettings(
     }
 
     companion object {
-        const val SCHEMA = 4
+        const val SCHEMA = 5
     }
 }
 

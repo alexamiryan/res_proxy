@@ -181,9 +181,9 @@ fun HomeScreen(onSettings: () -> Unit, onAccount: (Provider) -> Unit, onVpnSetti
             settings?.let { s ->
                 ChainStrip(s) { ch -> guarded("Switch to the chain “${ch.name}”") { scope.launch { c.settings.update { it.copy(activeChain = ch.id) } } } }
                 Spacer(Modifier.height(8.dp))
-                RouteCard(s, status, vpnProfiles, relays, onPickVpn = { pickingVpn = true }, onPickProxy = { pickingProduct = true })
+                RouteCard(s, status, vpnProfiles, relays, balanceLine(s, account, balances[s.provider]), onPickVpn = { pickingVpn = true }, onPickProxy = { pickingProduct = true })
                 Spacer(Modifier.height(12.dp))
-                if (hasProxy) ProxyCard(s, accounts, balances, onPickProduct = { pickingProduct = true }, onPickIp = { pickingIp = true })
+                if (hasProxy) ProxyCard(s, accounts, onPickProduct = { pickingProduct = true }, onPickIp = { pickingIp = true })
                 if (pickingProduct) ProductPickerDialog(s, accounts, balances, onDismiss = { pickingProduct = false }) { p, t ->
                     pickingProduct = false
                     if (p == s.provider && t == s.proxyType) return@ProductPickerDialog

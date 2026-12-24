@@ -224,14 +224,14 @@ struct AccountView: View {
                 SecretField(title: "Residential API token", text: $a.apiToken, secure: true)
                 SecretField(title: "Main API token", text: $a.apiToken2, secure: true)
             } header: { Text("API (optional)") } footer: {
-                Text("Residential API token (dashboard → Residential → API): lists of states and cities, and the traffic left. Main API token (dashboard → Settings → API): your ISP and mobile orders and when they expire.")
+                Text("Residential API token (dashboard → Residential → API): lists of states and cities, and the traffic left. Main API token (dashboard → Settings → API): when your ISP proxies expire.")
             }
         case .GEONODE:
             Section {
                 SecretField(title: "Dashboard login (email)", text: $a.apiLogin)
                 SecretField(title: "Dashboard password", text: $a.apiPassword, secure: true)
             } header: { Text("API (optional)") } footer: {
-                Text("Geonode's API uses your dashboard login (the email and password for app.geonode.com) for the list of states and cities and the traffic used. Without it you can still pick any country and type a state or city.")
+                Text("Geonode's API uses your dashboard login (the email and password for app.geonode.com) for the list of states and cities and the traffic left. Without it you can still pick any country and type a state or city.")
             }
         case .MOBILEPROXY:
             Section {
@@ -271,7 +271,7 @@ struct AccountView: View {
             }
             .disabled(balanceBusy)
         } header: { Text("Balance") } footer: {
-            Text("Checked about hourly. Alerts: Settings → Protection.")
+            Text("Checked about every 30 min. Alerts: Settings → Protection.")
         }
     }
 

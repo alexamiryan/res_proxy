@@ -2,7 +2,7 @@
   "version": 1,
   "createdAt": 1762300000000,
   "settings": {
-    "schema": 4,
+    "schema": 5,
     "provider": "GEONODE",
     "location": { "country": "fr", "countryName": "France", "state": "", "stateName": "", "city": "paris", "cityName": "Paris" },
     "sessionId": "",

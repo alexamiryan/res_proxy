@@ -203,11 +203,12 @@
     "trafficLeftBytes": 32600000000
   },
   "iproyalOrders": {
+    "url": "https://apid.iproyal.com/v1/reseller/orders?product_id=9&page=1&per_page=100&status=confirmed",
     "body": {
       "data": [
         {
           "id": 420,
-          "product_name": "Static Residential",
+          "product_name": "ISP Dedicated",
           "expire_date": "2026-04-20 10:25:12",
           "status": "confirmed",
           "location": "United States",
@@ -343,12 +344,13 @@
       "data": {
         "bandwidth": {
           "data": {
-            "default": 1234567890,
-            "totalBandwidthInGB": 100
+            "default": 59478395263,
+            "totalBandwidthInGB": 60
           }
         }
       }
     },
-    "leftBytes": 1234567890
+    "leftBytes": 521604737,
+    "totalBytes": 60000000000
   }
 }

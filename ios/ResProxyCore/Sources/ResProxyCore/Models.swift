@@ -70,7 +70,7 @@ public enum Verdict: String, Codable, CaseIterable, Sendable {
 }
 
 public let MAX_LIFETIME_MINUTES = 7 * 1440
-public let SETTINGS_SCHEMA = 4
+public let SETTINGS_SCHEMA = 5
 
 // MARK: - decoding helpers (missing or wrong-typed fields fall back to defaults, unknown fields are ignored)
 
@@ -363,7 +363,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// Notify when a provider's balance runs low: traffic below `lowTrafficMb` (MiB) or time below `lowDays`.
     public var balanceAlerts = true
     public var lowTrafficMb = 1024
-    public var lowDays = 3
+    public var lowDays = 5
     /// Saved chains (never empty), the one in use, site rules and what a bad proxy IP does. See Chains.swift.
     public var chains: [Chain] = []
     public var activeChain = ""
@@ -411,7 +411,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         }
         balanceAlerts = c.v("balanceAlerts", true)
         lowTrafficMb = c.int("lowTrafficMb", 1024)
-        lowDays = c.int("lowDays", 3)
+        lowDays = c.int("lowDays", 5)
         if schema >= 4 { chains = c.v("chains", [Chain]()) }
         activeChain = c.v("activeChain", "")
         rules = c.v("rules", [Rule]())
@@ -422,6 +422,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
             killSwitch = true; autoConnect = true; autoRotate = true; rotateThreshold = .SUSPICIOUS; maxRotations = 10
         }
         if schema < 3 && connection.lifetimeMinutes == 1440 { connection.lifetimeMinutes = MAX_LIFETIME_MINUTES }
+        // The old 3-day default becomes 5; another number the user picked is kept.
+        if schema < 5 && lowDays == 3 { lowDays = 5 }
         schema = max(schema, SETTINGS_SCHEMA)
         normalizeChains()
     }
